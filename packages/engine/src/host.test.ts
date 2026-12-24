@@ -4,13 +4,14 @@ import { join } from 'node:path';
 import { defineTool } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { isValidHostToolName } from './host/executionHost.js';
+import { assembleHostSystemPrompt } from './host/promptAssembly.js';
 import {
   buildRedactorConfig,
   sanitizeToolArguments,
   sanitizeToolErrorText,
 } from './host/redaction.js';
 import {
-  assembleHostSystemPrompt,
   CATALOG_LOOKUP_TOOL_NAME,
   type CatalogLookupParams,
   createCatalogLookupTool,
@@ -22,10 +23,8 @@ import {
   type GlossaryLookupParams,
   HeadlessResourceLoader,
   type HostToolDefinition,
-  isValidHostToolName,
   type MagpieApi,
   REDACTED_VALUE,
-  TRANSIENT_CONTEXT_HEADER,
 } from './index.js';
 import {
   type MockGatewayContext,
@@ -33,6 +32,7 @@ import {
   type RecordedGatewayRequest,
   startMockMagpieServer,
 } from './testing/mockMagpieServer.js';
+import { TRANSIENT_CONTEXT_HEADER } from './transientContext.js';
 
 const PROTOCOLS: readonly MagpieApi[] = ['openai-completions', 'openai-responses'];
 

@@ -20,7 +20,6 @@ import {
   SessionManager,
   SettingsManager,
 } from '@earendil-works/pi-coding-agent';
-import { formatTransientContext } from './host/promptAssembly.js';
 import {
   cloneRunInputCacheStats,
   cloneTurnInputCacheStats,
@@ -31,6 +30,7 @@ import {
 } from './inputCache.js';
 import { createMagpieRegistration } from './magpie.js';
 import { HeadlessResourceLoader } from './resourceLoader.js';
+import { formatTransientContext, TRANSIENT_CONTEXT_CUSTOM_TYPE } from './transientContext.js';
 import type {
   CompactionOutcome,
   CompactionReason,
@@ -84,6 +84,9 @@ export interface InternalEngineSessionOptions {
  * - On small windows where Pi's defaults would make `contextWindow - reserveTokens <= 0` or
  *   prevent cut-point selection, scales reserve (~25% of window) and keepRecent (~35% of active
  *   budget) automatically so both threshold and overflow compaction remain functional.
+ *
+ * @deprecated Compatibility/diagnostic export; callers should pass `compaction` to
+ * `createEngineSession` or `createExecutionHostSession`.
  */
 export function resolveEffectiveCompactionSettings(
   contextWindow: number,
@@ -392,8 +395,6 @@ interface PendingGuardFailure {
   readonly reason: CompactionReason;
   readonly message: string;
 }
-
-const TRANSIENT_CONTEXT_CUSTOM_TYPE = 'mini_butty_transient_context';
 
 /**
  * Computes the safe insertion index for the current run's transient context inside Pi's

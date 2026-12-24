@@ -2,6 +2,7 @@ import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { CompactionResult, SessionEntry } from '@earendil-works/pi-coding-agent';
 import { cloneRunInputCacheStats, cloneTurnInputCacheStats } from '../inputCache.js';
 import type { PiCompactionPreparation } from '../session.js';
+import { TRANSIENT_CONTEXT_CUSTOM_TYPE } from '../transientContext.js';
 import type {
   CompactionSummaryRecord,
   EngineCompactResult,
@@ -16,7 +17,6 @@ export const REDACTED_ERROR_FALLBACK = '[TOOL_ERROR_REDACTED]';
 const MAX_REDACTION_DEPTH = 32;
 const MAX_SCRUB_VALUES = 64;
 const MAX_KNOWN_SENSITIVE_VALUES = 256;
-const TRANSIENT_CONTEXT_CUSTOM_TYPE = 'mini_butty_transient_context';
 const DEFAULT_SENSITIVE_KEY_PATTERN =
   /(?:pass(?:word|wd)?|pwd|secret|token|api[-_]?key|access[-_]?key|private[-_]?key|client[-_]?secret|auth(?:orization)?|credential|cookie|bearer|jwt|signature|sig[-_]?key|encryption[-_]?key|session[-_]?(?:key|secret|token))/iu;
 

@@ -120,6 +120,9 @@ function buildHeadlessInMemoryExtension(hooks: HeadlessInMemoryHooks | undefined
 /**
  * Pure in-memory ResourceLoader that performs zero filesystem traversal,
  * zero user-directory discovery, and loads zero built-in or external disk extensions.
+ *
+ * @deprecated Compatibility/diagnostic export; standard callers should create sessions via
+ * `createEngineSession` or `createExecutionHostSession`.
  */
 export class HeadlessResourceLoader implements ResourceLoader {
   private readonly systemPrompt: string;

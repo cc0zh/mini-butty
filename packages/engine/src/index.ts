@@ -1,14 +1,15 @@
 export {
+  /** @deprecated Compatibility export; callers should pass `prompt` to `createExecutionHostSession`. */
   type AssembledHostPrompt,
+  /** @deprecated Compatibility export; callers should pass `prompt` to `createExecutionHostSession`. */
   assembleHostSystemPrompt,
   type CreateExecutionHostSessionOptions,
   createExecutionHostSession,
   DEFAULT_TOOL_OUTPUT_MAX_BYTES,
   type ExecutionHostSession,
-  formatTransientContext,
-  HOST_TOOL_NAME_PATTERN,
   type HostCleanupError,
   type HostDisposeResult,
+  /** @deprecated Compatibility export; callers should pass `prompt` to `createExecutionHostSession`. */
   type HostPromptAssemblyInput,
   type HostPromptConfig,
   type HostRedactionContext,
@@ -18,29 +19,15 @@ export {
   type HostToolOutputOptions,
   type HostToolPolicy,
   type HostToolRegistration,
-  isDefaultSensitiveArgKey,
-  isValidHostToolName,
-  limitToolResultOutput,
-  REDACTED_ERROR_FALLBACK,
   REDACTED_VALUE,
-  type ResolvedToolOutputLimits,
-  resolveToolOutputLimits,
-  sliceHeadUtf8,
-  sliceTailUtf8,
   type ToolArgRedactionMode,
   type ToolExecutionPolicyContext,
   type ToolPolicyDecision,
   type ToolPolicyDenyCode,
-  type ToolTextTruncationResult,
-  TRANSIENT_CONTEXT_HEADER,
-  truncateToolOutputText,
-  validateHostToolName,
 } from './host/index.js';
 export {
   computeTurnInputCacheStats,
   formatInputCacheHitRate,
-  inspectProviderStreamUsage,
-  type ProviderStreamUsageObservation,
   type RunInputCacheStats,
   type RunInputCacheStatus,
   summarizeRunInputCacheStats,
@@ -62,12 +49,14 @@ export {
 } from './magpie.js';
 export {
   DEFAULT_HEADLESS_SYSTEM_PROMPT,
-  type HeadlessInMemoryHooks,
+  /** @deprecated Compatibility/diagnostic export; standard callers should use `createEngineSession` / `createExecutionHostSession`. */
   HeadlessResourceLoader,
+  /** @deprecated Compatibility/diagnostic export; `hooks` is internal-only. */
   type HeadlessResourceLoaderOptions,
 } from './resourceLoader.js';
 export {
   createEngineSession,
+  /** @deprecated Compatibility/diagnostic export; pass `compaction` to `createEngineSession` / `createExecutionHostSession`. */
   resolveEffectiveCompactionSettings,
 } from './session.js';
 export {

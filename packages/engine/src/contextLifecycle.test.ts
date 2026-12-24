@@ -1,20 +1,22 @@
 import { Type } from 'typebox';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  limitToolResultOutput,
+  resolveToolOutputLimits,
+  sliceHeadUtf8,
+  sliceTailUtf8,
+  truncateToolOutputText,
+} from './host/toolOutput.js';
+import {
   createEngineSession,
   createExecutionHostSession,
   DEFAULT_TOOL_OUTPUT_MAX_BYTES,
   type EngineEvent,
   type HostToolDefinition,
-  limitToolResultOutput,
   type MagpieApi,
   REDACTED_VALUE,
-  resolveEffectiveCompactionSettings,
-  resolveToolOutputLimits,
-  sliceHeadUtf8,
-  sliceTailUtf8,
-  truncateToolOutputText,
 } from './index.js';
+import { resolveEffectiveCompactionSettings } from './session.js';
 import {
   type MockGatewayContext,
   type MockMagpieServer,

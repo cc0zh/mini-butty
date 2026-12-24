@@ -1,23 +1,25 @@
+import { readdirSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { assembleHostSystemPrompt } from './host/promptAssembly.js';
 import {
-  assembleHostSystemPrompt,
-  computeTurnInputCacheStats,
-  createMagpieRegistration,
-  DEFAULT_HEADLESS_SYSTEM_PROMPT,
-  formatInputCacheHitRate,
-  formatTransientContext,
-  HeadlessResourceLoader,
-  inspectProviderStreamUsage,
   limitToolResultOutput,
-  loadMagpieConfigFromEnv,
-  resolveEffectiveCompactionSettings,
   resolveToolOutputLimits,
   sliceHeadUtf8,
   sliceTailUtf8,
-  summarizeRunInputCacheStats,
-  TRANSIENT_CONTEXT_HEADER,
   truncateToolOutputText,
-} from './index.js';
+} from './host/toolOutput.js';
+import {
+  computeTurnInputCacheStats,
+  formatInputCacheHitRate,
+  inspectProviderStreamUsage,
+  summarizeRunInputCacheStats,
+} from './inputCache.js';
+import { createMagpieRegistration, loadMagpieConfigFromEnv } from './magpie.js';
+import { DEFAULT_HEADLESS_SYSTEM_PROMPT, HeadlessResourceLoader } from './resourceLoader.js';
+import { resolveEffectiveCompactionSettings } from './session.js';
+import { formatTransientContext, TRANSIENT_CONTEXT_HEADER } from './transientContext.js';
 
 function hasBrokenSurrogatesOrReplacement(text: string): boolean {
   if (text.includes('\uFFFD')) {
@@ -401,5 +403,24 @@ describe('[Module Unit] magpie config, compaction settings, and HeadlessResource
     expect(loader.getThemes().themes).toEqual([]);
     expect(loader.getAgentsFiles().agentsFiles).toEqual([]);
     expect(loader.getExtensions().extensions).toEqual([]);
+  });
+});
+
+describe('[Module Boundary] Engine implementation must not reverse-depend on Host', () => {
+  it('ensures non-host engine implementation files have zero imports from ./host while keeping root barrel index.ts intact', () => {
+    const srcDir = dirname(fileURLToPath(import.meta.url));
+    const rootFiles = readdirSync(srcDir, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && entry.name.endsWith('.ts'))
+      .map((entry) => entry.name)
+      .filter((name) => name !== 'index.ts' && !name.endsWith('.test.ts'));
+
+    const hostImportPattern = /from\s+['"]\.\.?\/host(?:\/|['"])/;
+    for (const fileName of rootFiles) {
+      const source = readFileSync(join(srcDir, fileName), 'utf8');
+      expect(source, `${fileName} must not import from host/`).not.toMatch(hostImportPattern);
+    }
+
+    const indexSource = readFileSync(join(srcDir, 'index.ts'), 'utf8');
+    expect(indexSource).toMatch(/from\s+['"]\.\/host\/index\.js['"]/);
   });
 });

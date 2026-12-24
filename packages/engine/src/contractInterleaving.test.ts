@@ -1313,6 +1313,19 @@ describe('[Contract] Public module encapsulation of raw Pi session and runtime i
       'sanitizeCompactionResult',
       'buildRedactorConfig',
       'sanitizeEngineMessages',
+      'sliceHeadUtf8',
+      'sliceTailUtf8',
+      'truncateToolOutputText',
+      'limitToolResultOutput',
+      'resolveToolOutputLimits',
+      'formatTransientContext',
+      'TRANSIENT_CONTEXT_HEADER',
+      'inspectProviderStreamUsage',
+      'isDefaultSensitiveArgKey',
+      'REDACTED_ERROR_FALLBACK',
+      'HOST_TOOL_NAME_PATTERN',
+      'isValidHostToolName',
+      'validateHostToolName',
     ]) {
       expect(exportedKeys.has(forbidden)).toBe(false);
     }
