@@ -1,3 +1,5 @@
+import { InMemoryCredentialStore } from '@earendil-works/pi-ai';
+import { ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { describe, expect, it } from 'vitest';
 import { createMagpieRegistration, loadMagpieConfigFromEnv } from './magpie.js';
 import { CATALOG_LOOKUP_TOOL_NAME, createCatalogLookupTool } from './tools/catalogLookup.js';
@@ -222,6 +224,43 @@ describe('magpie configuration', () => {
         headers: { 'x-route': '中文非法头值' },
       })
     ).toThrow(/Invalid Magpie HTTP header/);
+  });
+
+  it('resolves registered models directly from official ModelRuntime.getModel for both protocols', async () => {
+    for (const api of ['openai-completions', 'openai-responses'] as const) {
+      const reg = createMagpieRegistration({
+        api,
+        baseUrl: 'http://127.0.0.1:4321/v1/',
+        modelId: `model-${api}`,
+        modelName: `Model ${api}`,
+        providerId: `provider-${api}`,
+        apiKey: 'explicit-runtime-key',
+        contextWindow: 64_000,
+        maxTokens: 1024,
+        headers: { 'x-literal': '!cmd-$ENV' },
+      });
+
+      const runtime = await ModelRuntime.create({
+        credentials: new InMemoryCredentialStore(),
+        modelsPath: null,
+        refreshOnCreate: false,
+        allowModelNetwork: false,
+      });
+      runtime.registerProvider(reg.providerId, reg.providerConfig);
+      await runtime.setRuntimeApiKey(reg.providerId, reg.apiKey);
+
+      const resolved = runtime.getModel(reg.providerId, reg.modelId);
+      expect(resolved).toBeDefined();
+      expect(resolved?.api).toBe(api);
+      expect(resolved?.id).toBe(reg.modelId);
+      expect(resolved?.name).toBe(`Model ${api}`);
+      expect(resolved?.provider).toBe(reg.providerId);
+      expect(resolved?.baseUrl).toBe('http://127.0.0.1:4321/v1');
+      expect(resolved?.contextWindow).toBe(64_000);
+      expect(resolved?.maxTokens).toBe(1024);
+
+      expect(runtime.getModel(reg.providerId, 'non-existent-model')).toBeUndefined();
+    }
   });
 });
 

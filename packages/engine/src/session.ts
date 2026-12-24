@@ -76,6 +76,175 @@ function formatErrorMessage(error: unknown): string {
   return String(error);
 }
 
+function fallbackClone<T>(value: T, seen = new WeakMap<object, unknown>()): T {
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  const existing = seen.get(value as object);
+  if (existing !== undefined) {
+    return existing as T;
+  }
+  if (value instanceof Date) {
+    return new Date(value.getTime()) as T;
+  }
+  if (value instanceof RegExp) {
+    return new RegExp(value.source, value.flags) as T;
+  }
+  if (Array.isArray(value)) {
+    const copy: unknown[] = [];
+    seen.set(value, copy);
+    for (let i = 0; i < value.length; i += 1) {
+      copy[i] = fallbackClone(value[i], seen);
+    }
+    return copy as T;
+  }
+  const copy: Record<string, unknown> = {};
+  seen.set(value as object, copy);
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    copy[key] = fallbackClone(entry, seen);
+  }
+  return copy as T;
+}
+
+function cloneValue<T>(value: T): T {
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  try {
+    return structuredClone(value);
+  } catch {
+    return fallbackClone(value);
+  }
+}
+
+function cloneUsage(usage: Usage): Usage {
+  return {
+    input: usage.input,
+    output: usage.output,
+    cacheRead: usage.cacheRead,
+    cacheWrite: usage.cacheWrite,
+    ...(usage.cacheWrite1h !== undefined ? { cacheWrite1h: usage.cacheWrite1h } : {}),
+    ...(usage.reasoning !== undefined ? { reasoning: usage.reasoning } : {}),
+    ...(usage.imageOutput !== undefined ? { imageOutput: usage.imageOutput } : {}),
+    totalTokens: usage.totalTokens,
+    cost: {
+      input: usage.cost.input,
+      output: usage.cost.output,
+      cacheRead: usage.cost.cacheRead,
+      cacheWrite: usage.cost.cacheWrite,
+      total: usage.cost.total,
+      ...(usage.cost.totalFromProvider !== undefined
+        ? { totalFromProvider: usage.cost.totalFromProvider }
+        : {}),
+    },
+  };
+}
+
+/**
+ * Distinguishes upstream-reported usage from Pi SDK's unpopulated all-zero placeholder
+ * (`EMPTY_USAGE`), where all counters are 0 and no optional split/billing flags are present.
+ */
+function isReportedUsage(usage: Usage | undefined): usage is Usage {
+  if (!usage) {
+    return false;
+  }
+  return (
+    usage.input > 0 ||
+    usage.output > 0 ||
+    usage.cacheRead > 0 ||
+    usage.cacheWrite > 0 ||
+    usage.totalTokens > 0 ||
+    usage.cacheWrite1h !== undefined ||
+    usage.reasoning !== undefined ||
+    usage.imageOutput !== undefined ||
+    usage.cost.input > 0 ||
+    usage.cost.output > 0 ||
+    usage.cost.cacheRead > 0 ||
+    usage.cost.cacheWrite > 0 ||
+    usage.cost.total > 0 ||
+    usage.cost.totalFromProvider === true
+  );
+}
+
+function mergeUsage(accumulated: Usage | undefined, next: Usage): Usage {
+  if (!accumulated) {
+    return cloneUsage(next);
+  }
+  const hasProviderFlag =
+    accumulated.cost.totalFromProvider !== undefined || next.cost.totalFromProvider !== undefined;
+  return {
+    input: accumulated.input + next.input,
+    output: accumulated.output + next.output,
+    cacheRead: accumulated.cacheRead + next.cacheRead,
+    cacheWrite: accumulated.cacheWrite + next.cacheWrite,
+    ...(accumulated.cacheWrite1h !== undefined || next.cacheWrite1h !== undefined
+      ? { cacheWrite1h: (accumulated.cacheWrite1h ?? 0) + (next.cacheWrite1h ?? 0) }
+      : {}),
+    ...(accumulated.reasoning !== undefined || next.reasoning !== undefined
+      ? { reasoning: (accumulated.reasoning ?? 0) + (next.reasoning ?? 0) }
+      : {}),
+    ...(accumulated.imageOutput !== undefined || next.imageOutput !== undefined
+      ? { imageOutput: (accumulated.imageOutput ?? 0) + (next.imageOutput ?? 0) }
+      : {}),
+    totalTokens: accumulated.totalTokens + next.totalTokens,
+    cost: {
+      input: accumulated.cost.input + next.cost.input,
+      output: accumulated.cost.output + next.cost.output,
+      cacheRead: accumulated.cost.cacheRead + next.cost.cacheRead,
+      cacheWrite: accumulated.cost.cacheWrite + next.cost.cacheWrite,
+      total: accumulated.cost.total + next.cost.total,
+      ...(hasProviderFlag
+        ? {
+            totalFromProvider:
+              accumulated.cost.totalFromProvider === true && next.cost.totalFromProvider === true,
+          }
+        : {}),
+    },
+  };
+}
+
+function cloneEventForObserver(event: EngineEvent): EngineEvent {
+  switch (event.type) {
+    case 'tool_call_start':
+      return { ...event, args: cloneValue(event.args) };
+    case 'turn_end':
+      return {
+        ...event,
+        ...(event.usage !== undefined ? { usage: cloneUsage(event.usage) } : {}),
+      };
+    default:
+      return { ...event };
+  }
+}
+
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (
+    (typeof value === 'object' || typeof value === 'function') &&
+    value !== null &&
+    'then' in value &&
+    typeof (value as { then?: unknown }).then === 'function'
+  );
+}
+
+function notifyObserver(onEvent: (event: EngineEvent) => void, event: EngineEvent): void {
+  try {
+    const result: unknown = onEvent(event);
+    if (isPromiseLike(result)) {
+      result.then(undefined, () => {
+        // Isolate observer async rejections without blocking execution or emitting unhandledRejection.
+      });
+    }
+  } catch {
+    // Isolate observer synchronous throws from Pi SDK execution, history, settlement, and locks.
+  }
+}
+
+interface ActiveRunControl {
+  settled: boolean;
+  abortRequested: boolean;
+  disposedWhileActive: boolean;
+}
+
 /**
  * Creates an isolated, headless, in-memory execution session built on the official
  * `@earendil-works/pi-coding-agent` `createAgentSession` API.
@@ -110,9 +279,12 @@ export async function createEngineSession(
   await modelRuntime.setRuntimeApiKey(registration.providerId, registration.apiKey);
   const modelRuntimeCreateMs = performance.now() - runtimeStart;
 
-  const resolvedModel =
-    modelRuntime.getModel(registration.providerId, registration.modelId) ??
-    registration.fallbackModel;
+  const resolvedModel = modelRuntime.getModel(registration.providerId, registration.modelId);
+  if (!resolvedModel) {
+    throw new Error(
+      `Registered Magpie model "${registration.providerId}/${registration.modelId}" could not be resolved from ModelRuntime.`
+    );
+  }
 
   const settingsManager = SettingsManager.inMemory({
     defaultProvider: registration.providerId,
@@ -172,7 +344,7 @@ export async function createEngineSession(
   };
 
   let disposed = false;
-  let activeRun = false;
+  let activeRun: ActiveRunControl | undefined;
 
   return {
     get sessionId(): string {
@@ -181,7 +353,9 @@ export async function createEngineSession(
     get activeTools(): readonly string[] {
       return session.getActiveToolNames();
     },
-    startupMetrics,
+    get startupMetrics(): EngineStartupMetrics {
+      return { ...startupMetrics };
+    },
     get isIdle(): boolean {
       return session.isIdle;
     },
@@ -195,7 +369,12 @@ export async function createEngineSession(
         );
       }
 
-      activeRun = true;
+      const runControl: ActiveRunControl = {
+        settled: false,
+        abortRequested: false,
+        disposedWhileActive: false,
+      };
+      activeRun = runControl;
       const runId = (promptOptions?.runId ?? randomUUID()).trim() || randomUUID();
       const startedAt = performance.now();
       const events: EngineEvent[] = [];
@@ -203,7 +382,9 @@ export async function createEngineSession(
 
       const emit = (event: EngineEvent): void => {
         events.push(event);
-        promptOptions?.onEvent?.(event);
+        if (promptOptions?.onEvent) {
+          notifyObserver(promptOptions.onEvent, cloneEventForObserver(event));
+        }
       };
 
       const nextBase = () => ({
@@ -224,7 +405,12 @@ export async function createEngineSession(
           inputLength: input.length,
         });
 
-        if (promptOptions?.signal?.aborted) {
+        if (
+          promptOptions?.signal?.aborted ||
+          runControl.abortRequested ||
+          runControl.disposedWhileActive
+        ) {
+          runControl.settled = true;
           emit({
             ...nextBase(),
             type: 'session_settled',
@@ -255,7 +441,7 @@ export async function createEngineSession(
         let streamedText = '';
         let currentTurnStreamedText = '';
         let lastAssistantMessage: AssistantMessage | undefined;
-        let settled = false;
+        let aggregatedUsage: Usage | undefined;
         let settledAborted = false;
         let externalAborted = false;
         let promptThrownError: string | undefined;
@@ -290,16 +476,18 @@ export async function createEngineSession(
               break;
             }
             case 'tool_execution_start': {
+              const argsForResult = cloneValue(event.args);
+              const argsForEvent = cloneValue(event.args);
               pendingTools.set(event.toolCallId, {
                 toolName: event.toolName,
-                args: event.args,
+                args: argsForResult,
               });
               emit({
                 ...nextBase(),
                 type: 'tool_call_start',
                 toolCallId: event.toolCallId,
                 toolName: event.toolName,
-                args: event.args,
+                args: argsForEvent,
               });
               break;
             }
@@ -329,9 +517,14 @@ export async function createEngineSession(
             }
             case 'turn_end': {
               let stopReason: StopReason | undefined;
+              let turnUsage: Usage | undefined;
               if (isAssistantMessage(event.message)) {
                 lastAssistantMessage = event.message;
                 stopReason = event.message.stopReason;
+                if (isReportedUsage(event.message.usage)) {
+                  turnUsage = cloneUsage(event.message.usage);
+                  aggregatedUsage = mergeUsage(aggregatedUsage, turnUsage);
+                }
               }
               emit({
                 ...nextBase(),
@@ -339,6 +532,7 @@ export async function createEngineSession(
                 turnIndex,
                 toolResultCount: event.toolResults.length,
                 ...(stopReason !== undefined ? { stopReason } : {}),
+                ...(turnUsage !== undefined ? { usage: turnUsage } : {}),
               });
               break;
             }
@@ -352,13 +546,15 @@ export async function createEngineSession(
               break;
             }
             case 'agent_settled': {
-              settled = true;
-              settledAborted = event.aborted;
-              emit({
-                ...nextBase(),
-                type: 'session_settled',
-                aborted: event.aborted,
-              });
+              if (!runControl.settled) {
+                runControl.settled = true;
+                settledAborted = event.aborted;
+                emit({
+                  ...nextBase(),
+                  type: 'session_settled',
+                  aborted: event.aborted,
+                });
+              }
               break;
             }
             default:
@@ -368,7 +564,10 @@ export async function createEngineSession(
 
         onAbortSignal = () => {
           externalAborted = true;
-          void session.abort();
+          runControl.abortRequested = true;
+          void session.abort().catch(() => {
+            // Abort errors are surfaced via session outcome rather than unhandled rejections.
+          });
         };
         promptOptions?.signal?.addEventListener('abort', onAbortSignal, { once: true });
 
@@ -389,19 +588,24 @@ export async function createEngineSession(
           }
         }
 
-        if (!settled && session.isIdle) {
-          settled = true;
+        const stopReason = lastAssistantMessage?.stopReason;
+        const assistantError = lastAssistantMessage?.errorMessage;
+        const isAborted =
+          externalAborted ||
+          settledAborted ||
+          runControl.abortRequested ||
+          runControl.disposedWhileActive ||
+          stopReason === 'aborted';
+        const errorMessage = promptThrownError ?? assistantError;
+
+        if (!runControl.settled && session.isIdle) {
+          runControl.settled = true;
           emit({
             ...nextBase(),
             type: 'session_settled',
-            aborted: externalAborted,
+            aborted: isAborted,
           });
         }
-
-        const stopReason = lastAssistantMessage?.stopReason;
-        const assistantError = lastAssistantMessage?.errorMessage;
-        const isAborted = externalAborted || settledAborted || stopReason === 'aborted';
-        const errorMessage = promptThrownError ?? assistantError;
 
         let outcome: EngineRunOutcome;
         if (isAborted) {
@@ -421,13 +625,15 @@ export async function createEngineSession(
               ? extractTextFromAssistantMessage(lastAssistantMessage)
               : currentTurnStreamedText;
         const durationMs = performance.now() - startedAt;
-        const usage: Usage | undefined = lastAssistantMessage?.usage;
+        const usage: Usage | undefined =
+          aggregatedUsage !== undefined ? cloneUsage(aggregatedUsage) : undefined;
+        const isSettled = runControl.settled && session.isIdle;
 
         emit({
           ...nextBase(),
           type: 'run_end',
           outcome,
-          settled: settled && session.isIdle,
+          settled: isSettled,
           durationMs,
           ...(errorMessage !== undefined ? { errorMessage } : {}),
         });
@@ -436,7 +642,7 @@ export async function createEngineSession(
           sessionId: session.sessionId,
           runId,
           outcome,
-          settled: settled && session.isIdle,
+          settled: isSettled,
           text: finalText,
           streamedText,
           toolCalls,
@@ -460,23 +666,36 @@ export async function createEngineSession(
         if (unsubscribe) {
           unsubscribe();
         }
-        activeRun = false;
+        if (activeRun === runControl) {
+          activeRun = undefined;
+        }
       }
     },
     async abort(): Promise<void> {
       if (disposed) {
         return;
       }
+      if (activeRun && !activeRun.settled) {
+        activeRun.abortRequested = true;
+      }
       await session.abort();
     },
     getMessages(): readonly AgentMessage[] {
-      return [...session.messages];
+      return cloneValue(session.messages);
     },
     dispose(): void {
       if (disposed) {
         return;
       }
       disposed = true;
+      if (activeRun && !activeRun.settled) {
+        activeRun.disposedWhileActive = true;
+      }
+      // Mark any active Pi SDK run as abort-requested before disconnecting listeners so
+      // its post-run loop exits immediately and resolves waitForIdle().
+      void session.abort().catch(() => {
+        // Dispose must succeed even if abort rejects.
+      });
       session.dispose();
     },
   };

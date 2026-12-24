@@ -63,17 +63,21 @@ export interface RecordedGatewayRequest {
   readonly closed: Promise<{ readonly aborted: boolean }>;
 }
 
+export interface MockGatewayUsage {
+  readonly prompt_tokens: number;
+  readonly completion_tokens: number;
+  readonly total_tokens: number;
+  readonly cached_tokens?: number;
+  readonly reasoning_tokens?: number;
+}
+
 export interface TextStreamOptions {
   readonly delayMs?: number;
   /** Split raw UTF-8 buffers mid-character to test multi-byte Chinese SSE decoding. */
   readonly splitUtf8Bytes?: boolean;
   readonly lineEnding?: '\n' | '\r\n';
   readonly includeKeepAliveComments?: boolean;
-  readonly usage?: {
-    readonly prompt_tokens: number;
-    readonly completion_tokens: number;
-    readonly total_tokens: number;
-  };
+  readonly usage?: MockGatewayUsage;
 }
 
 export interface ToolCallStreamOptions {
@@ -82,6 +86,7 @@ export interface ToolCallStreamOptions {
   readonly argumentsJson: string;
   readonly splitArguments?: boolean;
   readonly delayMs?: number;
+  readonly usage?: MockGatewayUsage;
 }
 
 export interface ResponsesToolCallStreamOptions {
@@ -91,6 +96,7 @@ export interface ResponsesToolCallStreamOptions {
   readonly argumentsJson: string;
   readonly splitArguments?: boolean;
   readonly delayMs?: number;
+  readonly usage?: MockGatewayUsage;
 }
 
 export interface MockGatewayContext {
@@ -145,6 +151,34 @@ function normalizeHeaders(req: IncomingMessage): Record<string, string | undefin
     normalized[key.toLowerCase()] = Array.isArray(value) ? value.join(', ') : value;
   }
   return normalized;
+}
+
+function formatCompletionsUsage(usage: MockGatewayUsage) {
+  return {
+    prompt_tokens: usage.prompt_tokens,
+    completion_tokens: usage.completion_tokens,
+    total_tokens: usage.total_tokens,
+    ...(usage.cached_tokens !== undefined
+      ? { prompt_tokens_details: { cached_tokens: usage.cached_tokens } }
+      : {}),
+    ...(usage.reasoning_tokens !== undefined
+      ? { completion_tokens_details: { reasoning_tokens: usage.reasoning_tokens } }
+      : {}),
+  };
+}
+
+function formatResponsesUsage(usage: MockGatewayUsage) {
+  return {
+    input_tokens: usage.prompt_tokens,
+    output_tokens: usage.completion_tokens,
+    total_tokens: usage.total_tokens,
+    ...(usage.cached_tokens !== undefined
+      ? { input_tokens_details: { cached_tokens: usage.cached_tokens } }
+      : {}),
+    ...(usage.reasoning_tokens !== undefined
+      ? { output_tokens_details: { reasoning_tokens: usage.reasoning_tokens } }
+      : {}),
+  };
 }
 
 function writeBuffer(res: ServerResponse, data: string | Buffer): Promise<void> {
@@ -338,7 +372,7 @@ export async function startMockMagpieServer(
             created,
             model,
             choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
-            ...(options?.usage ? { usage: options.usage } : {}),
+            ...(options?.usage ? { usage: formatCompletionsUsage(options.usage) } : {}),
           },
           { lineEnding: eol }
         );
@@ -409,6 +443,7 @@ export async function startMockMagpieServer(
           created,
           model,
           choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+          ...(options.usage ? { usage: formatCompletionsUsage(options.usage) } : {}),
         });
         await ctx.sendDone();
         recorded.finishedNormally = true;
@@ -506,15 +541,7 @@ export async function startMockMagpieServer(
               id: responseId,
               status: 'completed',
               output,
-              ...(options?.usage
-                ? {
-                    usage: {
-                      input_tokens: options.usage.prompt_tokens,
-                      output_tokens: options.usage.completion_tokens,
-                      total_tokens: options.usage.total_tokens,
-                    },
-                  }
-                : {}),
+              ...(options?.usage ? { usage: formatResponsesUsage(options.usage) } : {}),
             },
           },
           { event: 'response.completed', lineEnding: eol }
@@ -610,6 +637,7 @@ export async function startMockMagpieServer(
               id: responseId,
               status: 'completed',
               output: [doneItem],
+              ...(options.usage ? { usage: formatResponsesUsage(options.usage) } : {}),
             },
           },
           { event: 'response.completed' }

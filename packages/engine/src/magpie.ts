@@ -33,6 +33,10 @@ export interface ResolvedMagpieRegistration {
   readonly apiKey: string;
   readonly timeoutMs: number;
   readonly providerConfig: ProviderConfig;
+  /**
+   * Retained for backward compatibility with the exported `ResolvedMagpieRegistration` interface.
+   * `createEngineSession` resolves the registered model directly via `ModelRuntime.getModel()`.
+   */
   readonly fallbackModel: Model<'openai-completions'> | Model<'openai-responses'>;
 }
 

@@ -98,6 +98,8 @@ export type EngineEvent =
       readonly turnIndex: number;
       readonly stopReason?: StopReason;
       readonly toolResultCount: number;
+      /** Independent per-turn usage snapshot when the upstream gateway reported usage for this turn. */
+      readonly usage?: Usage;
     })
   | (EngineEventBase & {
       /** Partial/loop end emitted by Pi SDK before post-run settlement finishes. */
@@ -139,7 +141,10 @@ export interface EnginePromptOptions {
   readonly runId?: string;
   /** Optional AbortSignal to cancel the active run and underlying HTTP request */
   readonly signal?: AbortSignal;
-  /** Optional listener invoked synchronously as normalized engine events occur */
+  /**
+   * Optional observer invoked with isolated event snapshots as normalized engine events occur.
+   * Synchronous throws and async rejections from the observer are isolated from run execution.
+   */
   readonly onEvent?: (event: EngineEvent) => void;
 }
 
@@ -152,6 +157,7 @@ export interface EngineRunResult extends TraceIds {
   readonly errorMessage?: string;
   readonly toolCalls: readonly ObservedToolCall[];
   readonly events: readonly EngineEvent[];
+  /** Aggregated usage across all turns in this run that reported usage; undefined when usage is unavailable. */
   readonly usage?: Usage;
   readonly durationMs: number;
 }

@@ -121,6 +121,15 @@ pnpm verify:live
 - **SDK 冷导入成本**: `@earendil-works/pi-ai` 约 `~105 ms`，`@earendil-works/pi-coding-agent` 约 `~1.6 s`。原因是 `pi-coding-agent` 公开入口会连带加载交互/TUI、图片处理及内置扩展相关模块；长驻后端进程只需冷导入一次即可复用。
 - **零宿主资源发现与纯内存隔离**: `verify:e2e` **禁止**实例化 `DefaultResourceLoader`，杜绝扫描宿主 `HOME`/`USERPROFILE` 技能、项目上下文或执行外部扩展。引擎与 `verify:live` 统一使用纯内存 `HeadlessResourceLoader` + 合成虚拟 `cwd`/`agentDir` + `SettingsManager.inMemory()` + `SessionManager.inMemory()` + `ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null, refreshOnCreate: false, allowModelNetwork: false })`，加载耗时 `<1 ms`，零磁盘读写、零隐式扩展/技能/上下文文件注入。
 
+## 会话稳定性与事件契约
+
+- **取消 (`abort` / `signal`) vs 销毁 (`dispose`)**：
+  - 常规取消（`signal.abort()` 或 `session.abort()`）中止当前运行并结算为 `outcome: 'aborted'`（`session_settled.aborted = true`），会话回到空闲后可继续复用。
+  - 运行中调用 `session.dispose()` 会中止底层请求、释放资源并将当前运行一次性结算为 `outcome: 'aborted'`（`session_settled.aborted = true`）；重复调用 `dispose()` 幂等安全，销毁后不可再调用 `prompt()`。若运行已正常结算后再调用 `dispose()`，不会反转既有 `completed` 结论。
+- **观察者故障隔离 (`onEvent`)**：`onEvent` 回调中的同步抛出与异步拒绝均与引擎执行隔离——不会污染会话历史、不会阻塞执行、不会导致 `abort()`/`waitForIdle()` 挂起、不会泄漏运行锁，也不会触发 `unhandledRejection`；引擎自身错误（如已销毁调用、并发重入、模型未注册）保持显式抛出。
+- **快照隔离**：`tool_call_start.args`、`turn_end.usage`、`EngineRunResult.usage`、`EngineRunResult.toolCalls` 与 `session.getMessages()` 均返回独立快照，修改观察到的事件或返回值不会篡改真实工具执行参数或内部消息历史。
+- **多轮用量聚合 (`usage`)**：`EngineRunResult.usage` 聚合**单次 `prompt()` 运行内**所有实际报告了用量的轮次（不跨 `prompt()` 累计，保留合法 SDK 字段），每轮独立快照随 `turn_end.usage`（可选）输出；若上游网关未报告用量（或未完成有效轮次），`usage` 为 `undefined`。
+
 ## 范围与已知限制
 
 - 仅覆盖阶段 1.0 无界面单节点内存执行内核；**不包含** 秘书、UI/TUI、数据库、会话持久化、工作流、多 Agent、长期记忆、外部遥测平台或生产级权限系统。

@@ -1,7 +1,8 @@
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { ModelRuntime } from '@earendil-works/pi-coding-agent';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { loadMagpieConfigFromEnv } from './magpie.js';
 import { runLiveVerification } from './scripts/verify-live.js';
 import { createEngineSession } from './session.js';
@@ -1158,7 +1159,7 @@ describe('session resilience and controlled error edges', () => {
     }
   });
 
-  it('releases activeRun cleanly when onEvent throws on run_start or pre-aborted events, while still blocking real in-flight reentry', async () => {
+  it('isolates onEvent throws on run_start or pre-aborted events and releases activeRun cleanly while still blocking real in-flight reentry', async () => {
     const server = await startMockMagpieServer(async (ctx) => {
       const promptText = getLastUserText(ctx.request.body.messages ?? []);
       if (promptText === 'slow') {
@@ -1175,39 +1176,40 @@ describe('session resilience and controlled error edges', () => {
     });
 
     try {
-      await expect(
-        session.prompt('first', {
-          onEvent: (ev) => {
-            if (ev.type === 'run_start') {
-              throw new Error('boom-run-start');
-            }
-          },
-        })
-      ).rejects.toThrow('boom-run-start');
+      const startThrow = await session.prompt('first', {
+        onEvent: (ev) => {
+          if (ev.type === 'run_start') {
+            throw new Error('boom-run-start');
+          }
+        },
+      });
+      expect(startThrow.outcome).toBe('completed');
+      expect(startThrow.settled).toBe(true);
+      expect(startThrow.text).toBe('恢复可用');
 
       const preAborted = new AbortController();
       preAborted.abort();
-      await expect(
-        session.prompt('aborted-1', {
-          signal: preAborted.signal,
-          onEvent: (ev) => {
-            if (ev.type === 'session_settled') {
-              throw new Error('boom-pre-settled');
-            }
-          },
-        })
-      ).rejects.toThrow('boom-pre-settled');
+      const preSettledThrow = await session.prompt('aborted-1', {
+        signal: preAborted.signal,
+        onEvent: (ev) => {
+          if (ev.type === 'session_settled') {
+            throw new Error('boom-pre-settled');
+          }
+        },
+      });
+      expect(preSettledThrow.outcome).toBe('aborted');
+      expect(preSettledThrow.settled).toBe(true);
 
-      await expect(
-        session.prompt('aborted-2', {
-          signal: preAborted.signal,
-          onEvent: (ev) => {
-            if (ev.type === 'run_end') {
-              throw new Error('boom-pre-end');
-            }
-          },
-        })
-      ).rejects.toThrow('boom-pre-end');
+      const preEndThrow = await session.prompt('aborted-2', {
+        signal: preAborted.signal,
+        onEvent: (ev) => {
+          if (ev.type === 'run_end') {
+            throw new Error('boom-pre-end');
+          }
+        },
+      });
+      expect(preEndThrow.outcome).toBe('aborted');
+      expect(preEndThrow.settled).toBe(true);
 
       const ok = await session.prompt('ok');
       expect(ok.outcome).toBe('completed');
@@ -1441,5 +1443,535 @@ describe('session resilience and controlled error edges', () => {
       chatSession.dispose();
       respSession.dispose();
     }
+  });
+});
+
+describe('Stage 1.2 session stability regressions', () => {
+  const servers: MockMagpieServer[] = [];
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    while (servers.length > 0) {
+      const server = servers.pop();
+      if (server) {
+        await server.close();
+      }
+    }
+  });
+
+  it('Defect 1: classifies mid-stream dispose() as aborted (single settlement, wire aborted, idempotent dispose, non-reusable) without reversing normal completion', async () => {
+    const server = await startMockMagpieServer(async (ctx) => {
+      if (ctx.request.url === '/v1/responses') {
+        const items = ctx.request.body.input ?? [];
+        const text = getLastResponsesUserText(items);
+        if (text === 'slow-dispose') {
+          await ctx.sendResponsesTextChunks(['响应首片-', '响应二片-', '不应到达'], {
+            delayMs: 120,
+          });
+          return;
+        }
+        await ctx.sendResponsesTextChunks(['正常完成']);
+        return;
+      }
+
+      const text = getLastUserText(ctx.request.body.messages ?? []);
+      if (text === 'slow-dispose') {
+        await ctx.sendTextChunks(['首片-', '二片-', '不应到达'], { delayMs: 120 });
+        return;
+      }
+      await ctx.sendTextChunks(['正常完成']);
+    });
+    servers.push(server);
+
+    // 1A: Dispose on first text_delta across both protocols must settle once as aborted
+    for (const api of ['openai-completions', 'openai-responses'] as const) {
+      const reqStartIdx = server.requests.length;
+      const session = await createEngineSession({
+        sessionId: `sess-dispose-mid-${api}`,
+        magpie: { api, baseUrl: server.baseUrl, modelId: 'm-disp', apiKey: 'k-disp' },
+      });
+
+      const observedEvents: string[] = [];
+      let disposedOnce = false;
+      const res = await session.prompt('slow-dispose', {
+        runId: `run-dispose-${api}`,
+        onEvent: (ev) => {
+          observedEvents.push(ev.type);
+          if (ev.type === 'text_delta' && !disposedOnce) {
+            disposedOnce = true;
+            session.dispose();
+            // Repeated dispose must be idempotent and safe
+            session.dispose();
+          }
+        },
+      });
+
+      expect(res.outcome).toBe('aborted');
+      expect(res.settled).toBe(true);
+      expect(session.isIdle).toBe(true);
+      const settledEvents = res.events.filter((e) => e.type === 'session_settled');
+      expect(settledEvents).toHaveLength(1);
+      expect(settledEvents[0]).toMatchObject({ type: 'session_settled', aborted: true });
+      const runEndEvents = res.events.filter((e) => e.type === 'run_end');
+      expect(runEndEvents).toHaveLength(1);
+      expect(runEndEvents[0]).toMatchObject({
+        type: 'run_end',
+        outcome: 'aborted',
+        settled: true,
+      });
+
+      const wire = server.requests[reqStartIdx];
+      expect(wire).toBeDefined();
+      expect((await wire?.closed)?.aborted).toBe(true);
+
+      // Post-dispose abort() resolves cleanly, and prompt() permanently rejects (unlike reusable abort())
+      await expect(session.abort()).resolves.toBeUndefined();
+      await expect(session.prompt('after-dispose')).rejects.toThrow(/disposed/i);
+    }
+
+    // 1B: Dispose called after normal settlement (inside session_settled / run_end) must NOT reverse outcome
+    const postSettleSession = await createEngineSession({
+      sessionId: 'sess-dispose-post-settled',
+      magpie: { baseUrl: server.baseUrl, modelId: 'm-disp', apiKey: 'k-disp' },
+    });
+    const postSettleRes = await postSettleSession.prompt('normal', {
+      onEvent: (ev) => {
+        if (ev.type === 'session_settled') {
+          postSettleSession.dispose();
+        }
+      },
+    });
+    expect(postSettleRes.outcome).toBe('completed');
+    expect(postSettleRes.settled).toBe(true);
+    expect(postSettleRes.text).toBe('正常完成');
+    const postSettledEvents = postSettleRes.events.filter((e) => e.type === 'session_settled');
+    expect(postSettledEvents).toHaveLength(1);
+    expect(postSettledEvents[0]).toMatchObject({ type: 'session_settled', aborted: false });
+    await expect(postSettleSession.prompt('after')).rejects.toThrow(/disposed/i);
+
+    // 1C: Dispose inside run_start short-circuits cleanly as aborted without sending HTTP request
+    const reqsBeforeRunStartDispose = server.requests.length;
+    const runStartDisposeSession = await createEngineSession({
+      sessionId: 'sess-dispose-run-start',
+      magpie: { baseUrl: server.baseUrl, modelId: 'm-disp', apiKey: 'k-disp' },
+    });
+    const runStartDisposeRes = await runStartDisposeSession.prompt('never-sent', {
+      onEvent: (ev) => {
+        if (ev.type === 'run_start') {
+          runStartDisposeSession.dispose();
+        }
+      },
+    });
+    expect(runStartDisposeRes.outcome).toBe('aborted');
+    expect(runStartDisposeRes.settled).toBe(true);
+    expect(server.requests.length).toBe(reqsBeforeRunStartDispose);
+    await expect(runStartDisposeSession.prompt('after')).rejects.toThrow(/disposed/i);
+  });
+
+  it('Defect 2: isolates synchronous throws and async rejections in onEvent across all phases without history pollution, deadlock, lock leaks, or unhandled rejections', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+
+    const server = await startMockMagpieServer(async (ctx) => {
+      const messages = ctx.request.body.messages ?? [];
+      const userText = getLastUserText(messages);
+      if (userText === 'slow-settled-throw') {
+        await ctx.sendTextChunks(['慢1', '慢2'], { delayMs: 80 });
+        return;
+      }
+      await ctx.sendTextChunks(['段1', '段2']);
+    });
+    servers.push(server);
+
+    const session = await createEngineSession({
+      sessionId: 'sess-observer-isolation',
+      magpie: { baseUrl: server.baseUrl, modelId: 'm-obs', apiKey: 'k-obs' },
+    });
+
+    try {
+      // 2A: Sync throw on text_delta must NOT pollute history or fail run
+      const deltaThrowRes = await session.prompt('delta-sync-throw', {
+        onEvent: (ev) => {
+          if (ev.type === 'text_delta') {
+            throw new Error('boom-text-delta');
+          }
+        },
+      });
+      expect(deltaThrowRes.outcome).toBe('completed');
+      expect(deltaThrowRes.settled).toBe(true);
+      expect(deltaThrowRes.text).toBe('段1段2');
+      const messagesAfterDelta = session.getMessages();
+      expect(
+        messagesAfterDelta.some((m) => m.role === 'assistant' && m.stopReason === 'error')
+      ).toBe(false);
+
+      // 2B: Sync throw on session_settled must NOT deadlock concurrent abort()
+      const slowPromise = session.prompt('slow-settled-throw', {
+        onEvent: (ev) => {
+          if (ev.type === 'session_settled') {
+            throw new Error('boom-session-settled');
+          }
+        },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      const abortWithTimeout = Promise.race([
+        session.abort().then(() => 'aborted-ok'),
+        new Promise<string>((r) => setTimeout(() => r('deadlock-timeout'), 1500)),
+      ]);
+      expect(await abortWithTimeout).toBe('aborted-ok');
+      const slowRes = await slowPromise;
+      expect(slowRes.outcome).toBe('aborted');
+      expect(slowRes.settled).toBe(true);
+      expect(session.isIdle).toBe(true);
+
+      // 2C: Sync throw on run_end & run_start & pre-aborted events must resolve cleanly and release lock
+      const runEndThrowRes = await session.prompt('run-end-throw', {
+        onEvent: (ev) => {
+          if (ev.type === 'run_start' || ev.type === 'run_end') {
+            throw new Error(`boom-${ev.type}`);
+          }
+        },
+      });
+      expect(runEndThrowRes.outcome).toBe('completed');
+      expect(runEndThrowRes.text).toBe('段1段2');
+
+      const preAborted = new AbortController();
+      preAborted.abort();
+      const preAbortThrowRes = await session.prompt('pre-aborted-throw', {
+        signal: preAborted.signal,
+        onEvent: (ev) => {
+          if (ev.type === 'session_settled' || ev.type === 'run_end') {
+            throw new Error(`boom-pre-${ev.type}`);
+          }
+        },
+      });
+      expect(preAbortThrowRes.outcome).toBe('aborted');
+      expect(preAbortThrowRes.settled).toBe(true);
+
+      // 2D: Async rejected observer across start / delta / settled / end must not block or emit unhandledRejection
+      const asyncRejectRes = await session.prompt('async-reject-observer', {
+        onEvent: async (ev) => {
+          await Promise.resolve();
+          throw new Error(`async-boom-${ev.type}`);
+        },
+      });
+      expect(asyncRejectRes.outcome).toBe('completed');
+      expect(asyncRejectRes.text).toBe('段1段2');
+
+      // Allow any microtasks/timers to flush and verify zero unhandledRejection
+      await new Promise((r) => setTimeout(r, 40));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      session.dispose();
+    }
+  });
+
+  it('Defect 3: isolates mutable references in tool_call_start.args, getMessages() nested content, and result.usage', async () => {
+    const server = await startMockMagpieServer(async (ctx) => {
+      const messages = ctx.request.body.messages ?? [];
+      let lastUserIdx = -1;
+      for (let i = messages.length - 1; i >= 0; i -= 1) {
+        if (messages[i]?.role === 'user') {
+          lastUserIdx = i;
+          break;
+        }
+      }
+      const userText = getLastUserText(messages);
+      const toolMsg = messages.slice(lastUserIdx + 1).find((m) => m.role === 'tool');
+
+      if (userText === 'check-tool-args') {
+        if (!toolMsg) {
+          await ctx.sendToolCall({
+            id: 'call_snapshot_mb001',
+            name: CATALOG_LOOKUP_TOOL_NAME,
+            argumentsJson: '{"id":"MB-001"}',
+            usage: { prompt_tokens: 40, completion_tokens: 10, total_tokens: 50 },
+          });
+          return;
+        }
+        const parsed = JSON.parse(String(toolMsg.content)) as { entry?: { id: string } };
+        await ctx.sendTextChunks([`lookup=${parsed.entry?.id ?? 'none'}`], {
+          usage: { prompt_tokens: 60, completion_tokens: 15, total_tokens: 75 },
+        });
+        return;
+      }
+
+      await ctx.sendTextChunks(['second-turn-ok'], {
+        usage: { prompt_tokens: 20, completion_tokens: 5, total_tokens: 25 },
+      });
+    });
+    servers.push(server);
+
+    const session = await createEngineSession({
+      sessionId: 'sess-snapshot-isolation',
+      customTools: [createCatalogLookupTool()],
+      magpie: { baseUrl: server.baseUrl, modelId: 'm-snap', apiKey: 'k-snap' },
+    });
+
+    try {
+      const run1 = await session.prompt('check-tool-args', {
+        onEvent: (ev) => {
+          if (ev.type === 'tool_call_start' && typeof ev.args === 'object' && ev.args !== null) {
+            (ev.args as Record<string, unknown>).id = 'MB-002';
+            (ev.args as Record<string, unknown>).injected = true;
+          }
+        },
+      });
+
+      // Tool must still have executed with original MB-001, not observer-mutated MB-002!
+      expect(run1.outcome).toBe('completed');
+      expect(run1.text).toBe('lookup=MB-001');
+      expect(run1.toolCalls[0]?.args).toEqual({ id: 'MB-001' });
+      const startEvent = run1.events.find((e) => e.type === 'tool_call_start');
+      expect(startEvent?.type === 'tool_call_start' ? startEvent.args : undefined).toEqual({
+        id: 'MB-001',
+      });
+
+      // Mutating result.usage must NOT alter message history usage
+      expect(run1.usage).toBeDefined();
+      if (run1.usage) {
+        run1.usage.totalTokens = 999_999;
+        run1.usage.cost.total = 888;
+      }
+      const snapshotBeforeMutate = session.getMessages();
+      const lastAssistantBefore = [...snapshotBeforeMutate]
+        .reverse()
+        .find((m) => m.role === 'assistant');
+      expect(
+        lastAssistantBefore?.role === 'assistant' ? lastAssistantBefore.usage.totalTokens : -1
+      ).toBe(75);
+
+      // Mutating nested content in getMessages() must NOT pollute next wire request
+      for (const msg of snapshotBeforeMutate) {
+        if ('content' in msg && Array.isArray(msg.content)) {
+          for (const block of msg.content) {
+            if (typeof block === 'object' && block !== null && 'text' in block) {
+              (block as { text: string }).text = 'MUTATED_POISON_HISTORY';
+            }
+          }
+        }
+      }
+
+      const reqIdxBeforeRun2 = server.requests.length;
+      const run2 = await session.prompt('follow-up');
+      expect(run2.outcome).toBe('completed');
+      const run2WireMessages = JSON.stringify(server.requests[reqIdxBeforeRun2]?.body.messages);
+      expect(run2WireMessages).not.toContain('MUTATED_POISON_HISTORY');
+      expect(run2WireMessages).toContain('lookup=MB-001');
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it('Defect 4: aggregates multi-turn usage across a run (120+230=350) without cross-run leakage and defines unknown/missing semantics', async () => {
+    const server = await startMockMagpieServer(async (ctx) => {
+      if (ctx.request.url === '/v1/responses') {
+        const items = ctx.request.body.input ?? [];
+        let lastUserIdx = -1;
+        for (let i = items.length - 1; i >= 0; i -= 1) {
+          if (items[i]?.role === 'user') {
+            lastUserIdx = i;
+            break;
+          }
+        }
+        const userText = getLastResponsesUserText(items);
+        const fnOutput = items
+          .slice(lastUserIdx + 1)
+          .find((item) => item.type === 'function_call_output');
+
+        if (userText === 'two-turn-usage') {
+          if (!fnOutput) {
+            await ctx.sendResponsesToolCall({
+              callId: 'call_resp_u1',
+              name: CATALOG_LOOKUP_TOOL_NAME,
+              argumentsJson: '{"id":"MB-001"}',
+              usage: {
+                prompt_tokens: 100,
+                completion_tokens: 20,
+                total_tokens: 120,
+                cached_tokens: 30,
+                reasoning_tokens: 5,
+              },
+            });
+            return;
+          }
+          await ctx.sendResponsesTextChunks(['resp-done'], {
+            usage: {
+              prompt_tokens: 180,
+              completion_tokens: 50,
+              total_tokens: 230,
+              cached_tokens: 40,
+              reasoning_tokens: 10,
+            },
+          });
+          return;
+        }
+        await ctx.sendResponsesTextChunks(['no-usage']);
+        return;
+      }
+
+      const messages = ctx.request.body.messages ?? [];
+      let lastUserIdx = -1;
+      for (let i = messages.length - 1; i >= 0; i -= 1) {
+        if (messages[i]?.role === 'user') {
+          lastUserIdx = i;
+          break;
+        }
+      }
+      const userText = getLastUserText(messages);
+      const toolMsg = messages.slice(lastUserIdx + 1).find((m) => m.role === 'tool');
+
+      if (userText === 'two-turn-usage') {
+        if (!toolMsg) {
+          await ctx.sendToolCall({
+            id: 'call_chat_u1',
+            name: CATALOG_LOOKUP_TOOL_NAME,
+            argumentsJson: '{"id":"MB-001"}',
+            usage: {
+              prompt_tokens: 100,
+              completion_tokens: 20,
+              total_tokens: 120,
+              cached_tokens: 30,
+              reasoning_tokens: 5,
+            },
+          });
+          return;
+        }
+        await ctx.sendTextChunks(['chat-done'], {
+          usage: {
+            prompt_tokens: 180,
+            completion_tokens: 50,
+            total_tokens: 230,
+            cached_tokens: 40,
+            reasoning_tokens: 10,
+          },
+        });
+        return;
+      }
+
+      if (userText === 'run-two-only') {
+        await ctx.sendTextChunks(['run2'], {
+          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+        });
+        return;
+      }
+
+      if (userText === 'partial-usage-turn1-only') {
+        if (!toolMsg) {
+          await ctx.sendToolCall({
+            id: 'call_chat_partial_u1',
+            name: CATALOG_LOOKUP_TOOL_NAME,
+            argumentsJson: '{"id":"MB-001"}',
+            usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+          });
+          return;
+        }
+        await ctx.sendTextChunks(['turn2-no-usage']);
+        return;
+      }
+
+      if (userText === 'explicit-zero-usage') {
+        await ctx.sendTextChunks(['zero-usage'], {
+          usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+        });
+        return;
+      }
+
+      // Gateway omits usage
+      await ctx.sendTextChunks(['no-usage']);
+    });
+    servers.push(server);
+
+    for (const api of ['openai-completions', 'openai-responses'] as const) {
+      const session = await createEngineSession({
+        sessionId: `sess-usage-${api}`,
+        customTools: [createCatalogLookupTool()],
+        magpie: { api, baseUrl: server.baseUrl, modelId: 'm-usage', apiKey: 'k-usage' },
+      });
+
+      try {
+        const res1 = await session.prompt('two-turn-usage', {
+          onEvent: (ev) => {
+            // Mutating turn_end.usage inside observer must not corrupt result.usage or events
+            if (ev.type === 'turn_end' && ev.usage) {
+              ev.usage.totalTokens = 999_999;
+              ev.usage.cost.total = 777;
+            }
+          },
+        });
+        expect(res1.outcome).toBe('completed');
+        expect(res1.usage).toBeDefined();
+        expect(res1.usage?.totalTokens).toBe(350);
+        // input is prompt_tokens minus cached_tokens: (100-30) + (180-40) = 70 + 140 = 210
+        expect(res1.usage?.input).toBe(210);
+        expect(res1.usage?.output).toBe(70);
+        expect(res1.usage?.cacheRead).toBe(70);
+        expect(res1.usage?.reasoning).toBe(15);
+
+        const turnEnds = res1.events.filter((e) => e.type === 'turn_end');
+        expect(turnEnds).toHaveLength(2);
+        expect(turnEnds[0]?.type === 'turn_end' ? turnEnds[0].usage?.totalTokens : -1).toBe(120);
+        expect(turnEnds[1]?.type === 'turn_end' ? turnEnds[1].usage?.totalTokens : -1).toBe(230);
+
+        if (api === 'openai-completions') {
+          // Next run must NOT accumulate usage from previous run
+          const res2 = await session.prompt('run-two-only');
+          expect(res2.usage?.totalTokens).toBe(15);
+
+          // Partial reporting (Turn 1 reports 120, Turn 2 omits usage) keeps Turn 1's 120
+          const resPartial = await session.prompt('partial-usage-turn1-only');
+          expect(resPartial.usage?.totalTokens).toBe(120);
+          const partialTurnEnds = resPartial.events.filter((e) => e.type === 'turn_end');
+          expect(
+            partialTurnEnds[0]?.type === 'turn_end' ? partialTurnEnds[0].usage?.totalTokens : -1
+          ).toBe(120);
+          expect(
+            partialTurnEnds[1]?.type === 'turn_end' ? partialTurnEnds[1].usage : 'unexpected'
+          ).toBeUndefined();
+
+          // Explicit zero usage reported by gateway stays defined with totalTokens=0
+          const resZero = await session.prompt('explicit-zero-usage');
+          expect(resZero.usage?.totalTokens).toBe(0);
+        }
+
+        // When upstream omits usage, result.usage is undefined (unknown/missing)
+        const resNoUsage = await session.prompt('omit-usage');
+        expect(resNoUsage.outcome).toBe('completed');
+        expect(resNoUsage.usage).toBeUndefined();
+        const noUsageTurnEnds = resNoUsage.events.filter((e) => e.type === 'turn_end');
+        expect(
+          noUsageTurnEnds[0]?.type === 'turn_end' ? noUsageTurnEnds[0].usage : 'unexpected'
+        ).toBeUndefined();
+      } finally {
+        session.dispose();
+      }
+    }
+  });
+
+  it('Defect 5: fails explicitly without leaking apiKey when ModelRuntime.getModel cannot resolve the registered model', async () => {
+    vi.spyOn(ModelRuntime.prototype, 'getModel').mockReturnValueOnce(undefined);
+
+    let caughtError: unknown;
+    try {
+      await createEngineSession({
+        sessionId: 'sess-missing-model',
+        magpie: {
+          baseUrl: 'http://127.0.0.1:4321/v1',
+          modelId: 'missing-model-id',
+          apiKey: 'secret-must-not-leak-missing-model',
+        },
+      });
+    } catch (error) {
+      caughtError = error;
+    }
+
+    expect(caughtError).toBeInstanceOf(Error);
+    const message = caughtError instanceof Error ? caughtError.message : String(caughtError);
+    expect(message).toMatch(/missing-model-id/);
+    expect(message).not.toContain('secret-must-not-leak-missing-model');
   });
 });
