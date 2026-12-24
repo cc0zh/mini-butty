@@ -68,7 +68,7 @@ try {
 
 ### 1. 稳定提示词拼装与虚拟路径保护（阶段 2.2）
 
-- **固定顺序与去重**：`assembleHostSystemPrompt` 按固定顺序拼装可信系统提示词：`roleBaseline`（未提供或全空白时依次回退到 `systemPrompt`、`DEFAULT_HEADLESS_SYSTEM_PROMPT`）→ `[Host Rules]` → `[Host Skills]` → `[Host Memory]` → 兼容旧选项 `appendSystemPrompt`；自动过滤空白并去重，**不硬编码工具名清单**。
+- **固定顺序与去重**：可信系统提示词按固定顺序拼装：`roleBaseline`（未提供或全空白时依次回退到 `systemPrompt`、`DEFAULT_HEADLESS_SYSTEM_PROMPT`）→ `[Host Rules]` → `[Host Skills]` → `[Host Memory]` → 兼容旧选项 `appendSystemPrompt`；自动过滤空白并去重，**不硬编码工具名清单**（`assembleHostSystemPrompt` 保留为 `@deprecated` 兼容导出）。
 - **空提示词防逃逸**：`HeadlessResourceLoader` 与 Execution Host 均将空串或全空白 `systemPrompt` 稳定回退为 `DEFAULT_HEADLESS_SYSTEM_PROMPT`，杜绝触发 Pi 默认 coding-agent 提示词而暴露 `.pnpm`、`node_modules` 或宿主安装路径。
 - **默认空、零自动发现、信任隔离**：`hostRules` / `skills` / `memory` 默认全空，仅接受调用方显式文本，不扫描磁盘/环境。**禁止把外部不可信内容写入系统提示词**，外部或临时资料应通过 `prompt(..., { transientContext })` 传入。
 - **Windows 虚拟路径保护**：未显式传入 `cwd`（或全空白）时，引擎内部仍使用合成虚拟路径避免 Pi 读取真实 `process.cwd()`，并在发送模型请求（及 `getMessages()`）时移除默认虚拟 `<cwd>` 段，防止 Windows 将 `/virtual/mini-butty` 解析为 `C:/virtual/mini-butty` 或 `D:/virtual/mini-butty` 泄漏宿主盘符；显式传入 `cwd` 时保留其预期语义（POSIX 路径不追加盘符，Windows 路径统一为 `/`）。
@@ -88,7 +88,7 @@ try {
 - **撤权后顶层 `tools` 声明同步**：`EngineSession` 提供最小单调收缩接口 `deactivateTool` / `deactivateAllTools`（底层调用 Pi 公开 `AgentSession.setActiveToolsByName`，**永不可用于开通未授权或内置工具**）。调用 `host.revokeTool` / `host.revokeAllTools` 后，**下一次实际模型请求（含同一 prompt 的工具回填后续请求）顶层 `tools` 不再声明被撤工具**，全撤后默认配置下无任何可调用声明。
 - **实际执行语义与错误码兼容**：
   - 保留 2.1 的全部执行入口校验（销毁、取消、撤权、`policy.authorize` 失败关闭及异步等待后复检）、脱敏与清理。
-  - **已移除声明后模型凭记忆回调**：由于工具已从 `AgentSession` 活动集合移除，Pi SDK 在进入工具包装器前就会在 `prepareToolCall` 直接短路返回 `Tool <name> not found`（真实 `execute` 执行 **0 次**，无参数回显）；Execution Host 在对外事件、`EngineRunResult` 与 `getMessages()` 中仅对已撤工具集合内的该短路错误兼容映射为 `[TOOL_REVOKED]` 拒绝语义（绝不为此重新暴露工具或弱化授权；从未授权的幻觉工具保持原样拒绝）。
+  - **已移除声明后模型凭记忆回调**：由于工具已从 `AgentSession` 活动集合移除，Pi SDK 在进入工具包装器前就会在 `prepareToolCall` 直接短路返回 `Tool <name> not found`（真实 `execute` 执行 **0 次**，无参数回显）；Execution Host 在内部 `message_end` 治理及对外事件、`EngineRunResult` 与 `getMessages()` 中仅对已撤工具集合内的该短路错误兼容映射为 `[TOOL_REVOKED]` 拒绝语义并受 `toolOutput.maxBytes` 约束（绝不为此重新暴露工具或弱化授权；从未授权的幻觉工具保持原样拒绝）。
   - **同轮或异步授权期间撤权**：仍处于当轮工具集合中的调用由 2.1 包装器直接拦截并抛出 `[TOOL_REVOKED]`（真实 `execute` 执行 **0 次**）。
   - 已在途请求不会被修改；已进入真实 `execute` 的动作不能保证回滚（仅传递 `AbortSignal`）。
 
@@ -115,7 +115,8 @@ try {
 - **工具单次输出上限 (`toolOutput`)**：
   - 默认上限为 `32 KiB`（`32768` UTF-8 字节），可通过 `toolOutput.maxBytes` 配置；默认启用小窗口自适应（`adaptToContextWindow: true`），当 `contextWindow < 32768` 时按 `max(512, floor(contextWindow))` 字节收窄上限，避免单次工具结果立即撑爆小窗口。
   - 按**整个工具结果（含多个文本块）**总 UTF-8 字节计量，超限时在 Unicode 码点边界安全保留头尾与诚实省略提示（不切坏 UTF-8 多字节字符或 UTF-16 代理对，原文不落盘、不伪造保存路径），保留非文本块（如 `image`）、`details` 与 `toolCallId` 配对。
-  - 工具抛出错误时**先脱敏再裁剪**，避免截断将已知敏感字段切半而绕过脱敏。
+  - 工具抛出错误及 Pi **执行前参数校验失败**（含多字段 schema 拒绝与畸形 JSON `argumentsError`）均统一**先清理参数回显（`Received arguments:` / V8 畸形 JSON 片段）并脱敏已知敏感字段，再按有效 UTF-8 字节上限裁剪**，避免截断将已知敏感字段切半而绕过脱敏。
+  - **执行前校验错误早期治理与边界**：由于 Pi SDK 1.10.0 的 `tool_result` 钩子仅在工具真实 `execute()` 返回后触发，执行前拒绝（`validateToolArguments` / `argumentsError` / `Tool not found`）会跳过 `tool_result`；Execution Host 通过 Pi 官方 `message_end` 扩展钩子在 `toolResult` 进入 `SessionManager` 历史、`agent.state.messages`、下一次模型 HTTP 请求与压缩摘要前完成统一脱敏与限长（保留安全诊断、`toolCallId` 与 `isError: true`，不把模型此前生成的 assistant `toolCall` 原始参数计入 `toolResult` 预算或篡改纯 `createEngineSession()` 语义）。在 Pi 1.10.0 内部事件顺序中 `tool_execution_end` 先于 `message_end` 触发，Host 边界对 `onEvent` / `toolCalls` / `getMessages()` 同步执行同一治理；同时 `createExecutionHostSession` 刻意不向外部公开暴露原始 `EngineSession` / `SessionManager`。
 - **上下文占用与预算查询 (`getContextUsage()`)**：
   - 直接复用 Pi SDK 公开 `session.getContextUsage()`、`session.getSessionStats()` 与 `calculateContextTokens()`，不自创中文分词或独立估算算法。
   - 严格区分四类指标：

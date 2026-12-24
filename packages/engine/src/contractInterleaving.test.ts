@@ -1604,3 +1604,543 @@ describe('[Pi Adapter Regression] Segmented split-turn summarization cancellatio
     await expect(hostDispose.prompt('after-seg2-dispose')).rejects.toThrow(/disposed/i);
   });
 });
+
+function hasBrokenSurrogatesOrReplacement(text: string): boolean {
+  if (text.includes('\uFFFD')) {
+    return true;
+  }
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+      if (next < 0xdc00 || next > 0xdfff) {
+        return true;
+      }
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+describe('[Contract] Dual-protocol pre-validation tool error budget and redaction', () => {
+  const servers: MockMagpieServer[] = [];
+
+  afterEach(async () => {
+    while (servers.length > 0) {
+      const server = servers.pop();
+      if (server) {
+        await server.close();
+      }
+    }
+  });
+
+  for (const api of PROTOCOLS) {
+    it(`bounds and sanitizes Pi pre-validation tool errors identically to execute errors across Host and wire HTTP (${api})`, async () => {
+      const MAX_BYTES = 512;
+      const PREVAL_SECRET = 'PREVAL_SECRET_TOKEN_987654321';
+      let execCount = 0;
+
+      const multiFieldTool: HostToolDefinition = {
+        name: 'multi_field_ops',
+        label: 'Multi Field Ops',
+        description: 'Requires multiple strongly-typed parameters to exercise schema validation',
+        parameters: Type.Object({
+          action: Type.Union([Type.Literal('read'), Type.Literal('list')]),
+          targetId: Type.String({ minLength: 3 }),
+          region: Type.String(),
+          count: Type.Integer({ minimum: 1 }),
+          apiToken: Type.String(),
+          auditNote: Type.String(),
+          tags: Type.Array(Type.String(), { minItems: 1 }),
+          strictMode: Type.Boolean(),
+          workspaceEnvironmentIdentifier: Type.String({ minLength: 4 }),
+          deploymentNamespaceSelectorCode: Type.String({ minLength: 4 }),
+          retentionPolicyDurationDays: Type.Integer({ minimum: 7 }),
+          executionPriorityLevelNumber: Type.Integer({ minimum: 1, maximum: 5 }),
+          callbackNotificationChannelName: Type.String({ minLength: 3 }),
+          payloadIntegrityChecksumDigest: Type.String({ minLength: 8 }),
+          dryRunVerificationBooleanFlag: Type.Boolean(),
+          secondaryRoutingClusterEndpoint: Type.String({ minLength: 6 }),
+          idempotencyDeduplicationToken: Type.String({ minLength: 6 }),
+        }),
+        async execute(_toolCallId, params) {
+          execCount += 1;
+          const typed = params as { action: string; apiToken: string; auditNote: string };
+          if (typed.action === 'list') {
+            throw new Error(
+              `EXEC_FAIL token=${typed.apiToken} note=${typed.auditNote} detail=${'E'.repeat(1_200)}`
+            );
+          }
+          return {
+            content: [{ type: 'text', text: `EXEC_OK_${'D'.repeat(1_200)}` }],
+            details: {},
+          };
+        },
+      };
+
+      const shortTool: HostToolDefinition = {
+        name: 'short_probe',
+        label: 'Short Probe',
+        description: 'Simple two-field probe for positive control',
+        parameters: Type.Object({
+          mode: Type.Union([Type.Literal('ping'), Type.Literal('pong')]),
+          apiKey: Type.String(),
+        }),
+        async execute() {
+          execCount += 1;
+          return { content: [{ type: 'text', text: 'SHORT_OK' }], details: {} };
+        },
+      };
+
+      const server = await startMockMagpieServer(async (ctx) => {
+        if (isSummarizationRequest(ctx.request)) {
+          await sendTextForApi(ctx, api, ['## Goal\nSummarized safely without secrets.']);
+          return;
+        }
+        const userText = getLastUserTextForApi(ctx, api);
+        const toolOutputs = getToolOutputsFromRequest(ctx, api);
+
+        if (toolOutputs.length === 0) {
+          if (userText.includes('CASE_VALID')) {
+            await sendToolCallForApi(ctx, api, {
+              id: `call_valid_${api}`,
+              name: 'multi_field_ops',
+              args: {
+                action: 'read',
+                targetId: 'ID-100',
+                region: 'cn-east',
+                count: 2,
+                apiToken: PREVAL_SECRET,
+                auditNote: 'ok-note',
+                tags: ['alpha'],
+                strictMode: true,
+                workspaceEnvironmentIdentifier: 'ws-01',
+                deploymentNamespaceSelectorCode: 'ns-01',
+                retentionPolicyDurationDays: 14,
+                executionPriorityLevelNumber: 2,
+                callbackNotificationChannelName: 'ch-1',
+                payloadIntegrityChecksumDigest: '12345678',
+                dryRunVerificationBooleanFlag: false,
+                secondaryRoutingClusterEndpoint: 'cluster-a',
+                idempotencyDeduplicationToken: 'idem-0001',
+              },
+            });
+            return;
+          }
+          if (userText.includes('CASE_EXEC_THROW')) {
+            await sendToolCallForApi(ctx, api, {
+              id: `call_throw_${api}`,
+              name: 'multi_field_ops',
+              args: {
+                action: 'list',
+                targetId: 'ID-200',
+                region: 'cn-east',
+                count: 3,
+                apiToken: PREVAL_SECRET,
+                auditNote: 'secret-audit-note-555',
+                tags: ['beta'],
+                strictMode: false,
+                workspaceEnvironmentIdentifier: 'ws-02',
+                deploymentNamespaceSelectorCode: 'ns-02',
+                retentionPolicyDurationDays: 30,
+                executionPriorityLevelNumber: 3,
+                callbackNotificationChannelName: 'ch-2',
+                payloadIntegrityChecksumDigest: '87654321',
+                dryRunVerificationBooleanFlag: true,
+                secondaryRoutingClusterEndpoint: 'cluster-b',
+                idempotencyDeduplicationToken: 'idem-0002',
+              },
+            });
+            return;
+          }
+          if (userText.includes('CASE_SHORT_POSITIVE')) {
+            await sendToolCallForApi(ctx, api, {
+              id: `call_short_err_${api}`,
+              name: 'short_probe',
+              args: { mode: 'invalid', apiKey: PREVAL_SECRET },
+            });
+            return;
+          }
+          if (userText.includes('CASE_MALFORMED_JSON')) {
+            const rawBroken = `{"apiToken": MALFORMED_SECRET_777, "pad": "${'M'.repeat(900)}"}`;
+            if (api === 'openai-responses') {
+              await ctx.sendResponsesToolCall({
+                callId: `call_malformed_${api}`,
+                name: 'short_probe',
+                argumentsJson: rawBroken,
+              });
+            } else {
+              await ctx.sendToolCall({
+                id: `call_malformed_${api}`,
+                name: 'short_probe',
+                argumentsJson: rawBroken,
+              });
+            }
+            return;
+          }
+          if (userText.includes('CASE_PREVAL_REJECT') || userText.includes('CASE_REVOKED_RECALL')) {
+            await sendToolCallForApi(ctx, api, {
+              id: `call_preval_${api}`,
+              name: 'multi_field_ops',
+              args: {
+                action: 'invalid_action',
+                targetId: 123,
+                count: 'not-an-int',
+                apiToken: PREVAL_SECRET,
+                auditNote: `中文超长敏感备注_${'汉字'.repeat(300)}_${PREVAL_SECRET}`,
+                tags: 'not-an-array',
+                strictMode: 'not-a-bool',
+                workspaceEnvironmentIdentifier: 1,
+                deploymentNamespaceSelectorCode: 2,
+                retentionPolicyDurationDays: 'bad',
+                executionPriorityLevelNumber: 99,
+                callbackNotificationChannelName: false,
+                payloadIntegrityChecksumDigest: 'x',
+                dryRunVerificationBooleanFlag: 'no',
+                secondaryRoutingClusterEndpoint: 999,
+                idempotencyDeduplicationToken: false,
+              },
+            });
+            return;
+          }
+        }
+
+        await sendTextForApi(ctx, api, [`DONE_${api}_${toolOutputs.length}_${'R'.repeat(350)}`]);
+      });
+      servers.push(server);
+
+      const host = await createExecutionHostSession({
+        sessionId: `sess-preval-${api}`,
+        magpie: {
+          api,
+          baseUrl: server.baseUrl,
+          modelId: 'm-preval',
+          apiKey: 'k-preval',
+          contextWindow: 4096,
+        },
+        tools: [
+          {
+            tool: multiFieldTool,
+            sensitiveParams: ['auditNote'],
+            observableArgs: ['action', 'targetId'],
+          },
+          { tool: shortTool },
+        ],
+        policy: { allowedTools: ['multi_field_ops', 'short_probe'] },
+        toolOutput: { maxBytes: MAX_BYTES },
+        compaction: { enabled: false, keepRecentTokens: 80 },
+      });
+
+      try {
+        // 1. Control: valid execution result truncated <= 512B
+        const rValid = await host.prompt(`CASE_VALID ${'P'.repeat(400)}`);
+        expect(execCount).toBe(1);
+        expect(rValid.toolCalls[0]?.isError).toBe(false);
+        expect(
+          Buffer.byteLength(rValid.toolCalls[0]?.resultText ?? '', 'utf8')
+        ).toBeLessThanOrEqual(MAX_BYTES);
+
+        // 2. Control: execute() throw scrubbed and truncated <= 512B
+        const rThrow = await host.prompt(`CASE_EXEC_THROW ${'Q'.repeat(400)}`);
+        expect(execCount).toBe(2);
+        expect(rThrow.toolCalls[0]?.isError).toBe(true);
+        expect(rThrow.toolCalls[0]?.resultText).not.toContain(PREVAL_SECRET);
+        expect(rThrow.toolCalls[0]?.resultText).not.toContain('secret-audit-note-555');
+        expect(
+          Buffer.byteLength(rThrow.toolCalls[0]?.resultText ?? '', 'utf8')
+        ).toBeLessThanOrEqual(MAX_BYTES);
+
+        // 3. Positive control: short pre-validation error keeps useful diagnostic + omission marker under budget
+        const rShort = await host.prompt('CASE_SHORT_POSITIVE');
+        expect(execCount).toBe(2);
+        expect(rShort.toolCalls[0]?.isError).toBe(true);
+        expect(rShort.toolCalls[0]?.toolCallId).toContain(`call_short_err_${api}`);
+        expect(rShort.toolCalls[0]?.resultText).toContain(
+          'Validation failed for tool "short_probe"'
+        );
+        expect(rShort.toolCalls[0]?.resultText).toContain('[Arguments omitted by host redaction]');
+        expect(rShort.toolCalls[0]?.resultText).not.toContain('Received arguments:');
+        expect(rShort.toolCalls[0]?.resultText).not.toContain(PREVAL_SECRET);
+
+        // 3b. Malformed JSON argumentsError: zero V8 JSON snippet or secret leak, bounded <= 512B
+        const reqsBeforeMalformed = server.requests.length;
+        const rMalformed = await host.prompt('CASE_MALFORMED_JSON');
+        expect(execCount).toBe(2);
+        expect(rMalformed.toolCalls[0]?.isError).toBe(true);
+        expect(rMalformed.toolCalls[0]?.toolCallId).toContain(`call_malformed_${api}`);
+        expect(rMalformed.toolCalls[0]?.resultText).not.toContain('MALFORMED_SECRET_777');
+        expect(rMalformed.toolCalls[0]?.resultText).not.toContain('Received arguments:');
+        expect(
+          Buffer.byteLength(rMalformed.toolCalls[0]?.resultText ?? '', 'utf8')
+        ).toBeLessThanOrEqual(MAX_BYTES);
+        const malformedFollowUp = server.requests[reqsBeforeMalformed + 1];
+        expect(malformedFollowUp).toBeDefined();
+        const malformedWireOut = malformedFollowUp
+          ? getToolOutputsFromRequest({ request: malformedFollowUp } as never, api)[0]
+          : undefined;
+        expect(Buffer.byteLength(malformedWireOut ?? '', 'utf8')).toBeLessThanOrEqual(MAX_BYTES);
+        expect(malformedWireOut).not.toContain('MALFORMED_SECRET_777');
+        expect(malformedWireOut).not.toContain('Received arguments:');
+
+        // 4. Target regression: Pi pre-validation failure (execute MUST NOT run)
+        const reqsBeforePreval = server.requests.length;
+        const prevalEvents: EngineEvent[] = [];
+        const rPreval = await host.prompt('CASE_PREVAL_REJECT', {
+          onEvent: (ev) => prevalEvents.push(ev),
+        });
+        expect(execCount).toBe(2);
+        expect(rPreval.outcome).toBe('completed');
+        expect(rPreval.toolCalls).toHaveLength(1);
+        const call = rPreval.toolCalls[0];
+        expect(call?.toolCallId).toContain(`call_preval_${api}`);
+        expect(call?.isError).toBe(true);
+
+        const hostResultBytes = Buffer.byteLength(call?.resultText ?? '', 'utf8');
+        expect(hostResultBytes).toBeLessThanOrEqual(MAX_BYTES);
+        expect(call?.resultText).toContain('Validation failed');
+        expect(call?.resultText).not.toContain('Received arguments:');
+        expect(call?.resultText).not.toContain(PREVAL_SECRET);
+        expect(call?.resultText).not.toContain('中文超长敏感备注');
+        expect(hasBrokenSurrogatesOrReplacement(call?.resultText ?? '')).toBe(false);
+
+        const toolEndEvent = prevalEvents.find((e) => e.type === 'tool_call_end');
+        expect(toolEndEvent?.type).toBe('tool_call_end');
+        if (toolEndEvent?.type === 'tool_call_end') {
+          expect(toolEndEvent.isError).toBe(true);
+          expect(toolEndEvent.toolCallId).toContain(`call_preval_${api}`);
+          expect(Buffer.byteLength(toolEndEvent.resultText, 'utf8')).toBeLessThanOrEqual(MAX_BYTES);
+          expect(toolEndEvent.resultText).not.toContain('Received arguments:');
+          expect(toolEndEvent.resultText).not.toContain(PREVAL_SECRET);
+          expect(hasBrokenSurrogatesOrReplacement(toolEndEvent.resultText)).toBe(false);
+        }
+
+        const hostMessages = host.getMessages();
+        const hostToolResult = hostMessages.find(
+          (m) =>
+            m.role === 'toolResult' &&
+            'toolCallId' in m &&
+            typeof m.toolCallId === 'string' &&
+            m.toolCallId.includes(`call_preval_${api}`)
+        );
+        expect(hostToolResult).toBeDefined();
+        if (hostToolResult && hostToolResult.role === 'toolResult') {
+          const text = hostToolResult.content
+            .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+            .map((b) => b.text)
+            .join('\n');
+          expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(MAX_BYTES);
+          expect(text).not.toContain('Received arguments:');
+          expect(text).not.toContain(PREVAL_SECRET);
+        }
+
+        // Next model HTTP request MUST receive bounded, sanitized tool output & keep assistant toolCall pairing
+        const followUpReq = server.requests[reqsBeforePreval + 1];
+        expect(followUpReq).toBeDefined();
+        const wireToolOutputs = followUpReq
+          ? getToolOutputsFromRequest({ request: followUpReq } as never, api)
+          : [];
+        expect(wireToolOutputs).toHaveLength(1);
+        const wireOutputText = wireToolOutputs[0] ?? '';
+        expect(Buffer.byteLength(wireOutputText, 'utf8')).toBeLessThanOrEqual(MAX_BYTES);
+        expect(wireOutputText).toContain('Validation failed');
+        expect(wireOutputText).not.toContain('Received arguments:');
+        expect(wireOutputText).not.toContain(PREVAL_SECRET);
+        expect(wireOutputText).not.toContain('中文超长敏感备注');
+        expect(hasBrokenSurrogatesOrReplacement(wireOutputText)).toBe(false);
+
+        // Verify assistant's own toolCall on wire was NOT counted into toolResult budget or stripped of pairing
+        if (api === 'openai-responses') {
+          const fnCalls = (followUpReq?.body.input ?? []).filter(
+            (i) => i.type === 'function_call' && i.call_id?.includes(`call_preval_${api}`)
+          );
+          const fnOutputs = (followUpReq?.body.input ?? []).filter(
+            (i) => i.type === 'function_call_output' && i.call_id?.includes(`call_preval_${api}`)
+          );
+          expect(fnCalls.length).toBeGreaterThanOrEqual(1);
+          expect(fnOutputs).toHaveLength(1);
+        } else {
+          const msgs = followUpReq?.body.messages ?? [];
+          const hasAssistantTc = msgs.some((m) =>
+            m.tool_calls?.some((tc) => tc.id === `call_preval_${api}`)
+          );
+          const hasPairedToolRes = msgs.some(
+            (m) => m.role === 'tool' && m.tool_call_id === `call_preval_${api}`
+          );
+          expect(hasAssistantTc).toBe(true);
+          expect(hasPairedToolRes).toBe(true);
+        }
+
+        // 5. Compaction after pre-validation failure must only see bounded, sanitized error text
+        const beforeCompact = server.requests.length;
+        const compactRes = await host.compact();
+        expect(compactRes.outcome).toBe('completed');
+        expect(compactRes.compacted).toBe(true);
+        const compactReqs = server.requests.slice(beforeCompact);
+        expect(compactReqs.length).toBeGreaterThanOrEqual(1);
+        const compactPayload = JSON.stringify(compactReqs);
+        expect(compactPayload).not.toContain(PREVAL_SECRET);
+        expect(compactPayload).not.toContain('MALFORMED_SECRET_777');
+        expect(compactPayload).not.toContain('Received arguments:');
+        expect(compactPayload).not.toContain('中文超长敏感备注');
+
+        // 6. Revocation after pre-validation failure -> removed from wire tools, 0 execution, [TOOL_REVOKED]
+        expect(host.revokeTool('multi_field_ops')).toBe(true);
+        const reqsBeforeRevoked = server.requests.length;
+        const rRevoked = await host.prompt('CASE_REVOKED_RECALL');
+        expect(execCount).toBe(2);
+        expect(rRevoked.toolCalls[0]?.isError).toBe(true);
+        expect(rRevoked.toolCalls[0]?.resultText).toContain('TOOL_REVOKED');
+        expect(
+          Buffer.byteLength(rRevoked.toolCalls[0]?.resultText ?? '', 'utf8')
+        ).toBeLessThanOrEqual(MAX_BYTES);
+        const revokedReq = server.requests[reqsBeforeRevoked];
+        expect(revokedReq).toBeDefined();
+        expect(revokedReq ? getWireToolNames(revokedReq) : []).not.toContain('multi_field_ops');
+      } finally {
+        await host.dispose();
+      }
+    });
+  }
+
+  it('enforces small-window adaptive budget, ultra-small budget, cancellation+reuse, and leaves pure createEngineSession unchanged', async () => {
+    const ADAPTIVE_SECRET = 'ADAPTIVE_SECRET_999111';
+    const multiTool: HostToolDefinition = {
+      name: 'adaptive_multi_tool',
+      label: 'Adaptive Multi Tool',
+      description: 'Tests small-window adaptive cap and ultra-small cap on pre-validation',
+      parameters: Type.Object({
+        a: Type.String({ minLength: 5 }),
+        b: Type.Integer({ minimum: 10 }),
+        c: Type.Boolean(),
+        d: Type.Array(Type.String(), { minItems: 2 }),
+        apiKey: Type.String(),
+        中文说明: Type.String(),
+      }),
+      async execute() {
+        throw new Error('Should never execute when pre-validation fails');
+      },
+    };
+
+    const gate = createDeferred<void>();
+    const followUpArrived = createDeferred<void>();
+
+    const server = await startMockMagpieServer(async (ctx) => {
+      const userText = getLastUserTextForApi(ctx, 'openai-completions');
+      const toolOutputs = getToolOutputsFromRequest(ctx, 'openai-completions');
+      if (toolOutputs.length === 0) {
+        await sendToolCallForApi(ctx, 'openai-completions', {
+          id: 'call_adapt_1',
+          name: 'adaptive_multi_tool',
+          args: {
+            a: 'x',
+            b: 'bad',
+            c: 'bad',
+            d: 'bad',
+            apiKey: ADAPTIVE_SECRET,
+            中文说明: `🚀中文超长内容_${'汉字🚀'.repeat(200)}_${ADAPTIVE_SECRET}`,
+          },
+        });
+        return;
+      }
+      if (userText.includes('ABORT_AFTER_PREVAL')) {
+        followUpArrived.resolve();
+        await gate.promise;
+        if (ctx.isAborted()) {
+          return;
+        }
+      }
+      await sendTextForApi(ctx, 'openai-completions', ['ok-after']);
+    });
+    servers.push(server);
+
+    // 1. Small-window adaptive cap (contextWindow: 1024 -> effectiveMaxBytes = 1024)
+    const smallWindowHost = await createExecutionHostSession({
+      sessionId: 'sess-adapt-1024',
+      magpie: {
+        baseUrl: server.baseUrl,
+        modelId: 'm-adapt',
+        apiKey: 'k-adapt',
+        contextWindow: 1024,
+      },
+      tools: [multiTool],
+      policy: { allowedTools: ['adaptive_multi_tool'] },
+    });
+    try {
+      const reqStart = server.requests.length;
+      const rAdapt = await smallWindowHost.prompt('TEST_ADAPTIVE');
+      expect(rAdapt.toolCalls[0]?.isError).toBe(true);
+      expect(Buffer.byteLength(rAdapt.toolCalls[0]?.resultText ?? '', 'utf8')).toBeLessThanOrEqual(
+        1024
+      );
+      expect(rAdapt.toolCalls[0]?.resultText).not.toContain('Received arguments:');
+      expect(rAdapt.toolCalls[0]?.resultText).not.toContain(ADAPTIVE_SECRET);
+      const adaptFollowUp = server.requests[reqStart + 1];
+      expect(adaptFollowUp).toBeDefined();
+      const wireOut = adaptFollowUp
+        ? getToolOutputsFromRequest({ request: adaptFollowUp } as never, 'openai-completions')[0]
+        : undefined;
+      expect(Buffer.byteLength(wireOut ?? '', 'utf8')).toBeLessThanOrEqual(1024);
+      expect(wireOut).not.toContain('Received arguments:');
+      expect(wireOut).not.toContain(ADAPTIVE_SECRET);
+    } finally {
+      await smallWindowHost.dispose();
+    }
+
+    // 2. Ultra-small budget (maxBytes: 48) + abort & reuse regression
+    const ultraSmallHost = await createExecutionHostSession({
+      sessionId: 'sess-ultra-48',
+      magpie: {
+        baseUrl: server.baseUrl,
+        modelId: 'm-ultra',
+        apiKey: 'k-ultra',
+      },
+      tools: [multiTool],
+      policy: { allowedTools: ['adaptive_multi_tool'] },
+      toolOutput: { maxBytes: 48, adaptToContextWindow: false },
+    });
+    try {
+      const ac = new AbortController();
+      const abortPromise = ultraSmallHost.prompt('ABORT_AFTER_PREVAL', { signal: ac.signal });
+      await withTimeout(followUpArrived.promise, 5_000, 'follow-up arrival after pre-validation');
+      ac.abort();
+      gate.resolve();
+      const rAborted = await withTimeout(abortPromise, 5_000, 'aborted pre-validation prompt');
+      expect(rAborted.outcome).toBe('aborted');
+      expect(rAborted.settled).toBe(true);
+      expect(rAborted.toolCalls[0]?.isError).toBe(true);
+      expect(
+        Buffer.byteLength(rAborted.toolCalls[0]?.resultText ?? '', 'utf8')
+      ).toBeLessThanOrEqual(48);
+      expect(hasBrokenSurrogatesOrReplacement(rAborted.toolCalls[0]?.resultText ?? '')).toBe(false);
+
+      // Session remains reusable after abort
+      const rReuse = await ultraSmallHost.prompt('REUSE_AFTER_ABORT');
+      expect(rReuse.outcome).toBe('completed');
+      expect(rReuse.toolCalls[0]?.isError).toBe(true);
+      expect(Buffer.byteLength(rReuse.toolCalls[0]?.resultText ?? '', 'utf8')).toBeLessThanOrEqual(
+        48
+      );
+      expect(hasBrokenSurrogatesOrReplacement(rReuse.toolCalls[0]?.resultText ?? '')).toBe(false);
+    } finally {
+      await ultraSmallHost.dispose();
+    }
+
+    // 3. Pure createEngineSession semantics remain unchanged (no Host truncation/redaction applied)
+    const pureEngine = await createEngineSession({
+      sessionId: 'sess-pure-engine-preval',
+      magpie: { baseUrl: server.baseUrl, modelId: 'm-pure', apiKey: 'k-pure' },
+      customTools: [multiTool],
+    });
+    try {
+      const rPure = await pureEngine.prompt('TEST_PURE_ENGINE');
+      expect(rPure.outcome).toBe('completed');
+      expect(rPure.toolCalls[0]?.isError).toBe(true);
+      expect(rPure.toolCalls[0]?.resultText).toContain('Received arguments:');
+      expect(rPure.toolCalls[0]?.resultText).toContain(ADAPTIVE_SECRET);
+    } finally {
+      pureEngine.dispose();
+    }
+  });
+});

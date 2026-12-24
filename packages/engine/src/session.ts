@@ -71,8 +71,13 @@ export interface InternalCompactionGuard {
   readonly sanitizeErrorMessage: (message: string) => string;
 }
 
+export interface InternalToolResultGuard {
+  readonly sanitizeToolResultMessage: (message: AgentMessage) => AgentMessage | undefined;
+}
+
 export interface InternalEngineSessionOptions {
   readonly compactionGuard?: InternalCompactionGuard;
+  readonly toolResultGuard?: InternalToolResultGuard;
 }
 
 /**
@@ -624,6 +629,7 @@ export async function createEngineSessionInternal(
   });
 
   const compactionGuard = internalOptions?.compactionGuard;
+  const toolResultGuard = internalOptions?.toolResultGuard;
   const compactionStreamFn: StreamFn = (model, context, streamOptions) =>
     modelRuntime.streamSimple(model, context, {
       ...streamOptions,
@@ -751,6 +757,17 @@ export async function createEngineSessionInternal(
                 };
                 return { cancel: true };
               }
+            },
+          }
+        : {}),
+      ...(toolResultGuard
+        ? {
+            onMessageEnd(event) {
+              if (event.message.role !== 'toolResult') {
+                return undefined;
+              }
+              const replacement = toolResultGuard.sanitizeToolResultMessage(event.message);
+              return replacement ? { message: replacement } : undefined;
             },
           }
         : {}),

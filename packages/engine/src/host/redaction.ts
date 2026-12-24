@@ -1,4 +1,5 @@
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
+import type { ImageContent, TextContent } from '@earendil-works/pi-ai';
 import type { CompactionResult, SessionEntry } from '@earendil-works/pi-coding-agent';
 import { cloneRunInputCacheStats, cloneTurnInputCacheStats } from '../inputCache.js';
 import type { PiCompactionPreparation } from '../session.js';
@@ -10,6 +11,11 @@ import type {
   EngineRunResult,
   ObservedToolCall,
 } from '../types.js';
+import {
+  limitToolResultOutput,
+  type ToolContentBlock,
+  truncateToolOutputText,
+} from './toolOutput.js';
 import type { HostRedactionOptions, ToolArgRedactionMode } from './types.js';
 
 export const REDACTED_VALUE = '[REDACTED]';
@@ -21,6 +27,8 @@ const DEFAULT_SENSITIVE_KEY_PATTERN =
   /(?:pass(?:word|wd)?|pwd|secret|token|api[-_]?key|access[-_]?key|private[-_]?key|client[-_]?secret|auth(?:orization)?|credential|cookie|bearer|jwt|signature|sig[-_]?key|encryption[-_]?key|session[-_]?(?:key|secret|token))/iu;
 
 const PI_VALIDATION_RECEIVED_ARGS_PATTERN = /\r?\n\r?\nReceived arguments:[\s\S]*$/u;
+const PI_MALFORMED_JSON_ECHO_PATTERN =
+  /^(Invalid arguments for tool "[^"]+"):[^\r\n]*\bis not valid JSON\b[^\r\n]*/mu;
 
 export interface ToolRedactionRule {
   readonly sensitiveParams: ReadonlySet<string>;
@@ -546,7 +554,8 @@ export function sanitizeCompactionPreparation(
   config: SessionRedactorConfig,
   scrubValuesByCallId: Map<string, readonly string[]>,
   knownSensitiveValues: Set<string>,
-  revokedTools?: ReadonlySet<string>
+  revokedTools?: ReadonlySet<string>,
+  maxToolErrorBytes?: number
 ): PiCompactionPreparation {
   indexSensitiveValuesFromHistory(
     [...preparation.messagesToSummarize, ...preparation.turnPrefixMessages],
@@ -561,14 +570,16 @@ export function sanitizeCompactionPreparation(
     config,
     scrubValuesByCallId,
     revokedTools,
-    knownSensitiveValues
+    knownSensitiveValues,
+    maxToolErrorBytes
   );
   const sanitizedTurnPrefix = sanitizeEngineMessages(
     stripTransientContextMessages(preparation.turnPrefixMessages),
     config,
     scrubValuesByCallId,
     revokedTools,
-    knownSensitiveValues
+    knownSensitiveValues,
+    maxToolErrorBytes
   );
   const sanitizedPreviousSummary =
     preparation.previousSummary !== undefined
@@ -616,10 +627,9 @@ export function sanitizeToolErrorText(
   scrubValues: readonly string[] = []
 ): string {
   try {
-    let cleaned = rawText.replace(
-      PI_VALIDATION_RECEIVED_ARGS_PATTERN,
-      '\n\n[Arguments omitted by host redaction]'
-    );
+    let cleaned = rawText
+      .replace(PI_VALIDATION_RECEIVED_ARGS_PATTERN, '\n\n[Arguments omitted by host redaction]')
+      .replace(PI_MALFORMED_JSON_ECHO_PATTERN, '$1: Malformed JSON arguments');
     for (const secret of scrubValues) {
       if (secret.length > 0 && cleaned.includes(secret)) {
         cleaned = cleaned.split(secret).join(REDACTED_VALUE);
@@ -642,12 +652,169 @@ function normalizeRevokedToolErrorText(
   return rawText;
 }
 
+export interface GovernToolErrorOptions {
+  readonly scrubValues?: readonly string[];
+  readonly revokedTools?: ReadonlySet<string>;
+  readonly knownSensitiveValues?: ReadonlySet<string>;
+  readonly maxBytes?: number;
+}
+
+/**
+ * Unified fail-closed governance for Host tool error texts (execute throws, Pi pre-validation
+ * errors, malformed JSON argumentsError, and revoked tool calls):
+ * 1. Normalizes revoked tool short-circuits to `[TOOL_REVOKED]`
+ * 2. Strips Pi's `Received arguments:` echo block and scrubs tracked arg/sensitive values FIRST
+ * 3. Enforces UTF-8 byte budget AFTER redaction so truncation never splits a secret across a cut
+ */
+export function governToolErrorText(
+  toolName: string,
+  rawText: string,
+  options?: GovernToolErrorOptions
+): string {
+  try {
+    const normalized = normalizeRevokedToolErrorText(toolName, rawText, options?.revokedTools);
+    let cleaned = sanitizeToolErrorText(normalized, options?.scrubValues);
+    if (options?.knownSensitiveValues && options.knownSensitiveValues.size > 0) {
+      cleaned = scrubKnownSensitiveText(cleaned, options.knownSensitiveValues);
+    }
+    if (options?.maxBytes !== undefined) {
+      return truncateToolOutputText(cleaned, options.maxBytes).text;
+    }
+    return cleaned;
+  } catch {
+    if (options?.maxBytes !== undefined) {
+      return truncateToolOutputText(REDACTED_ERROR_FALLBACK, options.maxBytes).text;
+    }
+    return REDACTED_ERROR_FALLBACK;
+  }
+}
+
+function isTextBlock(
+  block: TextContent | ImageContent | ToolContentBlock | unknown
+): block is TextContent {
+  return (
+    typeof block === 'object' &&
+    block !== null &&
+    (block as { type?: unknown }).type === 'text' &&
+    typeof (block as { text?: unknown }).text === 'string'
+  );
+}
+
+function hasNonEmptyDetails(details: unknown): boolean {
+  if (details === undefined || details === null) {
+    return false;
+  }
+  if (isPlainRecord(details)) {
+    return Object.keys(details).length > 0;
+  }
+  return true;
+}
+
+/**
+ * Governs a `toolResult` AgentMessage inside Pi's `message_end` lifecycle hook BEFORE it enters
+ * session history, `turn_end`, compaction, or the next model HTTP request.
+ * Returns `undefined` when the message already satisfies Host budget and redaction invariants.
+ */
+export function sanitizeHostToolResultMessage(
+  message: AgentMessage,
+  options: {
+    readonly scrubValuesByCallId: ReadonlyMap<string, readonly string[]>;
+    readonly revokedTools?: ReadonlySet<string>;
+    readonly knownSensitiveValues?: ReadonlySet<string>;
+    readonly maxBytes: number;
+  }
+): AgentMessage | undefined {
+  if (typeof message !== 'object' || message === null || !('role' in message)) {
+    return undefined;
+  }
+  if (message.role !== 'toolResult') {
+    return undefined;
+  }
+
+  const toolCallId =
+    'toolCallId' in message && typeof message.toolCallId === 'string' ? message.toolCallId : '';
+  const toolName =
+    'toolName' in message && typeof message.toolName === 'string' ? message.toolName : '';
+  const isError = 'isError' in message && message.isError === true;
+
+  try {
+    const rawContent = Array.isArray(message.content) ? message.content : [];
+    if (!isError) {
+      const limited = limitToolResultOutput({ content: rawContent }, options.maxBytes);
+      if (!limited.truncated) {
+        return undefined;
+      }
+      return {
+        ...message,
+        content: limited.result.content,
+      } as AgentMessage;
+    }
+
+    const textBlocks: TextContent[] = [];
+    for (const block of rawContent) {
+      if (isTextBlock(block)) {
+        textBlocks.push(block);
+      }
+    }
+    const combinedText =
+      textBlocks.length === 1
+        ? (textBlocks[0]?.text ?? '')
+        : textBlocks.map((block) => block.text).join('\n');
+
+    const scrubValues = options.scrubValuesByCallId.get(toolCallId);
+    const governedText = governToolErrorText(toolName, combinedText, {
+      ...(scrubValues !== undefined ? { scrubValues } : {}),
+      ...(options.revokedTools !== undefined ? { revokedTools: options.revokedTools } : {}),
+      ...(options.knownSensitiveValues !== undefined
+        ? { knownSensitiveValues: options.knownSensitiveValues }
+        : {}),
+      maxBytes: options.maxBytes,
+    });
+
+    const detailsDirty = 'details' in message && hasNonEmptyDetails(message.details);
+    if (textBlocks.length <= 1 && governedText === combinedText && !detailsDirty) {
+      return undefined;
+    }
+
+    const nextContent: Array<TextContent | ImageContent | ToolContentBlock> = [];
+    let inserted = false;
+    for (const block of rawContent) {
+      if (isTextBlock(block)) {
+        if (!inserted) {
+          nextContent.push({ type: 'text', text: governedText });
+          inserted = true;
+        }
+        continue;
+      }
+      nextContent.push(block as TextContent | ImageContent | ToolContentBlock);
+    }
+    if (!inserted && governedText.length > 0) {
+      nextContent.push({ type: 'text', text: governedText });
+    }
+
+    return {
+      ...message,
+      content: nextContent,
+      details: {},
+    } as AgentMessage;
+  } catch {
+    const fallbackText = truncateToolOutputText(REDACTED_ERROR_FALLBACK, options.maxBytes).text;
+    return {
+      ...message,
+      content: [{ type: 'text', text: fallbackText }],
+      details: {},
+      isError: true,
+    } as AgentMessage;
+  }
+}
+
 export function sanitizeEngineEvent(
   event: EngineEvent,
   config: SessionRedactorConfig,
   scrubValuesByCallId: ReadonlyMap<string, readonly string[]>,
   revokedTools?: ReadonlySet<string>,
-  knownSensitiveValues?: ReadonlySet<string>
+  knownSensitiveValues?: ReadonlySet<string>,
+  maxToolErrorBytes?: number
 ): EngineEvent {
   switch (event.type) {
     case 'tool_call_start':
@@ -655,17 +822,21 @@ export function sanitizeEngineEvent(
         ...event,
         args: sanitizeToolArguments(event.toolName, event.toolCallId, event.args, config),
       };
-    case 'tool_call_end':
+    case 'tool_call_end': {
       if (!event.isError) {
         return { ...event };
       }
+      const scrubValues = scrubValuesByCallId.get(event.toolCallId);
       return {
         ...event,
-        resultText: sanitizeToolErrorText(
-          normalizeRevokedToolErrorText(event.toolName, event.resultText, revokedTools),
-          scrubValuesByCallId.get(event.toolCallId)
-        ),
+        resultText: governToolErrorText(event.toolName, event.resultText, {
+          ...(scrubValues !== undefined ? { scrubValues } : {}),
+          ...(revokedTools !== undefined ? { revokedTools } : {}),
+          ...(knownSensitiveValues !== undefined ? { knownSensitiveValues } : {}),
+          ...(maxToolErrorBytes !== undefined ? { maxBytes: maxToolErrorBytes } : {}),
+        }),
       };
+    }
     case 'turn_end':
       return {
         ...event,
@@ -696,17 +867,22 @@ export function sanitizeObservedToolCall(
   toolCall: ObservedToolCall,
   config: SessionRedactorConfig,
   scrubValuesByCallId: ReadonlyMap<string, readonly string[]>,
-  revokedTools?: ReadonlySet<string>
+  revokedTools?: ReadonlySet<string>,
+  knownSensitiveValues?: ReadonlySet<string>,
+  maxToolErrorBytes?: number
 ): ObservedToolCall {
+  const scrubValues = scrubValuesByCallId.get(toolCall.toolCallId);
   return {
     ...toolCall,
     args: sanitizeToolArguments(toolCall.toolName, toolCall.toolCallId, toolCall.args, config),
     ...(toolCall.isError
       ? {
-          resultText: sanitizeToolErrorText(
-            normalizeRevokedToolErrorText(toolCall.toolName, toolCall.resultText, revokedTools),
-            scrubValuesByCallId.get(toolCall.toolCallId)
-          ),
+          resultText: governToolErrorText(toolCall.toolName, toolCall.resultText, {
+            ...(scrubValues !== undefined ? { scrubValues } : {}),
+            ...(revokedTools !== undefined ? { revokedTools } : {}),
+            ...(knownSensitiveValues !== undefined ? { knownSensitiveValues } : {}),
+            ...(maxToolErrorBytes !== undefined ? { maxBytes: maxToolErrorBytes } : {}),
+          }),
         }
       : {}),
   };
@@ -730,7 +906,8 @@ export function sanitizeEngineRunResult(
   config: SessionRedactorConfig,
   scrubValuesByCallId: ReadonlyMap<string, readonly string[]>,
   revokedTools?: ReadonlySet<string>,
-  knownSensitiveValues?: ReadonlySet<string>
+  knownSensitiveValues?: ReadonlySet<string>,
+  maxToolErrorBytes?: number
 ): EngineRunResult {
   return {
     ...result,
@@ -748,10 +925,24 @@ export function sanitizeEngineRunResult(
         }
       : {}),
     events: result.events.map((event) =>
-      sanitizeEngineEvent(event, config, scrubValuesByCallId, revokedTools, knownSensitiveValues)
+      sanitizeEngineEvent(
+        event,
+        config,
+        scrubValuesByCallId,
+        revokedTools,
+        knownSensitiveValues,
+        maxToolErrorBytes
+      )
     ),
     toolCalls: result.toolCalls.map((call) =>
-      sanitizeObservedToolCall(call, config, scrubValuesByCallId, revokedTools)
+      sanitizeObservedToolCall(
+        call,
+        config,
+        scrubValuesByCallId,
+        revokedTools,
+        knownSensitiveValues,
+        maxToolErrorBytes
+      )
     ),
   };
 }
@@ -761,7 +952,8 @@ export function sanitizeEngineCompactResult(
   config: SessionRedactorConfig,
   scrubValuesByCallId: ReadonlyMap<string, readonly string[]>,
   revokedTools?: ReadonlySet<string>,
-  knownSensitiveValues?: ReadonlySet<string>
+  knownSensitiveValues?: ReadonlySet<string>,
+  maxToolErrorBytes?: number
 ): EngineCompactResult {
   return {
     ...result,
@@ -772,7 +964,14 @@ export function sanitizeEngineCompactResult(
       ? { errorMessage: scrubKnownSensitiveText(result.errorMessage, knownSensitiveValues) }
       : {}),
     events: result.events.map((event) =>
-      sanitizeEngineEvent(event, config, scrubValuesByCallId, revokedTools, knownSensitiveValues)
+      sanitizeEngineEvent(
+        event,
+        config,
+        scrubValuesByCallId,
+        revokedTools,
+        knownSensitiveValues,
+        maxToolErrorBytes
+      )
     ),
   };
 }
@@ -789,7 +988,8 @@ export function sanitizeEngineMessages(
   config: SessionRedactorConfig,
   scrubValuesByCallId: ReadonlyMap<string, readonly string[]>,
   revokedTools?: ReadonlySet<string>,
-  knownSensitiveValues?: ReadonlySet<string>
+  knownSensitiveValues?: ReadonlySet<string>,
+  maxToolErrorBytes?: number
 ): readonly AgentMessage[] {
   return messages.map((message) => {
     if (typeof message !== 'object' || message === null || !('role' in message)) {
@@ -842,26 +1042,44 @@ export function sanitizeEngineMessages(
       const toolName =
         'toolName' in message && typeof message.toolName === 'string' ? message.toolName : '';
       const scrubValues = scrubValuesByCallId.get(toolCallId);
-      const sanitizedContent = Array.isArray(message.content)
-        ? message.content.map((block) => {
-            if (
-              typeof block === 'object' &&
-              block !== null &&
-              block.type === 'text' &&
-              'text' in block &&
-              typeof block.text === 'string'
-            ) {
-              return {
-                ...block,
-                text: sanitizeToolErrorText(
-                  normalizeRevokedToolErrorText(toolName, block.text, revokedTools),
-                  scrubValues
-                ),
-              };
-            }
-            return block;
-          })
-        : message.content;
+      const rawContent = Array.isArray(message.content) ? message.content : [];
+      const textBlocks: TextContent[] = [];
+      for (const block of rawContent) {
+        if (isTextBlock(block)) {
+          textBlocks.push(block);
+        }
+      }
+
+      if (textBlocks.length === 0) {
+        return {
+          ...message,
+          details: {},
+        } as AgentMessage;
+      }
+
+      const combinedText =
+        textBlocks.length === 1
+          ? (textBlocks[0]?.text ?? '')
+          : textBlocks.map((block) => block.text).join('\n');
+      const governedText = governToolErrorText(toolName, combinedText, {
+        ...(scrubValues !== undefined ? { scrubValues } : {}),
+        ...(revokedTools !== undefined ? { revokedTools } : {}),
+        ...(knownSensitiveValues !== undefined ? { knownSensitiveValues } : {}),
+        ...(maxToolErrorBytes !== undefined ? { maxBytes: maxToolErrorBytes } : {}),
+      });
+
+      const sanitizedContent: Array<TextContent | ImageContent | ToolContentBlock> = [];
+      let inserted = false;
+      for (const block of rawContent) {
+        if (isTextBlock(block)) {
+          if (!inserted) {
+            sanitizedContent.push({ type: 'text', text: governedText });
+            inserted = true;
+          }
+          continue;
+        }
+        sanitizedContent.push(block as TextContent | ImageContent | ToolContentBlock);
+      }
 
       return {
         ...message,

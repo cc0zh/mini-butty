@@ -7,6 +7,8 @@ import {
   type Extension,
   type ExtensionContext,
   type LoadExtensionsResult,
+  type MessageEndEvent,
+  type MessageEndEventResult,
   type PromptTemplate,
   type ProviderStreamEvent,
   type ResourceDiagnostic,
@@ -38,6 +40,10 @@ export interface HeadlessInMemoryHooks {
     event: SessionBeforeCompactEvent,
     ctx: ExtensionContext
   ) => Promise<SessionBeforeCompactResult | undefined> | SessionBeforeCompactResult | undefined;
+  readonly onMessageEnd?: (
+    event: MessageEndEvent,
+    ctx: ExtensionContext
+  ) => Promise<MessageEndEventResult | undefined> | MessageEndEventResult | undefined;
 }
 
 export interface HeadlessResourceLoaderOptions {
@@ -90,6 +96,12 @@ function buildHeadlessInMemoryExtension(hooks: HeadlessInMemoryHooks | undefined
     const fn = hooks.onSessionBeforeCompact;
     handlers.set('session_before_compact', [
       async (event, ctx) => fn(event as SessionBeforeCompactEvent, ctx as ExtensionContext),
+    ]);
+  }
+  if (hooks.onMessageEnd) {
+    const fn = hooks.onMessageEnd;
+    handlers.set('message_end', [
+      async (event, ctx) => fn(event as MessageEndEvent, ctx as ExtensionContext),
     ]);
   }
 

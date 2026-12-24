@@ -1,7 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { DEFAULT_MAGPIE_CONTEXT_WINDOW } from '../magpie.js';
-import { createEngineSessionInternal, type InternalCompactionGuard } from '../session.js';
+import {
+  createEngineSessionInternal,
+  type InternalCompactionGuard,
+  type InternalToolResultGuard,
+} from '../session.js';
 import type {
   EngineCompactOptions,
   EngineCompactResult,
@@ -17,6 +21,7 @@ import {
   buildRedactorConfig,
   extractScrubValues,
   extractSensitiveValues,
+  governToolErrorText,
   type SessionRedactorConfig,
   sanitizeCompactionPreparation,
   sanitizeCompactionResult,
@@ -24,15 +29,10 @@ import {
   sanitizeEngineEvent,
   sanitizeEngineMessages,
   sanitizeEngineRunResult,
-  sanitizeToolErrorText,
-  scrubKnownSensitiveText,
+  sanitizeHostToolResultMessage,
   type ToolRedactionRule,
 } from './redaction.js';
-import {
-  limitToolResultOutput,
-  resolveToolOutputLimits,
-  truncateToolOutputText,
-} from './toolOutput.js';
+import { limitToolResultOutput, resolveToolOutputLimits } from './toolOutput.js';
 import type {
   CreateExecutionHostSessionOptions,
   ExecutionHostSession,
@@ -446,11 +446,11 @@ export async function createExecutionHostSession(
                 extractScrubValues(toolName, params, redactorConfig);
               // Scrub known sensitive/redacted argument values FIRST so truncation can never
               // split a secret across the cut boundary and leak an unscrubbed fragment.
-              const safeMessage = sanitizeToolErrorText(formatSafeError(error), scrubValues);
-              const boundedMessage = truncateToolOutputText(
-                safeMessage,
-                toolOutputLimits.effectiveMaxBytes
-              ).text;
+              const boundedMessage = governToolErrorText(toolName, formatSafeError(error), {
+                scrubValues,
+                knownSensitiveValues,
+                maxBytes: toolOutputLimits.effectiveMaxBytes,
+              });
               throw new Error(boundedMessage);
             }
           })();
@@ -481,17 +481,26 @@ export async function createExecutionHostSession(
           redactorConfig,
           scrubValuesByCallId,
           knownSensitiveValues,
-          revokedTools
+          revokedTools,
+          toolOutputLimits.effectiveMaxBytes
         );
       },
       sanitizeResult(result) {
         return sanitizeCompactionResult(result, knownSensitiveValues);
       },
       sanitizeErrorMessage(message) {
-        return scrubKnownSensitiveText(
-          sanitizeToolErrorText(message, [...knownSensitiveValues]),
-          knownSensitiveValues
-        );
+        return governToolErrorText('', message, { knownSensitiveValues });
+      },
+    };
+
+    const toolResultGuard: InternalToolResultGuard = {
+      sanitizeToolResultMessage(message) {
+        return sanitizeHostToolResultMessage(message, {
+          scrubValuesByCallId,
+          revokedTools,
+          knownSensitiveValues,
+          maxBytes: toolOutputLimits.effectiveMaxBytes,
+        });
       },
     };
 
@@ -507,7 +516,7 @@ export async function createExecutionHostSession(
         ...(wrappedCustomTools.length > 0 ? { customTools: wrappedCustomTools } : {}),
         ...(options.compaction !== undefined ? { compaction: options.compaction } : {}),
       },
-      { compactionGuard }
+      { compactionGuard, toolResultGuard }
     );
     resolvedSessionId = engineSession.sessionId;
 
@@ -613,7 +622,8 @@ export async function createExecutionHostSession(
                     redactorConfig,
                     scrubValuesByCallId,
                     revokedTools,
-                    knownSensitiveValues
+                    knownSensitiveValues,
+                    toolOutputLimits.effectiveMaxBytes
                   );
                   notifyHostObserver(promptOptions.onEvent, safeEvent);
                 }
@@ -625,7 +635,8 @@ export async function createExecutionHostSession(
               redactorConfig,
               scrubValuesByCallId,
               revokedTools,
-              knownSensitiveValues
+              knownSensitiveValues,
+              toolOutputLimits.effectiveMaxBytes
             );
           } finally {
             externalSignal?.removeEventListener('abort', onExternalAbort);
@@ -696,7 +707,8 @@ export async function createExecutionHostSession(
                         redactorConfig,
                         scrubValuesByCallId,
                         revokedTools,
-                        knownSensitiveValues
+                        knownSensitiveValues,
+                        toolOutputLimits.effectiveMaxBytes
                       );
                       notifyHostObserver(compactOnEvent, safeEvent);
                     },
@@ -709,7 +721,8 @@ export async function createExecutionHostSession(
               redactorConfig,
               scrubValuesByCallId,
               revokedTools,
-              knownSensitiveValues
+              knownSensitiveValues,
+              toolOutputLimits.effectiveMaxBytes
             );
           } finally {
             externalSignal?.removeEventListener('abort', onExternalAbort);
@@ -743,7 +756,8 @@ export async function createExecutionHostSession(
           redactorConfig,
           scrubValuesByCallId,
           revokedTools,
-          knownSensitiveValues
+          knownSensitiveValues,
+          toolOutputLimits.effectiveMaxBytes
         );
       },
       dispose(): Promise<HostDisposeResult> {

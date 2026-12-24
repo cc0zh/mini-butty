@@ -4,6 +4,14 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { assembleHostSystemPrompt } from './host/promptAssembly.js';
 import {
+  buildRedactorConfig,
+  governToolErrorText,
+  REDACTED_ERROR_FALLBACK,
+  REDACTED_VALUE,
+  sanitizeHostToolResultMessage,
+  sanitizeToolErrorText,
+} from './host/redaction.js';
+import {
   limitToolResultOutput,
   resolveToolOutputLimits,
   sliceHeadUtf8,
@@ -422,5 +430,121 @@ describe('[Module Boundary] Engine implementation must not reverse-depend on Hos
 
     const indexSource = readFileSync(join(srcDir, 'index.ts'), 'utf8');
     expect(indexSource).toMatch(/from\s+['"]\.\/host\/index\.js['"]/);
+  });
+});
+
+describe('[Module Unit] tool error governance and message_end guard', () => {
+  it('sanitizes malformed JSON V8 snippets, scrubs secrets before truncation, and handles ultra-small budgets', () => {
+    const malformed =
+      'Invalid arguments for tool "ops": Unexpected token \'S\', ..."apiToken": "SUPER_SECRET_XYZ"... is not valid JSON\n\nReceived arguments:\n{"apiToken": "SUPER_SECRET_XYZ"}';
+    const governed = governToolErrorText('ops', malformed, { maxBytes: 512 });
+    expect(governed).toContain('Invalid arguments for tool "ops": Malformed JSON arguments');
+    expect(governed).not.toContain('SUPER_SECRET_XYZ');
+    expect(governed).not.toContain('Received arguments:');
+    expect(Buffer.byteLength(governed, 'utf8')).toBeLessThanOrEqual(512);
+
+    // Scrub BEFORE truncate even when secret sits right at a small cut boundary
+    const boundarySecret = 'BOUNDARY_KEY_778899';
+    const raw = `Error: ${'A'.repeat(24)}${boundarySecret}${'B'.repeat(400)}`;
+    const bounded = governToolErrorText('ops', raw, {
+      scrubValues: [boundarySecret],
+      maxBytes: 120,
+    });
+    expect(Buffer.byteLength(bounded, 'utf8')).toBeLessThanOrEqual(120);
+    expect(bounded).not.toContain(boundarySecret);
+    expect(bounded).not.toContain('BOUNDARY_KEY');
+    expect(bounded).not.toContain('778899');
+
+    // Ultra-small cap (12B) with CJK + emoji remains valid UTF-8
+    const tiny = governToolErrorText('ops', '错误：🚀中文长诊断信息', { maxBytes: 12 });
+    expect(Buffer.byteLength(tiny, 'utf8')).toBeLessThanOrEqual(12);
+    expect(hasBrokenSurrogatesOrReplacement(tiny)).toBe(false);
+
+    // Fallback when scrubValues has non-array/unexpected input
+    expect(sanitizeToolErrorText('safe error', [])).toBe('safe error');
+    expect(REDACTED_ERROR_FALLBACK).toBe('[TOOL_ERROR_REDACTED]');
+  });
+
+  it('governs toolResult messages without touching assistant toolCalls or double-truncating clean results', () => {
+    const assistantMsg = {
+      role: 'assistant' as const,
+      content: [{ type: 'toolCall' as const, id: 'c1', name: 'ops', arguments: { apiKey: 'RAW' } }],
+      api: 'openai-completions' as const,
+      provider: 'magpie',
+      model: 'm',
+      usage: {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: 'toolUse' as const,
+      timestamp: 1,
+    };
+    expect(
+      sanitizeHostToolResultMessage(assistantMsg, {
+        scrubValuesByCallId: new Map(),
+        maxBytes: 64,
+      })
+    ).toBeUndefined();
+
+    // Clean, already-bounded error toolResult returns undefined (no double-truncation)
+    const cleanErr = {
+      role: 'toolResult' as const,
+      toolCallId: 'c2',
+      toolName: 'ops',
+      content: [{ type: 'text' as const, text: 'already bounded' }],
+      details: {},
+      isError: true,
+      timestamp: 2,
+    };
+    expect(
+      sanitizeHostToolResultMessage(cleanErr, {
+        scrubValuesByCallId: new Map(),
+        maxBytes: 64,
+      })
+    ).toBeUndefined();
+
+    // Multi-block error toolResult with image block preserves image, clears details, bounds text
+    const img = { type: 'image' as const, data: 'AQID', mimeType: 'image/png' };
+    const multiErr = {
+      role: 'toolResult' as const,
+      toolCallId: 'c3',
+      toolName: 'ops',
+      content: [
+        { type: 'text' as const, text: `PART1_${'甲'.repeat(100)}` },
+        img,
+        { type: 'text' as const, text: 'PART2\n\nReceived arguments:\n{"secret":"VAL_999"}' },
+      ],
+      details: { rawArgs: { secret: 'VAL_999' } },
+      isError: true,
+      timestamp: 3,
+    };
+    const replaced = sanitizeHostToolResultMessage(multiErr, {
+      scrubValuesByCallId: new Map([['c3', ['VAL_999']]]),
+      knownSensitiveValues: new Set(['VAL_999']),
+      maxBytes: 256,
+    });
+    expect(replaced).toBeDefined();
+    if (replaced && replaced.role === 'toolResult') {
+      expect(replaced.toolCallId).toBe('c3');
+      expect(replaced.isError).toBe(true);
+      expect(replaced.details).toEqual({});
+      expect(replaced.content.filter((b) => b.type === 'image')).toEqual([img]);
+      const txt = replaced.content
+        .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+        .map((b) => b.text)
+        .join('');
+      expect(Buffer.byteLength(txt, 'utf8')).toBeLessThanOrEqual(256);
+      expect(txt).not.toContain('Received arguments:');
+      expect(txt).not.toContain('VAL_999');
+    }
+
+    // Sanity reference so buildRedactorConfig/REDACTED_VALUE stay verified together
+    const cfg = buildRedactorConfig(undefined, new Map());
+    expect(cfg.mode).toBe('redact-all');
+    expect(REDACTED_VALUE).toBe('[REDACTED]');
   });
 });

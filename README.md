@@ -21,6 +21,7 @@ packages/engine/src/
   types.ts                   配置、事件、结果与关联 ID 类型
   magpie.ts                  Magpie 显式 OpenAI-compatible 注册与 MAGPIE_* 环境变量解析
   resourceLoader.ts          纯内存 HeadlessResourceLoader（禁用目录扫描与资源发现）
+  transientContext.ts        纯内部临时上下文格式化与消息类型标识（无 Host 反向依赖）
   session.ts                 基于 createAgentSession 的无界面内存会话封装
   host/                      阶段 2.1 Execution Host（工具校验装配、实例级权限与撤权、失败关闭脱敏、幂等回收）
   tools/catalogLookup.ts     无副作用、确定性的内存只读目录查询工具

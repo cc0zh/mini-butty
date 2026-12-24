@@ -1638,4 +1638,87 @@ describe('[Internal Adapter] Fail-closed internal compactionGuard rejection', ()
       engineWithThrowingGuard.dispose();
     }
   });
+
+  it('governs raw internal toolResult in Pi SessionManager/engine messages BEFORE entering history via toolResultGuard', async () => {
+    const RAW_GUARD_SECRET = 'RAW_GUARD_SECRET_445566';
+    const server = await startMockMagpieServer(async (ctx) => {
+      const toolOutputs = getToolOutputsFromRequest(ctx, 'openai-completions');
+      if (toolOutputs.length === 0) {
+        await sendToolCallForApi(ctx, 'openai-completions', {
+          id: 'call_raw_guard_1',
+          name: 'guarded_schema_tool',
+          args: { requiredField: 123, secretParam: RAW_GUARD_SECRET, padding: 'Z'.repeat(800) },
+        });
+        return;
+      }
+      await sendTextForApi(ctx, 'openai-completions', ['raw-guard-ok']);
+    });
+    servers.push(server);
+
+    const { createEngineSessionInternal } = await import('./session.js');
+    const { sanitizeHostToolResultMessage } = await import('./host/redaction.js');
+    const schemaTool: HostToolDefinition = {
+      name: 'guarded_schema_tool',
+      label: 'Guarded Schema Tool',
+      description: 'Probes raw internal Pi message_end guard',
+      parameters: Type.Object({
+        requiredField: Type.String({ minLength: 10 }),
+        secretParam: Type.String(),
+        padding: Type.String(),
+      }),
+      async execute() {
+        throw new Error('Should not execute');
+      },
+    };
+
+    const engine = await createEngineSessionInternal(
+      {
+        sessionId: 'sess-raw-toolresult-guard',
+        magpie: { baseUrl: server.baseUrl, modelId: 'm-raw-guard', apiKey: 'k-raw-guard' },
+        customTools: [schemaTool],
+      },
+      {
+        toolResultGuard: {
+          sanitizeToolResultMessage(message) {
+            return sanitizeHostToolResultMessage(message, {
+              scrubValuesByCallId: new Map([['call_raw_guard_1', [RAW_GUARD_SECRET]]]),
+              knownSensitiveValues: new Set([RAW_GUARD_SECRET]),
+              maxBytes: 256,
+            });
+          },
+        },
+      }
+    );
+
+    try {
+      const result = await engine.prompt('TRIGGER_RAW_GUARD');
+      expect(result.outcome).toBe('completed');
+      // Verify the raw EngineSession.getMessages() (backed directly by Pi's internal messages)
+      // ALREADY holds the governed toolResult (assistant toolCall arguments remain untouched raw in pure Engine!).
+      const rawMessages = engine.getMessages();
+      const rawAssistant = rawMessages.find((m) => m.role === 'assistant');
+      expect(rawAssistant).toBeDefined();
+      if (rawAssistant && rawAssistant.role === 'assistant') {
+        const tc = rawAssistant.content.find((b) => b.type === 'toolCall');
+        expect(tc && tc.type === 'toolCall' ? tc.arguments : undefined).toMatchObject({
+          secretParam: RAW_GUARD_SECRET,
+        });
+      }
+      const rawToolResult = rawMessages.find((m) => m.role === 'toolResult');
+      expect(rawToolResult).toBeDefined();
+      if (rawToolResult && rawToolResult.role === 'toolResult') {
+        expect(rawToolResult.toolCallId).toBe('call_raw_guard_1');
+        expect(rawToolResult.isError).toBe(true);
+        const rawText = rawToolResult.content
+          .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+          .map((b) => b.text)
+          .join('\n');
+        expect(Buffer.byteLength(rawText, 'utf8')).toBeLessThanOrEqual(256);
+        expect(rawText).not.toContain('Received arguments:');
+        expect(rawText).not.toContain(RAW_GUARD_SECRET);
+      }
+    } finally {
+      engine.dispose();
+    }
+  });
 });
