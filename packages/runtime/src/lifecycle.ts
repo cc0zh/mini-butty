@@ -1,10 +1,14 @@
-import type { ExecutionHostSession, HostDisposeResult } from '@mini-butty/engine';
+import type {
+  EngineEvent,
+  ExecutionHostSession,
+  HostDisposeResult,
+  TransientContextItem,
+} from '@mini-butty/engine';
 import { RuntimeError } from './errors.js';
 import type {
   InterruptionResolutionStrategy,
   PersistedInterruptionInfo,
   QueueCancellationReason,
-  RuntimeSendOptions,
   RuntimeSendResult,
   SessionBusyPolicy,
   SessionQueueConfig,
@@ -80,9 +84,11 @@ export interface QueuedSendItem {
   readonly deliveryId: string;
   readonly id: string;
   readonly input: string;
-  readonly options: RuntimeSendOptions | undefined;
+  readonly transientContext: readonly TransientContextItem[] | undefined;
+  readonly signal: AbortSignal | undefined;
+  readonly onEvent: ((event: EngineEvent) => void) | undefined;
   readonly enqueuedAt: string;
-  readonly promise: Promise<RuntimeSendResult>;
+  readonly settlement: Promise<RuntimeSendResult>;
   cancelled: boolean;
   settled: boolean;
   cleanupAbortListener: () => void;

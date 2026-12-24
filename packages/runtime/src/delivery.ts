@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type { TransientContextInput } from '@mini-butty/engine';
+import type { TransientContextInput, TransientContextItem } from '@mini-butty/engine';
 import { RuntimeError, type RuntimeErrorCode } from './errors.js';
 import type { QueuedSendItem } from './lifecycle.js';
 import type {
@@ -33,7 +33,7 @@ export interface ActiveDeliveryEntry {
   readonly acceptedAt: string;
   readonly payloadDigest: string;
   status: 'queued' | 'running';
-  readonly promise: Promise<RuntimeSendResult>;
+  readonly settlement: Promise<RuntimeSendResult>;
 }
 
 export interface SettledDeliveryEntry {
@@ -95,14 +95,18 @@ function normalizeNonBlank(value: string | undefined): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-function canonicalizeTransientContext(
+/**
+ * Captures a fresh, isolated transient-context snapshot once at acceptance without freezing
+ * or mutating the caller's input objects.
+ */
+export function snapshotTransientContext(
   input: TransientContextInput | undefined
-): readonly { readonly label?: string; readonly content: string }[] | undefined {
+): readonly TransientContextItem[] | undefined {
   if (input === undefined) {
     return undefined;
   }
   const rawItems = Array.isArray(input) ? input : [input];
-  const normalized: Array<{ readonly label?: string; readonly content: string }> = [];
+  const normalized: TransientContextItem[] = [];
   for (const item of rawItems) {
     if (typeof item === 'string') {
       const content = normalizeNonBlank(item);
@@ -131,7 +135,7 @@ export function computeDeliveryPayloadDigest(
   const canonical = JSON.stringify({
     input,
     explicitRunId: explicitRunId ?? null,
-    transientContext: canonicalizeTransientContext(transientContext) ?? null,
+    transientContext: snapshotTransientContext(transientContext) ?? null,
   });
   return createHash('sha256').update(canonical, 'utf8').digest('hex');
 }
@@ -189,6 +193,16 @@ export function guardResultPromise<T>(promise: Promise<T>): Promise<T> {
 }
 
 /**
+ * Derives an isolated caller-facing result Promise so the internal settlement value, the first
+ * caller, every concurrent retry, and the settled cache each own independent result clones.
+ */
+export function deriveIsolatedResultPromise(
+  settlement: Promise<RuntimeSendResult>
+): Promise<RuntimeSendResult> {
+  return guardResultPromise(settlement.then((result) => structuredClone(result)));
+}
+
+/**
  * Per-loaded-session bounded delivery idempotency ledger.
  * Active (`queued` / `running`) deliveries are never evicted; settled deliveries are retained
  * up to `maxSettledEntries` (default 128) in compact form without `events`, `onEvent`, or `transientContext`.
@@ -219,7 +233,7 @@ export class DeliveryLedger {
     readonly runId: string;
     readonly acceptedAt: string;
     readonly payloadDigest: string;
-    readonly promise: Promise<RuntimeSendResult>;
+    readonly settlement: Promise<RuntimeSendResult>;
   }): void {
     this.#settled.delete(params.deliveryId);
     this.#active.set(params.deliveryId, {
@@ -229,7 +243,7 @@ export class DeliveryLedger {
       acceptedAt: params.acceptedAt,
       payloadDigest: params.payloadDigest,
       status: 'queued',
-      promise: params.promise,
+      settlement: params.settlement,
     });
   }
 
@@ -339,7 +353,7 @@ export class DeliveryLedger {
         initialStatus,
         deduplicated: true,
         ...(queueIndex >= 0 ? { queuePosition: queueIndex } : {}),
-        result: entry.promise,
+        result: deriveIsolatedResultPromise(entry.settlement),
       };
     }
     return {

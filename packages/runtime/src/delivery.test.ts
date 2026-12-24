@@ -1,9 +1,23 @@
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { EngineEvent, HostToolDefinition } from '@mini-butty/engine';
+import type {
+  EngineEvent,
+  HostToolDefinition,
+  MagpieApi,
+  TransientContextItem,
+} from '@mini-butty/engine';
 import {
   createDeferred,
+  flushAsyncQueues,
   getLastWireUserText,
   type MockMagpieServer,
   sendWireText,
@@ -88,7 +102,7 @@ describe('[Module Unit] Delivery ID validation, payload digest, and bounded Deli
       runId: 'r-active',
       acceptedAt: '2026-12-25T00:00:00.000Z',
       payloadDigest: 'digest-active',
-      promise: pendingPromise,
+      settlement: pendingPromise,
     });
 
     for (let i = 0; i < 130; i += 1) {
@@ -802,6 +816,500 @@ describe('[Runtime Contract] Stage 3.2.1 Step 1: deliveryId, immediate receipt, 
         expect(resCloseQ.cancellationReason).toBe('runtime_closed');
       }
     } finally {
+      env.restoreEnv();
+    }
+  });
+
+  for (const api of [
+    'openai-completions',
+    'openai-responses',
+  ] as const satisfies readonly MagpieApi[]) {
+    it(`snapshots transientContext and runId at acceptance without freezing caller objects while preserving signal and onEvent (${api})`, async () => {
+      const env = createIsolatedTestEnv(`mini-butty-321-repro1-${api}-`);
+      try {
+        const holdArrived = createDeferred<void>();
+        const releaseHold = createDeferred<void>();
+        const wireBodies: string[] = [];
+
+        const server = await startMockMagpieServer(async (ctx) => {
+          const userText = getLastWireUserText(ctx, api);
+          wireBodies.push(JSON.stringify(ctx.request.body));
+          if (userText === 'hold-gate') {
+            holdArrived.resolve();
+            await releaseHold.promise;
+          }
+          await sendWireText(ctx, api, [`reply:${userText}`]);
+        });
+        servers.push(server);
+
+        const rt = await createSessionRuntime({ dataDir: env.dataDir });
+        runtimes.push(rt);
+
+        const session = await rt.createSession({
+          sessionId: `sess-repro1-${api}`,
+          project: { projectId: 'p-repro1', workspace: '/virtual/p-repro1' },
+          magpie: {
+            baseUrl: server.baseUrl,
+            api,
+            modelId: 'mock-model',
+            apiKey: 'mock-key',
+          },
+        });
+
+        // Case A: Idle pre-exec wait (deliver + send) — caller mutates options & transientContext immediately after call
+        const preExecCtxItem: { label?: string; content: string } = {
+          label: 'lbl-orig',
+          content: 'ctx-preexec-original',
+        };
+        const preExecCtxArr: TransientContextItem[] = [preExecCtxItem];
+        const preExecEvents: EngineEvent[] = [];
+        const preExecOpts: {
+          deliveryId: string;
+          runId: string;
+          transientContext: TransientContextItem[];
+          onEvent: (ev: EngineEvent) => void;
+        } = {
+          deliveryId: 'repro1-preexec-deliver',
+          runId: 'run-preexec-orig',
+          transientContext: preExecCtxArr,
+          onEvent: (ev) => preExecEvents.push(ev),
+        };
+
+        const preReceiptPromise = session.deliver('preexec-deliver-msg', preExecOpts);
+
+        // Mutate immediately (before in_flight index write finishes & before host prompt runs)
+        expect(Object.isFrozen(preExecOpts)).toBe(false);
+        expect(Object.isFrozen(preExecCtxArr)).toBe(false);
+        expect(Object.isFrozen(preExecCtxItem)).toBe(false);
+        preExecOpts.transientContext = [{ label: 'lbl-hack', content: 'ctx-replaced-prop' }];
+        preExecOpts.runId = 'run-replaced';
+        preExecCtxItem.content = 'ctx-mutated-nested';
+        preExecCtxItem.label = 'lbl-mutated';
+        preExecCtxArr.push({ content: 'ctx-pushed-item' });
+
+        const preReceipt = await preReceiptPromise;
+        const preRes = await withTimeout(preReceipt.result, 5000, 'pre-exec deliver settle');
+        expect(preRes.executed).toBe(true);
+        expect(preRes.runId).toBe('run-preexec-orig');
+        expect(
+          preExecEvents.some((e) => e.type === 'run_start' && e.runId === 'run-preexec-orig')
+        ).toBe(true);
+
+        const preExecBody = wireBodies[0] ?? '';
+        expect(preExecBody).toContain('ctx-preexec-original');
+        expect(preExecBody).toContain('lbl-orig');
+        expect(preExecBody).not.toContain('ctx-mutated-nested');
+        expect(preExecBody).not.toContain('ctx-pushed-item');
+        expect(preExecBody).not.toContain('ctx-replaced-prop');
+
+        // Case B: Queued deliver() and send() while busy, plus live AbortSignal & onEvent preservation
+        const holdReceipt = await session.deliver('hold-gate', { deliveryId: 'repro1-hold' });
+        await withTimeout(holdArrived.promise, 5000, 'hold-gate arrival');
+
+        const queuedItem: { label?: string; content: string } = {
+          label: 'q-label',
+          content: 'q-ctx-original',
+        };
+        const queuedArr: TransientContextItem[] = [queuedItem];
+        const queuedEvents: EngineEvent[] = [];
+        const queuedOpts: {
+          deliveryId: string;
+          runId: string;
+          transientContext: TransientContextItem[];
+          onEvent: (ev: EngineEvent) => void;
+        } = {
+          deliveryId: 'repro1-queued-deliver',
+          runId: 'run-q-deliver-orig',
+          transientContext: queuedArr,
+          onEvent: (ev) => queuedEvents.push(ev),
+        };
+        const qDeliverReceipt = await session.deliver('queued-deliver-msg', queuedOpts);
+
+        // Mutate queued deliver options & nested array while queued
+        expect(Object.isFrozen(queuedOpts)).toBe(false);
+        expect(Object.isFrozen(queuedArr)).toBe(false);
+        expect(Object.isFrozen(queuedItem)).toBe(false);
+        queuedOpts.transientContext = [{ content: 'q-prop-replaced' }];
+        queuedOpts.runId = 'run-q-replaced';
+        queuedItem.content = 'q-ctx-mutated';
+        queuedItem.label = 'q-label-mutated';
+        queuedArr.splice(0, 1, { content: 'q-spliced' });
+
+        // Also test send() with queued mutation
+        const sendItem: { label?: string; content: string } = {
+          label: 's-label',
+          content: 's-ctx-original',
+        };
+        const sendArr: TransientContextItem[] = [sendItem];
+        const sendOpts: {
+          deliveryId: string;
+          runId: string;
+          transientContext: TransientContextItem[];
+        } = {
+          deliveryId: 'repro1-queued-send',
+          runId: 'run-q-send-orig',
+          transientContext: sendArr,
+        };
+        const qSendPromise = session.send('queued-send-msg', sendOpts);
+        sendOpts.transientContext = ['s-prop-replaced'] as unknown as TransientContextItem[];
+        sendItem.content = 's-ctx-mutated';
+        sendArr.push({ content: 's-ctx-pushed' });
+
+        // Also verify original AbortSignal still cancels in real time even if options.signal is replaced
+        const abortCtrl = new AbortController();
+        const abortCtrlReplacement = new AbortController();
+        const abortOpts: {
+          deliveryId: string;
+          transientContext: TransientContextItem[];
+          signal: AbortSignal;
+        } = {
+          deliveryId: 'repro1-queued-signal',
+          transientContext: [{ content: 'abort-ctx' }],
+          signal: abortCtrl.signal,
+        };
+        const qAbortReceipt = await session.deliver('queued-abort-msg', abortOpts);
+        abortOpts.signal = abortCtrlReplacement.signal;
+        abortCtrl.abort();
+        const qAbortRes = await withTimeout(qAbortReceipt.result, 5000, 'original signal abort');
+        expect(qAbortRes.executed).toBe(false);
+        if (!qAbortRes.executed) {
+          expect(qAbortRes.cancellationReason).toBe('caller_signal_aborted');
+        }
+
+        const wireCountBeforeRelease = wireBodies.length;
+        releaseHold.resolve();
+
+        const [holdRes, qDeliverRes, qSendRes] = await withTimeout(
+          Promise.all([holdReceipt.result, qDeliverReceipt.result, qSendPromise]),
+          5000,
+          'queued deliveries settle'
+        );
+        expect(holdRes.executed).toBe(true);
+        expect(qDeliverRes.executed && qDeliverRes.runId).toBe('run-q-deliver-orig');
+        expect(qSendRes.executed && qSendRes.runId).toBe('run-q-send-orig');
+        expect(queuedEvents.some((e) => e.type === 'run_end')).toBe(true);
+
+        const queuedBodies = wireBodies.slice(wireCountBeforeRelease);
+        expect(queuedBodies).toHaveLength(2);
+        expect(queuedBodies[0]).toContain('q-ctx-original');
+        expect(queuedBodies[0]).toContain('q-label');
+        expect(queuedBodies[0]).not.toContain('q-ctx-mutated');
+        expect(queuedBodies[0]).not.toContain('q-spliced');
+        expect(queuedBodies[0]).not.toContain('q-prop-replaced');
+
+        expect(queuedBodies[1]).toContain('s-ctx-original');
+        expect(queuedBodies[1]).toContain('s-label');
+        expect(queuedBodies[1]).not.toContain('s-ctx-mutated');
+        expect(queuedBodies[1]).not.toContain('s-ctx-pushed');
+        expect(queuedBodies[1]).not.toContain('s-prop-replaced');
+
+        // Dedup checks: old content hits cache (no extra requests), new/mutated content reports DELIVERY_CONFLICT
+        const requestsBeforeRetries = wireBodies.length;
+        const retryOldDeliver = await session.deliver('queued-deliver-msg', {
+          deliveryId: 'repro1-queued-deliver',
+          runId: 'run-q-deliver-orig',
+          transientContext: [{ label: 'q-label', content: 'q-ctx-original' }],
+        });
+        expect(retryOldDeliver.deduplicated).toBe(true);
+        expect(retryOldDeliver.initialStatus).toBe('completed');
+
+        const retryOldSend = await session.send('queued-send-msg', {
+          deliveryId: 'repro1-queued-send',
+          runId: 'run-q-send-orig',
+          transientContext: [{ label: 's-label', content: 's-ctx-original' }],
+        });
+        expect(retryOldSend.executed && retryOldSend.text).toBe('reply:queued-send-msg');
+
+        await expect(
+          session.deliver('queued-deliver-msg', {
+            deliveryId: 'repro1-queued-deliver',
+            runId: 'run-q-deliver-orig',
+            transientContext: [{ label: 'q-label-mutated', content: 'q-ctx-mutated' }],
+          })
+        ).rejects.toMatchObject({ code: 'DELIVERY_CONFLICT' });
+
+        await expect(
+          session.send('queued-send-msg', {
+            deliveryId: 'repro1-queued-send',
+            runId: 'run-q-send-orig',
+            transientContext: ['s-prop-replaced'],
+          })
+        ).rejects.toMatchObject({ code: 'DELIVERY_CONFLICT' });
+
+        expect(wireBodies.length).toBe(requestsBeforeRetries);
+      } finally {
+        env.restoreEnv();
+      }
+    });
+  }
+
+  it('isolates result snapshots across concurrent in-flight/queued callers, settled cache, and both registration/mutation orders without unhandledRejection', async () => {
+    const env = createIsolatedTestEnv('mini-butty-321-repro2-');
+    const unhandledRejections: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandledRejections.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      const activeArrived = createDeferred<void>();
+      const releaseActive = createDeferred<void>();
+      const queuedArrived = createDeferred<void>();
+      const releaseQueued = createDeferred<void>();
+      let modelCalls = 0;
+      let toolCalls = 0;
+      let runningTurn = 0;
+      let queuedTurn = 0;
+
+      const nestedTool: HostToolDefinition = {
+        name: 'nested_tool',
+        label: 'Nested Tool',
+        description: 'Returns deterministic result for nested args',
+        parameters: Type.Object({
+          nested: Type.Object({ tag: Type.String(), items: Type.Array(Type.String()) }),
+        }),
+        async execute(_id, params: { nested: { tag: string; items: string[] } }) {
+          toolCalls += 1;
+          return {
+            content: [{ type: 'text', text: `ok:${params.nested.tag}` }],
+            details: { ok: true },
+          };
+        },
+      };
+
+      const server = await startMockMagpieServer(async (ctx) => {
+        modelCalls += 1;
+        const userText = getLastWireUserText(ctx, 'openai-completions');
+        if (userText === 'running-work') {
+          runningTurn += 1;
+          if (runningTurn === 1) {
+            activeArrived.resolve();
+            await releaseActive.promise;
+            return sendWireToolCall(ctx, 'openai-completions', {
+              id: 'tc-run-1',
+              name: 'nested_tool',
+              args: { nested: { tag: 'orig-run', items: ['a', 'b'] } },
+              usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+            });
+          }
+          return sendWireText(ctx, 'openai-completions', ['done:running'], {
+            usage: { prompt_tokens: 12, completion_tokens: 6, total_tokens: 18 },
+          });
+        }
+        if (userText === 'queued-work') {
+          queuedTurn += 1;
+          if (queuedTurn === 1) {
+            queuedArrived.resolve();
+            await releaseQueued.promise;
+            return sendWireToolCall(ctx, 'openai-completions', {
+              id: 'tc-q-1',
+              name: 'nested_tool',
+              args: { nested: { tag: 'orig-queued', items: ['q1'] } },
+              usage: { prompt_tokens: 20, completion_tokens: 7, total_tokens: 27 },
+            });
+          }
+          return sendWireText(ctx, 'openai-completions', ['done:queued'], {
+            usage: { prompt_tokens: 22, completion_tokens: 8, total_tokens: 30 },
+          });
+        }
+        return sendWireText(ctx, 'openai-completions', [`done:${userText}`]);
+      });
+      servers.push(server);
+
+      const rt = await createSessionRuntime({ dataDir: env.dataDir });
+      runtimes.push(rt);
+
+      const session = await rt.createSession({
+        sessionId: 'sess-repro2',
+        project: { projectId: 'p-repro2', workspace: '/virtual/p-repro2' },
+        magpie: {
+          baseUrl: server.baseUrl,
+          api: 'openai-completions',
+          modelId: 'mock-model',
+          apiKey: 'mock-key',
+        },
+        tools: [nestedTool],
+        policy: { allowedTools: ['nested_tool'] },
+        redaction: { mode: 'sensitive-only' },
+      });
+
+      // --- Part 1: Running concurrent retry (mixed send + deliver), forward mutation order ---
+      const pFirstSend = session.send('running-work', { deliveryId: 'deliv-run' });
+      await withTimeout(activeArrived.promise, 5000, 'running-work arrival');
+
+      const rConcurrentDeliver = await session.deliver('running-work', { deliveryId: 'deliv-run' });
+      expect(rConcurrentDeliver.deduplicated).toBe(true);
+      expect(rConcurrentDeliver.initialStatus).toBe('running');
+
+      const pConcurrentSend = session.send('running-work', { deliveryId: 'deliv-run' });
+
+      // First waiter registers .then() FIRST and mutates toolCalls, nested args, and usage in place
+      const pFirstMutated = pFirstSend.then((res) => {
+        if (res.executed) {
+          (res.toolCalls as unknown as unknown[]).push({
+            toolCallId: 'injected-by-first',
+            toolName: 'fake_tool',
+            args: {},
+            isError: false,
+            resultText: 'fake',
+          });
+          const firstArgs = res.toolCalls[0]?.args as {
+            nested: { tag: string; items: string[] };
+          };
+          firstArgs.nested.tag = 'mutated-by-first';
+          firstArgs.nested.items.push('z-by-first');
+          if (res.usage) {
+            (res.usage as { input: number }).input = 999_999;
+          }
+        }
+        return res;
+      });
+
+      const pSecondRead = rConcurrentDeliver.result;
+      const pThirdRead = pConcurrentSend;
+
+      // --- Part 2: Queued concurrent retry (deliver + send), reverse mutation order (retry mutates first!) ---
+      const qFirstDeliver = await session.deliver('queued-work', { deliveryId: 'deliv-q' });
+      expect(qFirstDeliver.initialStatus).toBe('queued');
+      const qRetrySend = session.send('queued-work', { deliveryId: 'deliv-q' });
+      const qRetryDeliver = await session.deliver('queued-work', { deliveryId: 'deliv-q' });
+      expect(qRetryDeliver.deduplicated).toBe(true);
+      expect(qRetryDeliver.initialStatus).toBe('queued');
+
+      // Reverse order: retry registers .then() FIRST and mutates before qFirstDeliver reads
+      const qRetryMutatedFirst = qRetrySend.then((res) => {
+        if (res.executed) {
+          (res.toolCalls as unknown as unknown[]).push({
+            toolCallId: 'injected-by-retry',
+            toolName: 'fake_retry_tool',
+            args: {},
+            isError: false,
+            resultText: 'fake',
+          });
+          const qArgs = res.toolCalls[0]?.args as { nested: { tag: string; items: string[] } };
+          qArgs.nested.tag = 'mutated-by-retry';
+          qArgs.nested.items.push('z-by-retry');
+        }
+        return res;
+      });
+
+      // Release Part 1
+      releaseActive.resolve();
+      const [resFirst, resSecond, resThird] = await withTimeout(
+        Promise.all([pFirstMutated, pSecondRead, pThirdRead]),
+        5000,
+        'Part 1 running results'
+      );
+
+      expect(resFirst.executed && resFirst.toolCalls.length).toBe(2);
+      expect(resSecond.executed && resSecond.toolCalls.length).toBe(1);
+      expect(resThird.executed && resThird.toolCalls.length).toBe(1);
+      if (resSecond.executed && resThird.executed) {
+        expect(resSecond.toolCalls[0]?.args).toEqual({
+          nested: { tag: 'orig-run', items: ['a', 'b'] },
+        });
+        expect(resThird.toolCalls[0]?.args).toEqual({
+          nested: { tag: 'orig-run', items: ['a', 'b'] },
+        });
+        expect(resSecond.usage?.input).not.toBe(999_999);
+        expect(resThird.usage?.input).not.toBe(999_999);
+      }
+
+      // Settled cache also stays unpolluted
+      const settledRetry = await session.deliver('running-work', { deliveryId: 'deliv-run' });
+      expect(settledRetry.deduplicated).toBe(true);
+      expect(settledRetry.initialStatus).toBe('completed');
+      const settledRes = await settledRetry.result;
+      expect(settledRes.executed && settledRes.toolCalls.length).toBe(1);
+      if (settledRes.executed) {
+        expect(settledRes.toolCalls[0]?.args).toEqual({
+          nested: { tag: 'orig-run', items: ['a', 'b'] },
+        });
+        expect(settledRes.events).toEqual([]);
+      }
+
+      // Release Part 2
+      await withTimeout(queuedArrived.promise, 5000, 'queued-work arrival');
+      releaseQueued.resolve();
+      const [resQRetryMutated, resQFirst, resQThird] = await withTimeout(
+        Promise.all([qRetryMutatedFirst, qFirstDeliver.result, qRetryDeliver.result]),
+        5000,
+        'Part 2 queued results'
+      );
+
+      expect(resQRetryMutated.executed && resQRetryMutated.toolCalls.length).toBe(2);
+      expect(resQFirst.executed && resQFirst.toolCalls.length).toBe(1);
+      expect(resQThird.executed && resQThird.toolCalls.length).toBe(1);
+      if (resQFirst.executed && resQThird.executed) {
+        expect(resQFirst.toolCalls[0]?.args).toEqual({
+          nested: { tag: 'orig-queued', items: ['q1'] },
+        });
+        expect(resQThird.toolCalls[0]?.args).toEqual({
+          nested: { tag: 'orig-queued', items: ['q1'] },
+        });
+      }
+
+      expect(modelCalls).toBe(4); // 2 turns for running-work + 2 turns for queued-work
+      expect(toolCalls).toBe(2);
+
+      // --- Part 3: Rejected execution + unawaited / late-awaited receipts do not emit unhandledRejection ---
+      await session.unload();
+      await rt.close();
+
+      // Test index write failure on a fresh runtime where only receipt is taken or awaited late
+      const failDataDir = join(env.root, 'fail-data');
+      const failRt = await createSessionRuntime({ dataDir: failDataDir });
+      runtimes.push(failRt);
+      const failSess = await failRt.createSession({
+        sessionId: 'sess-reject-no-unhandled',
+        project: { projectId: 'p-fail', workspace: '/virtual/p-fail' },
+        magpie: {
+          baseUrl: server.baseUrl,
+          api: 'openai-completions',
+          modelId: 'mock-model',
+          apiKey: 'mock-key',
+        },
+      });
+      // Force pre-exec index write failure by replacing index.json with a directory
+      const idxPath = join(failDataDir, 'index.json');
+      const idxBackup = join(failDataDir, 'index.json.bak');
+      renameSync(idxPath, idxBackup);
+      mkdirSync(idxPath);
+      try {
+        // 1) Take receipt ONLY (never await receipt1.result)
+        const receiptNoAwait = await failSess.deliver('will-reject-write', {
+          deliveryId: 'deliv-fail-1',
+        });
+        expect(receiptNoAwait.deliveryId).toBe('deliv-fail-1');
+
+        // 2) Concurrent retry, awaited LATE after queues flush
+        const receiptLateAwait = await failSess.deliver('will-reject-write', {
+          deliveryId: 'deliv-fail-1',
+        });
+        await flushAsyncQueues();
+
+        // Late await still preserves exact WRITE_FAILED RuntimeError
+        await expect(receiptLateAwait.result).rejects.toMatchObject({ code: 'WRITE_FAILED' });
+
+        // 3) Settled retry also preserves WRITE_FAILED without unhandledRejection
+        const receiptSettledRetry = await failSess.deliver('will-reject-write', {
+          deliveryId: 'deliv-fail-1',
+        });
+        expect(receiptSettledRetry.deduplicated).toBe(true);
+        expect(receiptSettledRetry.initialStatus).toBe('failed');
+        await flushAsyncQueues();
+        await expect(receiptSettledRetry.result).rejects.toMatchObject({ code: 'WRITE_FAILED' });
+      } finally {
+        rmSync(idxPath, { recursive: true, force: true });
+        if (existsSync(idxBackup)) {
+          renameSync(idxBackup, idxPath);
+        }
+      }
+      await failSess.unload();
+      await flushAsyncQueues();
+      expect(unhandledRejections).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
       env.restoreEnv();
     }
   });

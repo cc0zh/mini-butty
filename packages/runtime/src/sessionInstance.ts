@@ -20,9 +20,11 @@ import {
   buildQueueSnapshot,
   computeDeliveryPayloadDigest,
   DeliveryLedger,
+  deriveIsolatedResultPromise,
   guardResultPromise,
   normalizeDeliveryId,
   requireDeliveryId,
+  snapshotTransientContext,
   type TerminalDeliveryStatus,
 } from './delivery.js';
 import { RuntimeError } from './errors.js';
@@ -527,7 +529,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
         this.#settleCancelledQueueItem(next, 'session_aborted');
         continue;
       }
-      if (next.options?.signal?.aborted) {
+      if (next.signal?.aborted) {
         this.#settleCancelledQueueItem(next, 'caller_signal_aborted');
         continue;
       }
@@ -535,7 +537,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
       const { handle, cleanupSignal } = this.#createActiveHandle(
         next.id,
         'prompt',
-        next.options?.signal,
+        next.signal,
         next.deliveryId
       );
       this.#deliveryLedger.markRunning(next.deliveryId);
@@ -561,19 +563,19 @@ export class RuntimeSessionImpl implements RuntimeSession {
       | undefined;
 
     try {
-      const observer = item.options?.onEvent;
+      const observer = item.onEvent;
       let preExecCancelledResult: RuntimeSendResult | undefined;
       const runResult = await this.#runManagedExecution<EngineRunResult>({
         active,
         cleanupSignal,
         isItemCancelled: () => item.cancelled,
-        callerSignalAborted: () => item.options?.signal?.aborted === true,
+        callerSignalAborted: () => item.signal?.aborted === true,
         runOnHost: () =>
           active.hostInstance.prompt(item.input, {
             runId: active.runId,
             signal: active.abortController.signal,
-            ...(item.options?.transientContext !== undefined
-              ? { transientContext: item.options.transientContext }
+            ...(item.transientContext !== undefined
+              ? { transientContext: item.transientContext }
               : {}),
             ...(observer
               ? {
@@ -662,10 +664,11 @@ export class RuntimeSessionImpl implements RuntimeSession {
       typeof options?.runId === 'string' && options.runId.trim().length > 0
         ? options.runId.trim()
         : undefined;
+    const transientContextSnapshot = snapshotTransientContext(options?.transientContext);
     const payloadDigest = computeDeliveryPayloadDigest(
       input,
       explicitRunId,
-      options?.transientContext
+      transientContextSnapshot
     );
 
     const existing = this.#deliveryLedger.lookup(deliveryId);
@@ -737,20 +740,23 @@ export class RuntimeSessionImpl implements RuntimeSession {
 
     let resolveItem!: (result: RuntimeSendResult) => void;
     let rejectItem!: (error: unknown) => void;
-    const resultPromise = guardResultPromise(
+    const settlementPromise = guardResultPromise(
       new Promise<RuntimeSendResult>((resolve, reject) => {
         resolveItem = resolve;
         rejectItem = reject;
       })
     );
 
+    const signal = options?.signal;
     const item: QueuedSendItem = {
       deliveryId,
       id: runId,
       input,
-      options,
+      transientContext: transientContextSnapshot,
+      signal,
+      onEvent: options?.onEvent,
       enqueuedAt: acceptedAt,
-      promise: resultPromise,
+      settlement: settlementPromise,
       cancelled: false,
       settled: false,
       cleanupAbortListener: () => undefined,
@@ -758,7 +764,6 @@ export class RuntimeSessionImpl implements RuntimeSession {
       reject: rejectItem,
     };
 
-    const signal = options?.signal;
     if (signal) {
       const onAbort = (): void => {
         item.cancelled = true;
@@ -779,7 +784,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
       runId,
       acceptedAt,
       payloadDigest,
-      promise: resultPromise,
+      settlement: settlementPromise,
     });
     this.#queue.push(item);
 
@@ -798,7 +803,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
       initialStatus,
       deduplicated: false,
       ...(queueIndex >= 0 ? { queuePosition: queueIndex } : {}),
-      result: resultPromise,
+      result: deriveIsolatedResultPromise(settlementPromise),
     };
   }
 
