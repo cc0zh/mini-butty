@@ -25,6 +25,7 @@ import {
   validateIdentifier,
   validateRuntimeDataDir,
   validateWorkspace,
+  verifySessionOwnership,
   workspacesEqual,
 } from './storage.js';
 import type {
@@ -39,25 +40,6 @@ import type {
   RuntimeSessionLookup,
   SessionRuntime,
 } from './types.js';
-
-function verifyRecordOwnership(
-  record: PersistedSessionRecord,
-  projectId: string,
-  workspace?: string
-): void {
-  if (record.projectId !== projectId) {
-    throw new RuntimeError(
-      'PROJECT_MISMATCH',
-      `Session "${record.sessionId}" does not belong to project "${projectId}".`
-    );
-  }
-  if (workspace !== undefined && !workspacesEqual(record.workspace, workspace)) {
-    throw new RuntimeError(
-      'WORKSPACE_MISMATCH',
-      `Session "${record.sessionId}" workspace mismatch for project "${projectId}".`
-    );
-  }
-}
 
 /**
  * Creates a stage 3.1 SessionRuntime backed by isolated Pi JSONL transcripts and an atomic
@@ -140,7 +122,7 @@ export async function createSessionRuntime(
       reservationPromise.catch(() => undefined);
 
       // Synchronously claim single-flight ownership BEFORE any await.
-      const token = registry.reserve(sessionId, 'create', reservationPromise);
+      const token = registry.reserve(sessionId, 'create', projectId, workspace, reservationPromise);
 
       try {
         const projectDirKey = computeProjectDirKey(projectId);
@@ -246,7 +228,7 @@ export async function createSessionRuntime(
       if (!initial) {
         throw new RuntimeError('SESSION_NOT_FOUND', `Session "${sessionId}" was not found.`);
       }
-      verifyRecordOwnership(initial, projectId, workspace);
+      verifySessionOwnership(initial, projectId, workspace);
 
       let resolveReservation!: (inst: RuntimeSessionImpl) => void;
       let rejectReservation!: (err: unknown) => void;
@@ -257,7 +239,7 @@ export async function createSessionRuntime(
       reservationPromise.catch(() => undefined);
 
       // Synchronously claim single-flight ownership BEFORE any await.
-      const token = registry.reserve(sessionId, 'open', reservationPromise);
+      const token = registry.reserve(sessionId, 'open', projectId, workspace, reservationPromise);
 
       try {
         const reconciled = await reconcileSessionRecord({
@@ -266,7 +248,7 @@ export async function createSessionRuntime(
           sessionId,
           isLoaded: false,
         });
-        verifyRecordOwnership(reconciled, projectId, workspace);
+        verifySessionOwnership(reconciled, projectId, workspace);
 
         const { resolvedDir, resolvedFile } = resolveAndVerifySessionPaths(dataDir, reconciled);
         const fileExists = existsSync(resolvedFile);
@@ -395,7 +377,7 @@ export async function createSessionRuntime(
       if (!existing) {
         return undefined;
       }
-      verifyRecordOwnership(existing, projectId, workspace);
+      verifySessionOwnership(existing, projectId, workspace);
 
       const isLoaded = registry.isLoaded(sessionId);
       const reconciled = await reconcileSessionRecord({
@@ -421,7 +403,7 @@ export async function createSessionRuntime(
       if (!existing) {
         throw new RuntimeError('SESSION_NOT_FOUND', `Session "${sessionId}" was not found.`);
       }
-      verifyRecordOwnership(existing, projectId, workspace);
+      verifySessionOwnership(existing, projectId, workspace);
 
       const isLoaded = registry.isLoaded(sessionId);
       const reconciled = await reconcileSessionRecord({
@@ -447,7 +429,7 @@ export async function createSessionRuntime(
       if (!existing) {
         throw new RuntimeError('SESSION_NOT_FOUND', `Session "${sessionId}" was not found.`);
       }
-      verifyRecordOwnership(existing, projectId, workspace);
+      verifySessionOwnership(existing, projectId, workspace);
 
       const loaded = registry.getLoadedInstance(sessionId);
       if (loaded) {
@@ -489,13 +471,14 @@ export async function createSessionRuntime(
       const snapshot = indexStore.getSnapshot();
       const existing = snapshot.sessions[sessionId];
       if (existing) {
-        verifyRecordOwnership(existing, projectId, workspace);
+        verifySessionOwnership(existing, projectId, workspace);
       }
 
       const slot = registry.getSlot(sessionId);
       if (!slot) {
         return false;
       }
+      registry.verifySlotOwnership(slot, sessionId, projectId, workspace);
       if (slot.kind === 'unloading') {
         await slot.promise.catch(() => undefined);
         return false;
@@ -503,28 +486,21 @@ export async function createSessionRuntime(
       if (slot.kind === 'opening') {
         try {
           const opened = await slot.promise;
+          verifySessionOwnership(opened, projectId, workspace);
           await opened.unload();
           return true;
-        } catch {
+        } catch (error) {
+          if (
+            error instanceof RuntimeError &&
+            (error.code === 'PROJECT_MISMATCH' || error.code === 'WORKSPACE_MISMATCH')
+          ) {
+            throw error;
+          }
           return false;
         }
       }
 
-      const loaded = slot.instance;
-      if (loaded.projectId !== projectId) {
-        throw new RuntimeError(
-          'PROJECT_MISMATCH',
-          `Session "${sessionId}" does not belong to project "${projectId}".`
-        );
-      }
-      if (workspace !== undefined && !workspacesEqual(loaded.workspace, workspace)) {
-        throw new RuntimeError(
-          'WORKSPACE_MISMATCH',
-          `Session "${sessionId}" workspace mismatch for project "${projectId}".`
-        );
-      }
-
-      await loaded.unload();
+      await slot.instance.unload();
       return true;
     },
 

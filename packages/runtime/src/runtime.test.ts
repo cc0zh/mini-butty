@@ -799,4 +799,94 @@ describe('[Runtime Contract] Stage 3.1 persistence, credentials, queues, abort, 
     const next = await s2.send('after-reopen');
     expect(next.executed && next.text).toBe('ok:after-reopen');
   });
+
+  it('rejects concurrent unloadSession during createSession (opening state) on projectId or workspace mismatch and allows unload when matching', async () => {
+    const root = createExactTempRoot('mini-butty-rt-opening-unload-');
+    const dataDir = join(root, 'data');
+
+    let outboundRequests = 0;
+    const server = await startMockMagpieServer(async (ctx) => {
+      outboundRequests += 1;
+      await sendWireText(ctx, 'openai-completions', [
+        `ok:${getLastWireUserText(ctx, 'openai-completions')}`,
+      ]);
+    });
+    servers.push(server);
+
+    const magpie = {
+      baseUrl: server.baseUrl,
+      api: 'openai-completions' as const,
+      modelId: 'mock-model',
+      apiKey: 'mock-key',
+    };
+
+    const rt = await createSessionRuntime({ dataDir });
+    runtimes.push(rt);
+
+    // 1. Wrong projectId & wrong workspace while createSession is in `opening` slot (not yet in index.json)
+    const pCreate = rt.createSession({
+      sessionId: 'sess-opening-guard',
+      project: { projectId: 'proj-owner', workspace: '/virtual/ws-owner' },
+      magpie,
+    });
+    const pWrongProj = rt.unloadSession({
+      projectId: 'proj-intruder',
+      sessionId: 'sess-opening-guard',
+      workspace: '/virtual/ws-owner',
+    });
+    const pWrongWs = rt.unloadSession({
+      projectId: 'proj-owner',
+      sessionId: 'sess-opening-guard',
+      workspace: '/virtual/ws-other',
+    });
+
+    await expect(pWrongProj).rejects.toMatchObject({ code: 'PROJECT_MISMATCH' });
+    await expect(pWrongWs).rejects.toMatchObject({ code: 'WORKSPACE_MISMATCH' });
+
+    const created = await pCreate;
+    expect(created.isUnloaded).toBe(false);
+    const liveRes = await created.send('still-alive');
+    expect(liveRes.executed && liveRes.text).toBe('ok:still-alive');
+    expect(outboundRequests).toBe(1);
+
+    // 2. Matching projectId + matching workspace (format variant with whitespace & trailing slash) during createSession
+    const pCreateMatchWs = rt.createSession({
+      sessionId: 'sess-opening-match-ws',
+      project: { projectId: 'proj-owner', workspace: '/virtual/ws-owner' },
+      magpie,
+    });
+    const pMatchWsUnload = rt.unloadSession({
+      projectId: 'proj-owner',
+      sessionId: 'sess-opening-match-ws',
+      workspace: '  /virtual/ws-owner/  ',
+    });
+
+    const [createdMatchWs, unloadedMatchWs] = await Promise.all([pCreateMatchWs, pMatchWsUnload]);
+    expect(unloadedMatchWs).toBe(true);
+    expect(createdMatchWs.isUnloaded).toBe(true);
+    await expect(createdMatchWs.send('after-concurrent-unload')).rejects.toMatchObject({
+      code: 'SESSION_UNLOADED',
+    });
+    const summaryMatchWs = await rt.getSession({
+      projectId: 'proj-owner',
+      sessionId: 'sess-opening-match-ws',
+    });
+    expect(summaryMatchWs?.isLoaded).toBe(false);
+
+    // 3. Matching projectId with omitted workspace during createSession
+    const pCreateOmitWs = rt.createSession({
+      sessionId: 'sess-opening-match-omit',
+      project: { projectId: 'proj-owner', workspace: '/virtual/ws-owner' },
+      magpie,
+    });
+    const pMatchOmitUnload = rt.unloadSession({
+      projectId: 'proj-owner',
+      sessionId: 'sess-opening-match-omit',
+    });
+
+    const [createdOmitWs, unloadedOmitWs] = await Promise.all([pCreateOmitWs, pMatchOmitUnload]);
+    expect(unloadedOmitWs).toBe(true);
+    expect(createdOmitWs.isUnloaded).toBe(true);
+    expect(outboundRequests).toBe(1);
+  });
 });

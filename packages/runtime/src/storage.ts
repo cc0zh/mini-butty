@@ -126,6 +126,33 @@ export function workspacesEqual(left: string, right: string): boolean {
   return normalizeWorkspaceComparisonKey(left) === normalizeWorkspaceComparisonKey(right);
 }
 
+/**
+ * Verifies that a session record, live instance, or registry slot belongs to `projectId` and
+ * (when specified) an equivalent `workspace`, throwing `PROJECT_MISMATCH` or `WORKSPACE_MISMATCH`.
+ */
+export function verifySessionOwnership(
+  target: {
+    readonly sessionId: string;
+    readonly projectId: string;
+    readonly workspace: string;
+  },
+  projectId: string,
+  workspace?: string
+): void {
+  if (target.projectId !== projectId) {
+    throw new RuntimeError(
+      'PROJECT_MISMATCH',
+      `Session "${target.sessionId}" does not belong to project "${projectId}".`
+    );
+  }
+  if (workspace !== undefined && !workspacesEqual(target.workspace, workspace)) {
+    throw new RuntimeError(
+      'WORKSPACE_MISMATCH',
+      `Session "${target.sessionId}" workspace mismatch for project "${projectId}".`
+    );
+  }
+}
+
 export function computeProjectDirKey(projectId: string): string {
   const slug =
     projectId

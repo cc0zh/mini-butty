@@ -1,11 +1,14 @@
 import type { HostDisposeResult } from '@mini-butty/engine';
 import { RuntimeError } from './errors.js';
 import type { RuntimeSessionImpl } from './sessionInstance.js';
+import { verifySessionOwnership } from './storage.js';
 
 export type RegistrySlot =
   | {
       readonly kind: 'opening';
       readonly token: symbol;
+      readonly projectId: string;
+      readonly workspace: string;
       readonly promise: Promise<RuntimeSessionImpl>;
     }
   | {
@@ -16,6 +19,8 @@ export type RegistrySlot =
   | {
       readonly kind: 'unloading';
       readonly token: symbol;
+      readonly projectId: string;
+      readonly workspace: string;
       readonly promise: Promise<HostDisposeResult>;
     };
 
@@ -47,6 +52,8 @@ export class SessionRegistry {
   reserve(
     sessionId: string,
     operation: 'create' | 'open',
+    projectId: string,
+    workspace: string,
     promise: Promise<RuntimeSessionImpl>
   ): symbol {
     const existing = this.#slots.get(sessionId);
@@ -64,8 +71,25 @@ export class SessionRegistry {
     }
 
     const token = Symbol(sessionId);
-    this.#slots.set(sessionId, { kind: 'opening', token, promise });
+    this.#slots.set(sessionId, { kind: 'opening', token, projectId, workspace, promise });
     return token;
+  }
+
+  /**
+   * Validates ownership against any active slot (`opening`, `loaded`, or `unloading`) using the
+   * shared runtime comparison rules before allowing an operation such as `unloadSession`.
+   */
+  verifySlotOwnership(
+    slot: RegistrySlot,
+    sessionId: string,
+    projectId: string,
+    workspace?: string
+  ): void {
+    const target =
+      slot.kind === 'loaded'
+        ? slot.instance
+        : { sessionId, projectId: slot.projectId, workspace: slot.workspace };
+    verifySessionOwnership(target, projectId, workspace);
   }
 
   promoteToLoaded(sessionId: string, token: symbol, instance: RuntimeSessionImpl): void {
@@ -89,7 +113,11 @@ export class SessionRegistry {
   markUnloading(sessionId: string, token: symbol, promise: Promise<HostDisposeResult>): void {
     const current = this.#slots.get(sessionId);
     if (current && current.token === token) {
-      this.#slots.set(sessionId, { kind: 'unloading', token, promise });
+      const identity =
+        current.kind === 'loaded'
+          ? { projectId: current.instance.projectId, workspace: current.instance.workspace }
+          : { projectId: current.projectId, workspace: current.workspace };
+      this.#slots.set(sessionId, { kind: 'unloading', token, ...identity, promise });
     }
   }
 
