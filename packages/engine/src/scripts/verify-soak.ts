@@ -7,11 +7,12 @@ import {
   type MagpieApi,
   REDACTED_VALUE,
 } from '../index.js';
+import { startMockMagpieServer } from '../testing/mockMagpieServer.js';
 import {
-  type MockGatewayContext,
-  type RecordedGatewayRequest,
-  startMockMagpieServer,
-} from '../testing/mockMagpieServer.js';
+  getLastWireUserText as getLastUserText,
+  getWireToolOutputsSinceLastUser as getToolOutputsSinceLastUser,
+  isPiSummarizationRequest as isSummarizationRequest,
+} from '../testing/piGatewayAdapter.js';
 import {
   createBarrier,
   createDeferred,
@@ -61,80 +62,26 @@ function captureMemory(runGc: boolean): MemorySnapshot {
   };
 }
 
-function isSummarizationRequest(req: RecordedGatewayRequest): boolean {
-  return JSON.stringify(req.body).includes('You are a context summarization assistant');
-}
-
-function getLastUserText(ctx: MockGatewayContext, api: MagpieApi): string {
-  if (api === 'openai-responses') {
-    const items = ctx.request.body.input ?? [];
-    for (let i = items.length - 1; i >= 0; i -= 1) {
-      if (items[i]?.role === 'user') {
-        const content = items[i]?.content;
-        return typeof content === 'string'
-          ? content
-          : Array.isArray(content)
-            ? content
-                .map((p) => (typeof p === 'object' && p && 'text' in p ? String(p.text) : ''))
-                .join('')
-            : '';
-      }
-    }
-    return '';
-  }
-  const messages = ctx.request.body.messages ?? [];
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    if (messages[i]?.role === 'user') {
-      const content = messages[i]?.content;
-      return typeof content === 'string'
-        ? content
-        : Array.isArray(content)
-          ? content
-              .map((p) => (typeof p === 'object' && p && 'text' in p ? String(p.text) : ''))
-              .join('')
-          : '';
-    }
-  }
-  return '';
-}
-
-function getToolOutputsSinceLastUser(ctx: MockGatewayContext, api: MagpieApi): string[] {
-  if (api === 'openai-responses') {
-    const items = ctx.request.body.input ?? [];
-    let lastUserIdx = -1;
-    for (let i = items.length - 1; i >= 0; i -= 1) {
-      if (items[i]?.role === 'user') {
-        lastUserIdx = i;
-        break;
-      }
-    }
-    return items
-      .slice(lastUserIdx + 1)
-      .filter((item) => item.type === 'function_call_output')
-      .map((item) => (typeof item.output === 'string' ? item.output : JSON.stringify(item.output)));
-  }
-  const messages = ctx.request.body.messages ?? [];
-  let lastUserIdx = -1;
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    if (messages[i]?.role === 'user') {
-      lastUserIdx = i;
-      break;
-    }
-  }
-  return messages
-    .slice(lastUserIdx + 1)
-    .filter((msg) => msg.role === 'tool')
-    .map((msg) => (typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content)));
-}
+const DEFAULT_SOAK_CONFIG = {
+  longTurns: 240,
+  concurrentSessions: 4,
+  concurrentTurnsPerSession: 20,
+  lifecycleBatches: 8,
+  lifecycleBatchSize: 5,
+} as const;
 
 function parsePositiveIntEnv(name: string, fallback: number): number {
-  const raw = process.env[name]?.trim();
-  if (!raw) {
+  const rawEnv = process.env[name];
+  if (rawEnv === undefined) {
     return fallback;
   }
+  const raw = rawEnv.trim();
+  if (!/^[1-9]\d*$/u.test(raw)) {
+    throw new Error(`Invalid ${name}="${rawEnv}": expected a positive integer >= 1.`);
+  }
   const parsed = Number(raw);
-  if (!Number.isInteger(parsed) || parsed <= 0) {
-    throw new Error(`Invalid ${name}="${raw}": expected a positive integer.`);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw new Error(`Invalid ${name}="${rawEnv}": expected a safe positive integer.`);
   }
   return parsed;
 }
@@ -143,11 +90,30 @@ async function main(): Promise<void> {
   const startedAt = performance.now();
   const gcExposed = typeof globalThis.gc === 'function';
 
-  const longTurns = parsePositiveIntEnv('SOAK_LONG_TURNS', 240);
-  const concurrentSessions = parsePositiveIntEnv('SOAK_CONCURRENT_SESSIONS', 4);
-  const concurrentTurnsPerSession = parsePositiveIntEnv('SOAK_CONCURRENT_TURNS', 20);
-  const lifecycleBatches = parsePositiveIntEnv('SOAK_LIFECYCLE_BATCHES', 8);
-  const lifecycleBatchSize = parsePositiveIntEnv('SOAK_LIFECYCLE_BATCH_SIZE', 5);
+  const longTurns = parsePositiveIntEnv('SOAK_LONG_TURNS', DEFAULT_SOAK_CONFIG.longTurns);
+  const concurrentSessions = parsePositiveIntEnv(
+    'SOAK_CONCURRENT_SESSIONS',
+    DEFAULT_SOAK_CONFIG.concurrentSessions
+  );
+  const concurrentTurnsPerSession = parsePositiveIntEnv(
+    'SOAK_CONCURRENT_TURNS',
+    DEFAULT_SOAK_CONFIG.concurrentTurnsPerSession
+  );
+  const lifecycleBatches = parsePositiveIntEnv(
+    'SOAK_LIFECYCLE_BATCHES',
+    DEFAULT_SOAK_CONFIG.lifecycleBatches
+  );
+  const lifecycleBatchSize = parsePositiveIntEnv(
+    'SOAK_LIFECYCLE_BATCH_SIZE',
+    DEFAULT_SOAK_CONFIG.lifecycleBatchSize
+  );
+  const totalLifecycleCycles = lifecycleBatches * lifecycleBatchSize;
+  const isDefaultOrLargerScale =
+    longTurns >= DEFAULT_SOAK_CONFIG.longTurns &&
+    concurrentSessions >= DEFAULT_SOAK_CONFIG.concurrentSessions &&
+    concurrentTurnsPerSession >= DEFAULT_SOAK_CONFIG.concurrentTurnsPerSession &&
+    totalLifecycleCycles >=
+      DEFAULT_SOAK_CONFIG.lifecycleBatches * DEFAULT_SOAK_CONFIG.lifecycleBatchSize;
 
   // Scope environment isolation strictly to this process (restored in finally).
   const prevHome = process.env.HOME;
@@ -445,13 +411,19 @@ async function main(): Promise<void> {
 
     try {
       const checkpointStep = Math.max(1, Math.floor(longTurns / 6));
+      const revokeAtTurn =
+        longTurns >= 2 ? Math.min(10, Math.max(2, Math.floor(longTurns / 2))) : null;
+      let expectedOverflowTurns = 0;
 
       for (let turn = 1; turn <= longTurns; turn += 1) {
-        if (turn === 10) {
+        if (revokeAtTurn !== null && turn === revokeAtTurn) {
           assert.equal(phase1Host.revokeTool('soak_revocable_aux'), true);
         }
 
         const isOverflowTurn = turn > 12 && turn % 24 === 0;
+        if (isOverflowTurn) {
+          expectedOverflowTurns += 1;
+        }
         const isToolTurn = !isOverflowTurn && (turn === 1 || turn % 6 === 0);
         const isOversizeTool = isToolTurn && turn % 12 === 0;
         const transientMarker = turn % 5 === 0 ? `${SOAK_TRANSIENT_PREFIX}P1_${turn}` : undefined;
@@ -527,7 +499,7 @@ async function main(): Promise<void> {
         }
 
         // Verify revocation persistence and zero secret/transient leakage in active view
-        if (turn >= 10) {
+        if (revokeAtTurn !== null && turn >= revokeAtTurn) {
           assert.equal(phase1Host.isToolGranted('soak_revocable_aux'), false);
           assert.equal(revokedToolExecs.execs, 0);
         }
@@ -552,11 +524,9 @@ async function main(): Promise<void> {
           if (serializedView.includes(SOAK_TRANSIENT_PREFIX)) {
             transientLeaksDetected += 1;
           }
+          assert.ok(!serializedView.includes(SOAK_PRIMARY_SECRET));
           if (phase1CompactionCount > 0) {
-            assert.ok(
-              serializedView.includes(REDACTED_VALUE) ||
-                !serializedView.includes(SOAK_PRIMARY_SECRET)
-            );
+            assert.ok(serializedView.includes(REDACTED_VALUE));
           }
           activeCheckpoints.push({
             turn,
@@ -568,6 +538,12 @@ async function main(): Promise<void> {
           });
         }
       }
+
+      assert.equal(
+        overflowCompactions,
+        expectedOverflowTurns,
+        `Expected ${expectedOverflowTurns} overflow compactions in Phase 1, got ${overflowCompactions}`
+      );
     } finally {
       const disp = await phase1Host.dispose();
       sessionsDisposed += 1;
@@ -776,42 +752,124 @@ async function main(): Promise<void> {
     const totalCompactions = thresholdCompactions + overflowCompactions + manualCompactions;
     const durationMs = Number((performance.now() - startedAt).toFixed(2));
 
-    // Convergence assertions
-    assert.ok(totalTurns >= 300, `Expected >= 300 total turns, got ${totalTurns}`);
-    assert.ok(
-      totalCompactions >= 10,
-      `Expected >= 10 real SDK compactions, got ${totalCompactions}`
+    // Compute exact expected workload from configured dimensions so small valid configs
+    // verify real work (never no-op green) while default/larger configs enforce full soak strength.
+    let expectedPhase3Turns = 0;
+    let expectedPhase3Completed = 0;
+    let expectedPhase3Aborted = 0;
+    for (let c = 0; c < totalLifecycleCycles; c += 1) {
+      const mode = c % 4;
+      if (mode === 0) {
+        expectedPhase3Turns += 1;
+        expectedPhase3Completed += 1;
+      } else if (mode === 1) {
+        expectedPhase3Turns += 2;
+        expectedPhase3Completed += 1;
+        expectedPhase3Aborted += 1;
+      } else if (mode === 2) {
+        expectedPhase3Turns += 1;
+        expectedPhase3Aborted += 1;
+      } else {
+        expectedPhase3Turns += 2;
+        expectedPhase3Completed += 2;
+      }
+    }
+    const expectedPhase2Turns = concurrentSessions * concurrentTurnsPerSession;
+    const expectedTotalTurns = longTurns + expectedPhase2Turns + expectedPhase3Turns;
+    const expectedCompletedTurns = longTurns + expectedPhase2Turns + expectedPhase3Completed;
+    const expectedAbortedTurns = expectedPhase3Aborted;
+    const expectedSessions = 1 + concurrentSessions + totalLifecycleCycles;
+    const expectedMinPhase1Compactions =
+      longTurns >= 5 ? Math.max(1, Math.floor(longTurns / 6)) : 0;
+    const expectedMinPhase2Compactions =
+      concurrentTurnsPerSession >= 6
+        ? concurrentSessions * Math.floor(concurrentTurnsPerSession / 6)
+        : 0;
+    const expectedMinCompactions = expectedMinPhase1Compactions + expectedMinPhase2Compactions;
+
+    // Exact workload & invariant assertions
+    assert.equal(
+      totalTurns,
+      expectedTotalTurns,
+      `Expected exact configured turn count ${expectedTotalTurns}, got ${totalTurns}`
     );
+    assert.equal(completedTurns, expectedCompletedTurns);
+    assert.equal(abortedTurns, expectedAbortedTurns);
+    assert.equal(sessionsCreated, expectedSessions);
+    assert.equal(sessionsDisposed, expectedSessions, 'All created sessions must be disposed');
+    assert.ok(
+      totalCompactions >= expectedMinCompactions,
+      `Expected >= ${expectedMinCompactions} real SDK compactions for configured scale, got ${totalCompactions}`
+    );
+    if (isDefaultOrLargerScale) {
+      assert.ok(totalTurns >= 300, `Default scale expected >= 300 turns, got ${totalTurns}`);
+      assert.ok(
+        totalCompactions >= 10,
+        `Default scale expected >= 10 compactions, got ${totalCompactions}`
+      );
+      assert.ok(thresholdCompactions >= 1, 'Default scale expected threshold compactions');
+      assert.ok(overflowCompactions >= 1, 'Default scale expected overflow compactions');
+      assert.ok(manualCompactions >= 1, 'Default scale expected manual compactions');
+    }
     assert.equal(secretLeaksDetected, 0, 'Detected secret leak during soak');
     assert.equal(transientLeaksDetected, 0, 'Detected transientContext leak during soak');
     assert.equal(cleanupErrorsTotal, 0, 'Detected cleanup errors during soak');
-    assert.equal(sessionsCreated, sessionsDisposed, 'All created sessions must be disposed');
-    // Active projected view must stay bounded well below linear 2*longTurns growth!
-    const boundedActiveView = maxActiveMessages < longTurns / 2 && finalActiveMessages < 40;
-    assert.ok(
-      boundedActiveView,
-      `Active view did not converge: maxActiveMessages=${maxActiveMessages}, finalActiveMessages=${finalActiveMessages}`
-    );
 
-    const warmupBaseline = residualCheckpoints[1] ?? residualCheckpoints[0];
-    const finalResidual = residualCheckpoints[residualCheckpoints.length - 1];
-    const residualHeapDeltaMB =
-      warmupBaseline && finalResidual
-        ? Number((finalResidual.memory.heapUsedMB - warmupBaseline.memory.heapUsedMB).toFixed(2))
-        : 0;
-    const residualRssDeltaMB =
-      warmupBaseline && finalResidual
-        ? Number((finalResidual.memory.rssMB - warmupBaseline.memory.rssMB).toFixed(2))
-        : 0;
+    // Scale-aware convergence assertion:
+    // - Whenever Phase 1 triggers compaction(s), active view must remain bounded by window size (<= 24),
+    //   genuinely shrink after compaction, and remain strictly sub-linear on long runs (>= 40 turns).
+    // - Below the compaction threshold (longTurns < 5), report boundedActiveView as null honestly.
+    let boundedActiveView: boolean | null = null;
+    if (phase1CompactionCount > 0) {
+      const shrankAfterCompaction = postCompactMinActiveMessages < maxActiveMessages;
+      const withinConstantWindowCap = maxActiveMessages <= 24 && finalActiveMessages <= 24;
+      const subLinearForLongRun = longTurns < 40 || maxActiveMessages < longTurns;
+      boundedActiveView = shrankAfterCompaction && withinConstantWindowCap && subLinearForLongRun;
+      assert.ok(
+        boundedActiveView,
+        `Active view did not converge: maxActiveMessages=${maxActiveMessages}, postCompactMinActiveMessages=${postCompactMinActiveMessages}, finalActiveMessages=${finalActiveMessages}, longTurns=${longTurns}`
+      );
+    }
+
+    const trendAvailable = residualCheckpoints.length >= 2;
+    const warmupBaseline =
+      residualCheckpoints.length >= 3
+        ? residualCheckpoints[1]
+        : residualCheckpoints.length === 2
+          ? residualCheckpoints[0]
+          : undefined;
+    const finalResidual = trendAvailable
+      ? residualCheckpoints[residualCheckpoints.length - 1]
+      : undefined;
     const postWarmupSessions =
       warmupBaseline && finalResidual
         ? Math.max(1, finalResidual.disposedSessionsTotal - warmupBaseline.disposedSessionsTotal)
-        : 1;
+        : 0;
+    const residualHeapDeltaMB =
+      warmupBaseline && finalResidual
+        ? Number((finalResidual.memory.heapUsedMB - warmupBaseline.memory.heapUsedMB).toFixed(2))
+        : null;
+    const residualRssDeltaMB =
+      warmupBaseline && finalResidual
+        ? Number((finalResidual.memory.rssMB - warmupBaseline.memory.rssMB).toFixed(2))
+        : null;
 
     const report = {
       status: 'PASS',
       mode: 'OFFLINE_MOCK_GATEWAY',
       liveGatewayVerified: false,
+      config: {
+        longTurns,
+        concurrentSessions,
+        concurrentTurnsPerSession,
+        lifecycleBatches,
+        lifecycleBatchSize,
+        isDefaultOrLargerScale,
+      },
+      expectations: {
+        expectedTotalTurns,
+        expectedMinCompactions,
+      },
       totals: {
         totalTurns,
         completedTurns,
@@ -830,6 +888,7 @@ async function main(): Promise<void> {
       },
       convergence: {
         longHorizonTurns: longTurns,
+        phase1Compactions: phase1CompactionCount,
         maxActiveMessages,
         postCompactMinActiveMessages: Number.isFinite(postCompactMinActiveMessages)
           ? postCompactMinActiveMessages
@@ -848,15 +907,17 @@ async function main(): Promise<void> {
           checkpoints: activeCheckpoints,
         },
         postDisposeResidual: {
-          note: 'Measured after disposing batches of sessions and clearing mock request logs; compare multi-batch trend from post-warmup batch #2 to final batch (single-point RSS/heap values are NOT leak proof).',
+          note: 'Measured after disposing batches of sessions and clearing mock request logs; requires >= 2 batches for a multi-batch delta (single-point RSS/heap values are NOT leak proof).',
+          trendAvailable,
           warmupBaselineBatch: warmupBaseline?.batch ?? null,
           finalBatch: finalResidual?.batch ?? null,
           postWarmupDisposedSessions: postWarmupSessions,
           heapUsedDeltaFromWarmupMB: residualHeapDeltaMB,
           rssDeltaFromWarmupMB: residualRssDeltaMB,
-          heapDeltaPerDisposedSessionKB: Number(
-            ((residualHeapDeltaMB * 1024) / postWarmupSessions).toFixed(2)
-          ),
+          heapDeltaPerDisposedSessionKB:
+            residualHeapDeltaMB !== null && postWarmupSessions > 0
+              ? Number(((residualHeapDeltaMB * 1024) / postWarmupSessions).toFixed(2))
+              : null,
           checkpoints: residualCheckpoints,
         },
       },

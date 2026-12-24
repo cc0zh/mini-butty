@@ -33,6 +33,7 @@ async function main(): Promise<void> {
     REDACTED_VALUE,
   } = await import('../index.js');
   const { startMockMagpieServer } = await import('../testing/mockMagpieServer.js');
+  const { isPiSummarizationRequest } = await import('../testing/piGatewayAdapter.js');
   const { createBarrier, createDeferred } = await import('../testing/syncHelpers.js');
 
   // 2. Verify pure in-memory HeadlessResourceLoader performs zero host discovery.
@@ -66,9 +67,7 @@ async function main(): Promise<void> {
   const server = await startMockMagpieServer(async (ctx) => {
     const sid =
       ctx.request.sessionHeader ?? ctx.request.headers['x-explicit-session-route'] ?? 'missing';
-    const rawBodyText = JSON.stringify(ctx.request.body);
-
-    if (rawBodyText.includes('You are a context summarization assistant')) {
+    if (isPiSummarizationRequest(ctx.request)) {
       const summaryText =
         '## Goal\nE2E Stage 2.3 checkpoint summary.\n## Progress\n### Done\n- [x] compacted';
       if (ctx.request.url === '/v1/responses') {
@@ -648,11 +647,7 @@ async function main(): Promise<void> {
       );
 
       // Threshold auto-compaction succeeded with separate usage and unpolluted inputCache
-      const sumReqs23 = server.requests
-        .slice(before23Idx)
-        .filter((r) =>
-          JSON.stringify(r.body).includes('You are a context summarization assistant')
-        );
+      const sumReqs23 = server.requests.slice(before23Idx).filter(isPiSummarizationRequest);
       assert.ok(sumReqs23.length >= 1);
       assert.equal(r23.compactions?.length, 1);
       assert.equal(r23.compactions?.[0]?.reason, 'threshold');

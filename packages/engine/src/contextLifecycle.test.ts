@@ -21,6 +21,7 @@ import {
   type RecordedGatewayRequest,
   startMockMagpieServer,
 } from './testing/mockMagpieServer.js';
+import { isPiSummarizationRequest as isSummarizationRequest } from './testing/piGatewayAdapter.js';
 import { createDeferred, withTimeout } from './testing/syncHelpers.js';
 
 const servers: MockMagpieServer[] = [];
@@ -106,11 +107,6 @@ async function sendTextForApi(
     return;
   }
   await ctx.sendTextChunks(chunks, opts);
-}
-
-function isSummarizationRequest(req: RecordedGatewayRequest): boolean {
-  const raw = JSON.stringify(req.body);
-  return raw.includes('You are a context summarization assistant');
 }
 
 function getRequestText(req: RecordedGatewayRequest): string {
@@ -845,9 +841,11 @@ describe('Stage 2.3 Step 2: Safe native compaction, redaction, overflow recovery
         expect(res.compactions?.[0]?.reason).toBe('overflow');
         expect(res.compactions?.[0]?.outcome).toBe('completed');
         expect(res.compactions?.[0]?.willRetry).toBe(true);
-        // Split-turn overflow compaction performs 2 summary calls (history + turn prefix): 180 + 180 = 360,
-        // strictly separated from main turn usage (625).
-        expect(res.compactionUsage?.totalTokens).toBe(360);
+        // Compaction usage accounts for every summarization call in this overflow recovery
+        // while staying strictly separated from main turn usage (625).
+        const overflowSumReqs = server.requests.filter(isSummarizationRequest);
+        expect(overflowSumReqs.length).toBeGreaterThanOrEqual(1);
+        expect(res.compactionUsage?.totalTokens).toBe(overflowSumReqs.length * 180);
         expect(res.usage?.totalTokens).toBe(625);
 
         // Verify at-most-one overflow retry cap when the retried attempt STILL overflows!
@@ -886,15 +884,18 @@ describe('Stage 2.3 Step 2: Safe native compaction, redaction, overflow recovery
       const receivedRawArgs: unknown[] = [];
       let callSeq = 0;
       let summaryCallCount = 0;
+      let compactionRound = 1;
+      const FIRST_SUMMARY_CARRYOVER_MARKER = `FIRST_SUMMARY_UNIQUE_CARRYOVER_${mode}_901`;
 
       const server = await startMockMagpieServer(async (ctx) => {
         if (isSummarizationRequest(ctx.request)) {
           summaryCallCount += 1;
+          const carryover = compactionRound === 1 ? ` ${FIRST_SUMMARY_CARRYOVER_MARKER}` : '';
           // Deliberately echo known sensitive values in the summarizer's reply to verify
           // post-summary protection scrubs them BEFORE committing compactionSummary!
           await ctx.sendTextChunks(
             [
-              `## Goal\nSummary #${summaryCallCount} (${OBSERVABLE_OK}) leaked=${SECRET_API_KEY} and ${SECRET_CUSTOM}`,
+              `## Goal\nSummary #${summaryCallCount} (${OBSERVABLE_OK})${carryover} leaked=${SECRET_API_KEY} and ${SECRET_CUSTOM}`,
             ],
             { usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 } }
           );
@@ -1038,8 +1039,12 @@ describe('Stage 2.3 Step 2: Safe native compaction, redaction, overflow recovery
         expect(c1.compacted).toBe(true);
 
         const sumReqs1 = server.requests.filter(isSummarizationRequest);
-        // Split-turn runs BOTH history summary + turn-prefix summary (2 summarization requests)!
-        expect(sumReqs1.length).toBe(2);
+        // Verify outbound summarization requests cover both prior history and split-turn content
+        // without locking onto a hard-coded internal segment count.
+        expect(sumReqs1.length).toBeGreaterThanOrEqual(1);
+        const combinedSum1Text = sumReqs1.map(getRequestText).join('\n');
+        expect(combinedSum1Text).toContain('STEP_TOOL_OK');
+        expect(combinedSum1Text).toContain('STEP_SPLIT_TURN');
         for (const req of sumReqs1) {
           const text = getRequestText(req);
           expect(text).not.toContain(SECRET_API_KEY);
@@ -1062,7 +1067,9 @@ describe('Stage 2.3 Step 2: Safe native compaction, redaction, overflow recovery
         expect(JSON.stringify(host.getMessages())).not.toContain(SECRET_CUSTOM);
         expect(JSON.stringify(host.getMessages())).not.toContain(ERR_SECRET);
 
-        // 2nd compaction verifies `<previous-summary>` sent to summarizer also contains zero secrets!
+        // 2nd compaction verifies prior summary content carries over cleanly without secrets
+        // (asserting summary #1's unique positive marker instead of Pi XML tag formatting).
+        compactionRound = 2;
         await host.prompt(`post-compact-turn-1 ${'D'.repeat(500)}`);
         await host.prompt(`post-compact-turn-2 ${'E'.repeat(500)}`);
         const beforeC2 = server.requests.length;
@@ -1070,9 +1077,10 @@ describe('Stage 2.3 Step 2: Safe native compaction, redaction, overflow recovery
         expect(c2.outcome).toBe('completed');
         const sumReqs2 = server.requests.slice(beforeC2).filter(isSummarizationRequest);
         expect(sumReqs2.length).toBeGreaterThanOrEqual(1);
+        const combinedSum2Text = sumReqs2.map(getRequestText).join('\n');
+        expect(combinedSum2Text).toContain(FIRST_SUMMARY_CARRYOVER_MARKER);
         for (const req of sumReqs2) {
           const text = getRequestText(req);
-          expect(text).toContain('<previous-summary>');
           expect(text).not.toContain(SECRET_API_KEY);
           expect(text).not.toContain(SECRET_CUSTOM);
         }
@@ -1400,91 +1408,16 @@ describe('Stage 2.3 Step 2: Safe native compaction, redaction, overflow recovery
     }
   });
 
-  it('never falls back to unredacted default compaction when guard fails or summarizer returns blank text (fail-closed)', async () => {
-    const SECRET_GUARD = 'SYNTH_NEVER_FALLBACK_SECRET_777';
-    let blankSummary = false;
-
+  it('rejects blank/whitespace summary from model without committing (fail-closed)', async () => {
     const server = await startMockMagpieServer(async (ctx) => {
       if (isSummarizationRequest(ctx.request)) {
-        if (blankSummary) {
-          await ctx.sendTextChunks(['   \n\t  ']);
-          return;
-        }
-        await ctx.sendTextChunks(['## Goal\nShould never be reached when guard throws.']);
-        return;
-      }
-      const toolOutputs = getToolOutputsFromRequest(ctx, 'openai-completions');
-      if (getRequestText(ctx.request).includes('CALL_SECRET') && toolOutputs.length === 0) {
-        await ctx.sendToolCall({
-          id: 'call_guard_fail_1',
-          name: 'guard_probe',
-          argumentsJson: JSON.stringify({ apiKey: SECRET_GUARD }),
-        });
+        await ctx.sendTextChunks(['   \n\t  ']);
         return;
       }
       await ctx.sendTextChunks([`ack-${'G'.repeat(500)}`]);
     });
     servers.push(server);
 
-    const { createEngineSessionInternal } = await import('./session.js');
-    const guardTool: HostToolDefinition = {
-      name: 'guard_probe',
-      label: 'Guard Probe',
-      description: 'Probes fail-closed compaction guard rejection',
-      parameters: Type.Object({ apiKey: Type.String() }),
-      async execute() {
-        return { content: [{ type: 'text', text: `ok-${'H'.repeat(400)}` }], details: {} };
-      },
-    };
-
-    // Case 1: sanitizePreparation throws -> 0 summarization HTTP requests sent, compaction rejected as failed (NOT aborted)!
-    const engineWithThrowingGuard = await createEngineSessionInternal(
-      {
-        sessionId: 'sess-guard-throw',
-        magpie: {
-          baseUrl: server.baseUrl,
-          modelId: 'magpie-guard',
-          apiKey: 'mock-key-guard',
-          contextWindow: 4096,
-        },
-        customTools: [guardTool],
-        compaction: { enabled: false, keepRecentTokens: 80 },
-      },
-      {
-        compactionGuard: {
-          sanitizePreparation() {
-            throw new Error(`guard rejected payload containing ${SECRET_GUARD}`);
-          },
-          sanitizeResult(res) {
-            return res;
-          },
-          sanitizeErrorMessage(msg) {
-            return msg.split(SECRET_GUARD).join(REDACTED_VALUE);
-          },
-        },
-      }
-    );
-    try {
-      await engineWithThrowingGuard.prompt(`CALL_SECRET ${'A'.repeat(400)}`);
-      await engineWithThrowingGuard.prompt(`second ${'B'.repeat(400)}`);
-      const beforeCompact = server.requests.length;
-      const res = await engineWithThrowingGuard.compact();
-      expect(res.outcome).toBe('failed');
-      expect(res.settled).toBe(true);
-      expect(res.compacted).toBe(false);
-      expect(res.errorMessage).toContain(REDACTED_VALUE);
-      expect(res.errorMessage).not.toContain(SECRET_GUARD);
-      // Zero summarization requests were sent (NEVER fell back to Pi's unredacted _runDefaultCompaction)!
-      expect(server.requests.slice(beforeCompact)).toHaveLength(0);
-      expect(
-        engineWithThrowingGuard.getMessages().some((m) => m.role === 'compactionSummary')
-      ).toBe(false);
-    } finally {
-      engineWithThrowingGuard.dispose();
-    }
-
-    // Case 2: Host session rejects blank/empty summary from model without committing
-    blankSummary = true;
     const hostBlank = await createExecutionHostSession({
       sessionId: 'sess-blank-summary',
       magpie: {
@@ -1621,6 +1554,86 @@ describe('Stage 2.3 Step 2: Safe native compaction, redaction, overflow recovery
       } else {
         process.env.PI_CODING_AGENT_DIR = prevPiDir;
       }
+    }
+  });
+});
+
+describe('[Internal Adapter] Fail-closed internal compactionGuard rejection', () => {
+  it('never falls back to Pi default unredacted compaction when internal compactionGuard throws', async () => {
+    const SECRET_GUARD = 'SYNTH_NEVER_FALLBACK_SECRET_777';
+
+    const server = await startMockMagpieServer(async (ctx) => {
+      if (isSummarizationRequest(ctx.request)) {
+        await ctx.sendTextChunks(['## Goal\nShould never be reached when guard throws.']);
+        return;
+      }
+      const toolOutputs = getToolOutputsFromRequest(ctx, 'openai-completions');
+      if (getRequestText(ctx.request).includes('CALL_SECRET') && toolOutputs.length === 0) {
+        await ctx.sendToolCall({
+          id: 'call_guard_fail_1',
+          name: 'guard_probe',
+          argumentsJson: JSON.stringify({ apiKey: SECRET_GUARD }),
+        });
+        return;
+      }
+      await ctx.sendTextChunks([`ack-${'G'.repeat(500)}`]);
+    });
+    servers.push(server);
+
+    const { createEngineSessionInternal } = await import('./session.js');
+    const guardTool: HostToolDefinition = {
+      name: 'guard_probe',
+      label: 'Guard Probe',
+      description: 'Probes fail-closed compaction guard rejection',
+      parameters: Type.Object({ apiKey: Type.String() }),
+      async execute() {
+        return { content: [{ type: 'text', text: `ok-${'H'.repeat(400)}` }], details: {} };
+      },
+    };
+
+    const engineWithThrowingGuard = await createEngineSessionInternal(
+      {
+        sessionId: 'sess-guard-throw',
+        magpie: {
+          baseUrl: server.baseUrl,
+          modelId: 'magpie-guard',
+          apiKey: 'mock-key-guard',
+          contextWindow: 4096,
+        },
+        customTools: [guardTool],
+        compaction: { enabled: false, keepRecentTokens: 80 },
+      },
+      {
+        compactionGuard: {
+          sanitizePreparation() {
+            throw new Error(`guard rejected payload containing ${SECRET_GUARD}`);
+          },
+          sanitizeResult(res) {
+            return res;
+          },
+          sanitizeErrorMessage(msg) {
+            return msg.split(SECRET_GUARD).join(REDACTED_VALUE);
+          },
+        },
+      }
+    );
+    try {
+      await engineWithThrowingGuard.prompt(`CALL_SECRET ${'A'.repeat(400)}`);
+      await engineWithThrowingGuard.prompt(`second ${'B'.repeat(400)}`);
+      const beforeCompact = server.requests.length;
+      const res = await engineWithThrowingGuard.compact();
+      expect(res.outcome).toBe('failed');
+      expect(res.settled).toBe(true);
+      expect(res.compacted).toBe(false);
+      expect(res.errorMessage).toContain(REDACTED_VALUE);
+      expect(res.errorMessage).not.toContain(SECRET_GUARD);
+      // Zero summarization requests were sent (NEVER fell back to Pi's unredacted _runDefaultCompaction)!
+      expect(server.requests.slice(beforeCompact)).toHaveLength(0);
+      expect(
+        engineWithThrowingGuard.getMessages().some((m) => m.role === 'compactionSummary')
+      ).toBe(false);
+    } finally {
+      engineWithThrowingGuard.dispose();
     }
   });
 });

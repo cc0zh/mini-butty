@@ -12,6 +12,7 @@ import { loadMagpieConfigFromEnv } from './magpie.js';
 import { runLiveVerification } from './scripts/verify-live.js';
 import { createEngineSession } from './session.js';
 import { type MockMagpieServer, startMockMagpieServer } from './testing/mockMagpieServer.js';
+import { sendWireCleanEofIncompleteStream, sendWireText } from './testing/piGatewayAdapter.js';
 import {
   createBarrier,
   createDeferred,
@@ -1525,6 +1526,51 @@ describe('session resilience and controlled error edges', () => {
       respSession.dispose();
     }
   });
+
+  it('classifies clean-EOF incomplete SSE stream (HTTP 200 + valid delta + normal res.end without terminal marker) as failed on both protocols and stays reusable', async () => {
+    // Distinct from header timeout (timeoutMs before headers) and abrupt socket destroy / malformed JSON:
+    // server returns HTTP 200 with valid SSE headers & delta, then closes cleanly via res.end() without
+    // Completions finish_reason or Responses terminal event. (Mid-stream body stalls are not timeout-gated here.)
+    for (const api of ['openai-completions', 'openai-responses'] as const) {
+      let requestCount = 0;
+      const server = await startMockMagpieServer(async (ctx) => {
+        requestCount += 1;
+        if (requestCount === 1) {
+          await sendWireCleanEofIncompleteStream(ctx, api, '有效分片但无终态');
+          return;
+        }
+        await sendWireText(ctx, api, ['干净EOF后恢复成功']);
+      });
+      servers.push(server);
+
+      const session = await createEngineSession({
+        sessionId: `sess-clean-eof-${api}`,
+        magpie: { api, baseUrl: server.baseUrl, modelId: 'm-eof', apiKey: 'k-eof' },
+      });
+
+      try {
+        const incomplete = await session.prompt('trigger-clean-eof');
+        expect(server.requests).toHaveLength(1);
+        expect(server.requests[0]?.finishedNormally).toBe(true);
+        expect(server.requests[0]?.aborted).toBe(false);
+        expect(incomplete.outcome).toBe('failed');
+        expect(incomplete.settled).toBe(true);
+        expect(incomplete.text).toBe('');
+        expect(incomplete.streamedText).toBe('有效分片但无终态');
+        expect(incomplete.errorMessage).toBeTruthy();
+        expect(incomplete.events.filter((e) => e.type === 'session_settled')).toHaveLength(1);
+        expect(incomplete.events.filter((e) => e.type === 'run_end')).toHaveLength(1);
+        expect(session.isIdle).toBe(true);
+
+        const recovered = await session.prompt('recover-after-clean-eof');
+        expect(recovered.outcome).toBe('completed');
+        expect(recovered.settled).toBe(true);
+        expect(recovered.text).toBe('干净EOF后恢复成功');
+      } finally {
+        session.dispose();
+      }
+    }
+  });
 });
 
 describe('Stage 1.2 session stability regressions', () => {
@@ -2045,29 +2091,6 @@ describe('Stage 1.2 session stability regressions', () => {
         session.dispose();
       }
     }
-  });
-
-  it('Defect 5: fails explicitly without leaking apiKey when ModelRuntime.getModel cannot resolve the registered model', async () => {
-    vi.spyOn(ModelRuntime.prototype, 'getModel').mockReturnValueOnce(undefined);
-
-    let caughtError: unknown;
-    try {
-      await createEngineSession({
-        sessionId: 'sess-missing-model',
-        magpie: {
-          baseUrl: 'http://127.0.0.1:4321/v1',
-          modelId: 'missing-model-id',
-          apiKey: 'secret-must-not-leak-missing-model',
-        },
-      });
-    } catch (error) {
-      caughtError = error;
-    }
-
-    expect(caughtError).toBeInstanceOf(Error);
-    const message = caughtError instanceof Error ? caughtError.message : String(caughtError);
-    expect(message).toMatch(/missing-model-id/);
-    expect(message).not.toContain('secret-must-not-leak-missing-model');
   });
 
   it('InputCache helpers: computes exact input denominator (no output, no double-count of cached_tokens or cacheWrite1h), distinguishes explicit 0 vs missing vs unknown vs zero-input, and weights multi-turn runs by totals', () => {
@@ -2612,5 +2635,34 @@ describe('Stage 1.2 session stability regressions', () => {
         hitRate: 0.6,
       });
     }
+  });
+});
+
+describe('[Internal Adapter] ModelRuntime resolution failure guard', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('Defect 5: fails explicitly without leaking apiKey when ModelRuntime.getModel cannot resolve the registered model', async () => {
+    vi.spyOn(ModelRuntime.prototype, 'getModel').mockReturnValueOnce(undefined);
+
+    let caughtError: unknown;
+    try {
+      await createEngineSession({
+        sessionId: 'sess-missing-model',
+        magpie: {
+          baseUrl: 'http://127.0.0.1:4321/v1',
+          modelId: 'missing-model-id',
+          apiKey: 'secret-must-not-leak-missing-model',
+        },
+      });
+    } catch (error) {
+      caughtError = error;
+    }
+
+    expect(caughtError).toBeInstanceOf(Error);
+    const message = caughtError instanceof Error ? caughtError.message : String(caughtError);
+    expect(message).toMatch(/missing-model-id/);
+    expect(message).not.toContain('secret-must-not-leak-missing-model');
   });
 });

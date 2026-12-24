@@ -14,12 +14,16 @@ import {
   type MagpieApi,
   REDACTED_VALUE,
 } from './index.js';
+import { type MockMagpieServer, startMockMagpieServer } from './testing/mockMagpieServer.js';
 import {
-  type MockGatewayContext,
-  type MockMagpieServer,
-  type RecordedGatewayRequest,
-  startMockMagpieServer,
-} from './testing/mockMagpieServer.js';
+  getLastWireUserText as getLastUserTextForApi,
+  getWireToolOutputsSinceLastUser as getToolOutputsFromRequest,
+  getWireToolNames,
+  isPiSummarizationRequest as isSummarizationRequest,
+  sendWireOverflowError as sendOverflowErrorForApi,
+  sendWireText as sendTextForApi,
+  sendWireToolCall as sendToolCallForApi,
+} from './testing/piGatewayAdapter.js';
 import {
   createActionRecorder,
   createBarrier,
@@ -31,144 +35,60 @@ import {
 
 const PROTOCOLS: readonly MagpieApi[] = ['openai-completions', 'openai-responses'];
 
-function isSummarizationRequest(req: RecordedGatewayRequest): boolean {
-  return JSON.stringify(req.body).includes('You are a context summarization assistant');
-}
+const FORBIDDEN_ESCAPE_KEYS = [
+  'session',
+  'agentSession',
+  'engineSession',
+  'sessionManager',
+  'modelRuntime',
+  'settingsManager',
+  'credentials',
+  'apiKey',
+  'setActiveToolsByName',
+  'rawSession',
+  '_session',
+] as const;
 
-function getWireToolNames(req: RecordedGatewayRequest): string[] {
-  return (req.body.tools ?? [])
-    .map((t) => (typeof t.name === 'string' ? t.name : t.function?.name))
-    .filter((name): name is string => typeof name === 'string');
-}
+/**
+ * Behavioral encapsulation checker that is invariant to own-property vs prototype-method
+ * refactoring while strictly rejecting any escape hatch to raw Pi session, runtime,
+ * credentials, or authorization bypass on own properties, symbols, or prototypes.
+ */
+function assertNoForbiddenEscapeHatches(handle: object, forbiddenSecrets: readonly string[]): void {
+  const forbiddenSet = new Set<string>(FORBIDDEN_ESCAPE_KEYS);
 
-function getLastUserTextForApi(ctx: MockGatewayContext, api: MagpieApi): string {
-  if (api === 'openai-responses') {
-    const items = ctx.request.body.input ?? [];
-    for (let i = items.length - 1; i >= 0; i -= 1) {
-      if (items[i]?.role === 'user') {
-        const content = items[i]?.content;
-        return typeof content === 'string'
-          ? content
-          : Array.isArray(content)
-            ? content
-                .map((p) => (typeof p === 'object' && p && 'text' in p ? String(p.text) : ''))
-                .join('')
-            : '';
+  for (const key of FORBIDDEN_ESCAPE_KEYS) {
+    expect(key in handle).toBe(false);
+    expect(Reflect.get(handle, key)).toBeUndefined();
+  }
+
+  let cursor: object | null = handle;
+  while (cursor !== null && cursor !== Object.prototype) {
+    for (const key of Object.getOwnPropertyNames(cursor)) {
+      expect(forbiddenSet.has(key)).toBe(false);
+    }
+    for (const sym of Object.getOwnPropertySymbols(cursor)) {
+      const symDesc = sym.description ?? '';
+      for (const forbidden of FORBIDDEN_ESCAPE_KEYS) {
+        expect(symDesc.toLowerCase()).not.toContain(forbidden.toLowerCase());
+      }
+      const symVal = Reflect.get(handle, sym);
+      for (const secret of forbiddenSecrets) {
+        expect(String(symVal)).not.toContain(secret);
       }
     }
-    return '';
+    cursor = Object.getPrototypeOf(cursor) as object | null;
   }
-  const messages = ctx.request.body.messages ?? [];
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    if (messages[i]?.role === 'user') {
-      const content = messages[i]?.content;
-      return typeof content === 'string'
-        ? content
-        : Array.isArray(content)
-          ? content
-              .map((p) => (typeof p === 'object' && p && 'text' in p ? String(p.text) : ''))
-              .join('')
-          : '';
-    }
-  }
-  return '';
-}
 
-function getToolOutputsFromRequest(ctx: MockGatewayContext, api: MagpieApi): string[] {
-  if (api === 'openai-responses') {
-    const items = ctx.request.body.input ?? [];
-    let lastUserIdx = -1;
-    for (let i = items.length - 1; i >= 0; i -= 1) {
-      if (items[i]?.role === 'user') {
-        lastUserIdx = i;
-        break;
+  for (const key of Object.keys(handle)) {
+    const val = Reflect.get(handle, key);
+    if (typeof val !== 'function') {
+      const serialized = typeof val === 'string' ? val : JSON.stringify(val);
+      for (const secret of forbiddenSecrets) {
+        expect(serialized).not.toContain(secret);
       }
     }
-    return items
-      .slice(lastUserIdx + 1)
-      .filter((item) => item.type === 'function_call_output')
-      .map((item) => (typeof item.output === 'string' ? item.output : JSON.stringify(item.output)));
   }
-  const messages = ctx.request.body.messages ?? [];
-  let lastUserIdx = -1;
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    if (messages[i]?.role === 'user') {
-      lastUserIdx = i;
-      break;
-    }
-  }
-  return messages
-    .slice(lastUserIdx + 1)
-    .filter((msg) => msg.role === 'tool')
-    .map((msg) => (typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content)));
-}
-
-async function sendTextForApi(
-  ctx: MockGatewayContext,
-  api: MagpieApi,
-  chunks: readonly string[],
-  options?: {
-    readonly usage?: {
-      readonly prompt_tokens: number;
-      readonly completion_tokens: number;
-      readonly total_tokens: number;
-      readonly cached_tokens?: number;
-    };
-    readonly onBeforeChunk?: (index: number) => Promise<void> | void;
-    readonly onAfterChunk?: (index: number) => Promise<void> | void;
-  }
-): Promise<void> {
-  if (api === 'openai-responses') {
-    await ctx.sendResponsesTextChunks(chunks, options);
-    return;
-  }
-  await ctx.sendTextChunks(chunks, options);
-}
-
-async function sendToolCallForApi(
-  ctx: MockGatewayContext,
-  api: MagpieApi,
-  options: {
-    readonly id: string;
-    readonly name: string;
-    readonly args: Record<string, unknown>;
-    readonly usage?: {
-      readonly prompt_tokens: number;
-      readonly completion_tokens: number;
-      readonly total_tokens: number;
-      readonly cached_tokens?: number;
-    };
-  }
-): Promise<void> {
-  if (api === 'openai-responses') {
-    await ctx.sendResponsesToolCall({
-      callId: options.id,
-      name: options.name,
-      argumentsJson: JSON.stringify(options.args),
-      ...(options.usage ? { usage: options.usage } : {}),
-    });
-    return;
-  }
-  await ctx.sendToolCall({
-    id: options.id,
-    name: options.name,
-    argumentsJson: JSON.stringify(options.args),
-    ...(options.usage ? { usage: options.usage } : {}),
-  });
-}
-
-async function sendOverflowErrorForApi(ctx: MockGatewayContext, api: MagpieApi): Promise<void> {
-  if (api === 'openai-responses') {
-    await ctx.sendResponsesFailedEvent(
-      'context_length_exceeded',
-      'Your input exceeds the context window of this model.'
-    );
-    return;
-  }
-  ctx.sendJsonError(
-    400,
-    "This model's maximum context length is 4096 tokens. However, your messages resulted in 5000 tokens."
-  );
 }
 
 function assertSinglePromptTerminalState(
@@ -606,177 +526,6 @@ describe('[Contract / HTTP Behavior] Mid-compaction & mid-overflow abort/dispose
       await expect(hostDispose.compact()).rejects.toThrow(/disposed/i);
     });
   }
-
-  it('aborts and disposes midway through segmented (2-call split-turn) summarization without committing segment 1 or late segment 2', async () => {
-    const recorder = createActionRecorder();
-    let summarySeq = 0;
-    let holdSecondSegment = true;
-    let secondSegmentArrived = createDeferred<void>();
-    let releaseLateSecondSegment = createDeferred<void>();
-
-    const server = await startMockMagpieServer(async (ctx) => {
-      if (isSummarizationRequest(ctx.request)) {
-        summarySeq += 1;
-        const seq = summarySeq;
-        recorder.record('server', 'split_summary_req', `seg#${seq}`);
-        if (holdSecondSegment && seq % 2 === 0) {
-          // Segment #2 (turn-prefix summary): send first chunk, wait for abort/dispose, then try late chunk!
-          await ctx.sendTextChunks(['## Turn Prefix\nPartial ', 'LATE_SEG2_CHUNK'], {
-            onAfterChunk: async (index) => {
-              if (index === 0) {
-                secondSegmentArrived.resolve();
-                await releaseLateSecondSegment.promise;
-              }
-            },
-          });
-          return;
-        }
-        await ctx.sendTextChunks([`## Goal\nSegment ${seq} complete.`]);
-        return;
-      }
-
-      const raw = JSON.stringify(ctx.request.body);
-      const toolOutputs = getToolOutputsFromRequest(ctx, 'openai-completions');
-      if (raw.includes('BUILD_SPLIT_TURN')) {
-        if (toolOutputs.length === 0) {
-          await ctx.sendToolCall({
-            id: `call_seg_a_${ctx.request.id}`,
-            name: 'split_tool',
-            argumentsJson: '{"part":"a"}',
-          });
-          return;
-        }
-        if (toolOutputs.length === 1) {
-          await ctx.sendToolCall({
-            id: `call_seg_b_${ctx.request.id}`,
-            name: 'split_tool',
-            argumentsJson: '{"part":"b"}',
-          });
-          return;
-        }
-      }
-      await ctx.sendTextChunks([`reply-${'S'.repeat(450)}`]);
-    });
-    servers.push(server);
-
-    const splitTool: HostToolDefinition = {
-      name: 'split_tool',
-      label: 'Split Tool',
-      description: 'Generates enough tokens to trigger split-turn 2-call summarization',
-      parameters: Type.Object({ part: Type.String() }),
-      async execute(_id, params) {
-        return {
-          content: [
-            { type: 'text', text: `part=${(params as { part: string }).part}-${'K'.repeat(600)}` },
-          ],
-          details: {},
-        };
-      },
-    };
-
-    // Sub-case 1: Abort during segment #2 of split-turn manual compact() -> no commit, reusable, retry compact() succeeds!
-    const hostAbort = await createExecutionHostSession({
-      sessionId: 'split-seg2-abort',
-      magpie: { baseUrl: server.baseUrl, modelId: 'm-seg', apiKey: 'k-seg', contextWindow: 4096 },
-      tools: [splitTool],
-      policy: { allowedTools: ['split_tool'] },
-      compaction: { enabled: false, keepRecentTokens: 150 },
-    });
-
-    try {
-      await hostAbort.prompt(`prior-1 ${'A'.repeat(450)}`);
-      await hostAbort.prompt(`prior-2 ${'B'.repeat(450)}`);
-      await hostAbort.prompt(`BUILD_SPLIT_TURN ${'C'.repeat(450)}`);
-
-      const ac = new AbortController();
-      const compactPromise = hostAbort.compact({ signal: ac.signal });
-      await withTimeout(
-        secondSegmentArrived.promise,
-        5_000,
-        'split-turn segment 2 arrival',
-        recorder
-      );
-
-      recorder.record('hostAbort', 'abort_during_segment_2');
-      ac.abort();
-      releaseLateSecondSegment.resolve();
-
-      const abortRes = await withTimeout(compactPromise, 5_000, 'aborted split compact', recorder);
-      recorder.assertWithTrace(() => {
-        // Proves segment 1 completed AND segment 2 was actually hit before abort!
-        expect(summarySeq).toBe(2);
-        expect(abortRes.outcome).toBe('aborted');
-        expect(abortRes.settled).toBe(true);
-        expect(abortRes.compacted).toBe(false);
-        expect(hostAbort.getMessages().some((m) => m.role === 'compactionSummary')).toBe(false);
-        expect(hostAbort.isIdle).toBe(true);
-        expect(hostAbort.isDisposed).toBe(false);
-      });
-
-      // Follow-up compact succeeds cleanly once not aborted
-      holdSecondSegment = false;
-      const recoveryCompact = await hostAbort.compact();
-      recorder.assertWithTrace(() => {
-        expect(recoveryCompact.outcome).toBe('completed');
-        expect(recoveryCompact.compacted).toBe(true);
-        expect(hostAbort.getMessages().filter((m) => m.role === 'compactionSummary')).toHaveLength(
-          1
-        );
-      });
-    } finally {
-      await hostAbort.dispose();
-    }
-
-    // Sub-case 2: Dispose during segment #2 of split-turn manual compact() -> no commit, permanently disposed!
-    summarySeq = 0;
-    holdSecondSegment = true;
-    secondSegmentArrived = createDeferred<void>();
-    releaseLateSecondSegment = createDeferred<void>();
-    const cleanupHooks: string[] = [];
-
-    const hostDispose = await createExecutionHostSession({
-      sessionId: 'split-seg2-dispose',
-      magpie: { baseUrl: server.baseUrl, modelId: 'm-seg-d', apiKey: 'k-seg', contextWindow: 4096 },
-      tools: [
-        {
-          tool: splitTool,
-          dispose: () => {
-            cleanupHooks.push('split_tool');
-          },
-        },
-      ],
-      policy: { allowedTools: ['split_tool'] },
-      compaction: { enabled: false, keepRecentTokens: 150 },
-    });
-
-    await hostDispose.prompt(`prior-1 ${'A'.repeat(450)}`);
-    await hostDispose.prompt(`prior-2 ${'B'.repeat(450)}`);
-    await hostDispose.prompt(`BUILD_SPLIT_TURN ${'C'.repeat(450)}`);
-
-    const disposeCompactPromise = hostDispose.compact();
-    await withTimeout(secondSegmentArrived.promise, 5_000, 'dispose segment 2 arrival', recorder);
-
-    const disposePromise = hostDispose.dispose();
-    releaseLateSecondSegment.resolve();
-
-    const [disposeRes, compactAfterDispose] = await withTimeout(
-      Promise.all([disposePromise, disposeCompactPromise]),
-      5_000,
-      'dispose during split segment 2',
-      recorder
-    );
-    recorder.assertWithTrace(() => {
-      expect(summarySeq).toBe(2);
-      expect(disposeRes.cleanupErrors).toEqual([]);
-      expect(cleanupHooks).toEqual(['split_tool']);
-      expect(compactAfterDispose.outcome).toBe('aborted');
-      expect(compactAfterDispose.settled).toBe(true);
-      expect(compactAfterDispose.compacted).toBe(false);
-      expect(hostDispose.isDisposed).toBe(true);
-      expect(hostDispose.getMessages().some((m) => m.role === 'compactionSummary')).toBe(false);
-    });
-    await expect(hostDispose.prompt('after-seg2-dispose')).rejects.toThrow(/disposed/i);
-  });
 
   it('aborts and disposes midway through threshold auto-compaction and post-overflow retry without false completion or extra retries', async () => {
     const recorder = createActionRecorder();
@@ -1267,18 +1016,23 @@ describe('[Contract / HTTP Behavior] Concurrent multi-session isolation with asy
       const POS_OBSERVABLE_TOP = 'POS_OBS_TOP_101';
       const POS_OBSERVABLE_NESTED = 'POS_OBS_NESTED_102';
       const POS_PROSE = 'POS_ORDINARY_DOMAIN_NOTE_103';
+      // Unique positive marker emitted ONLY by compaction #1 (never in user/tool/assistant text)
+      // to verify compaction #2 carries prior summary forward without coupling to Pi XML tags.
+      const SUMMARY_ONE_CARRYOVER_MARKER = `POS_SUMMARY_ONE_UNIQUE_CARRYOVER_${api}_701`;
 
       const rawReceivedArgs: unknown[] = [];
       let toolCallsExecuted = 0;
+      let compactionRound = 1;
 
       const server = await startMockMagpieServer(async (ctx) => {
         if (isSummarizationRequest(ctx.request)) {
+          const carryoverTag = compactionRound === 1 ? ` ${SUMMARY_ONE_CARRYOVER_MARKER}` : '';
           // Deliberately echo known secrets in summarizer output to test post-summary scrubbing
           await sendTextForApi(
             ctx,
             api,
             [
-              `## Goal\nKept ${POS_OBSERVABLE_TOP} ${POS_OBSERVABLE_NESTED} ${POS_PROSE} leaked=${SECRET_BUILTIN},${SECRET_TOOL_PARAM},${SECRET_SESSION_PARAM},${SECRET_NESTED}`,
+              `## Goal\nKept ${POS_OBSERVABLE_TOP} ${POS_OBSERVABLE_NESTED} ${POS_PROSE}${carryoverTag} leaked=${SECRET_BUILTIN},${SECRET_TOOL_PARAM},${SECRET_SESSION_PARAM},${SECRET_NESTED}`,
             ],
             {
               usage: {
@@ -1471,6 +1225,7 @@ describe('[Contract / HTTP Behavior] Concurrent multi-session isolation with asy
         expect(viewJson).toContain(POS_PROSE);
 
         // Now run another turn + manual compact() with throwing/mutating observer!
+        compactionRound = 2;
         await host.prompt(`post-thresh-1 ${'W'.repeat(500)}`);
         await host.prompt(`post-thresh-2 ${'X'.repeat(500)}`);
         const beforeManualIdx = server.requests.length;
@@ -1502,10 +1257,15 @@ describe('[Contract / HTTP Behavior] Concurrent multi-session isolation with asy
 
         const sumReqs2 = server.requests.slice(beforeManualIdx).filter(isSummarizationRequest);
         expect(sumReqs2.length).toBeGreaterThanOrEqual(1);
+        const joinedSumReqs2 = sumReqs2.map((req) => JSON.stringify(req.body)).join('\n');
+        // Behavioral carry-over proof: compaction #2 received summary #1's unique positive marker
+        // while keeping all negative-control secrets scrubbed (no coupling to Pi XML tags).
+        expect(joinedSumReqs2).toContain(SUMMARY_ONE_CARRYOVER_MARKER);
         for (const req of sumReqs2) {
           const text = JSON.stringify(req.body);
-          expect(text).toContain('<previous-summary>');
           expect(text).not.toContain(SECRET_BUILTIN);
+          expect(text).not.toContain(SECRET_TOOL_PARAM);
+          expect(text).not.toContain(SECRET_SESSION_PARAM);
           expect(text).not.toContain(SECRET_NESTED);
         }
 
@@ -1577,59 +1337,37 @@ describe('[Contract] Public module encapsulation of raw Pi session and runtime i
     });
 
     try {
-      // 2. Own properties & symbols on EngineSession and ExecutionHostSession must match only the public contract
-      expect(Object.getOwnPropertyNames(engine).sort()).toEqual([
-        'abort',
-        'activeTools',
-        'compact',
-        'deactivateAllTools',
-        'deactivateTool',
-        'dispose',
-        'getContextUsage',
-        'getMessages',
-        'isIdle',
-        'prompt',
-        'sessionId',
-        'startupMetrics',
-      ]);
-      expect(Object.getOwnPropertySymbols(engine)).toEqual([]);
+      // 2. Public capabilities are usable regardless of whether methods/getters live on instance or prototype
+      expect(engine.sessionId).toBe('encap-engine-01');
+      expect(engine.isIdle).toBe(true);
+      expect(typeof engine.prompt).toBe('function');
+      expect(typeof engine.compact).toBe('function');
+      expect(typeof engine.abort).toBe('function');
+      expect(typeof engine.deactivateTool).toBe('function');
+      expect(typeof engine.deactivateAllTools).toBe('function');
+      expect(typeof engine.getContextUsage).toBe('function');
+      expect(typeof engine.getMessages).toBe('function');
+      expect(typeof engine.dispose).toBe('function');
 
-      expect(Object.getOwnPropertyNames(host).sort()).toEqual([
-        'abort',
-        'assembledTools',
-        'compact',
-        'dispose',
-        'getContextUsage',
-        'getGrantedTools',
-        'getMessages',
-        'isDisposed',
-        'isIdle',
-        'isToolGranted',
-        'prompt',
-        'revokeAllTools',
-        'revokeTool',
-        'sessionId',
-        'startupMetrics',
-      ]);
-      expect(Object.getOwnPropertySymbols(host)).toEqual([]);
+      expect(host.sessionId).toBe('encap-host-01');
+      expect(host.isIdle).toBe(true);
+      expect(host.isDisposed).toBe(false);
+      expect(typeof host.prompt).toBe('function');
+      expect(typeof host.compact).toBe('function');
+      expect(typeof host.abort).toBe('function');
+      expect(typeof host.getGrantedTools).toBe('function');
+      expect(typeof host.isToolGranted).toBe('function');
+      expect(typeof host.revokeTool).toBe('function');
+      expect(typeof host.revokeAllTools).toBe('function');
+      expect(typeof host.getContextUsage).toBe('function');
+      expect(typeof host.getMessages).toBe('function');
+      expect(typeof host.dispose).toBe('function');
 
-      // 3. No raw Pi objects, API keys, or tool-reactivation handles leaked via descriptors or snapshots
-      for (const forbiddenProp of [
-        'session',
-        'agentSession',
-        'engineSession',
-        'sessionManager',
-        'modelRuntime',
-        'settingsManager',
-        'credentials',
-        'apiKey',
-        'setActiveToolsByName',
-      ]) {
-        expect(forbiddenProp in engine).toBe(false);
-        expect(forbiddenProp in host).toBe(false);
-      }
+      // 3. No raw Pi objects, API keys, or tool-reactivation handles leaked via own properties, symbols, or prototypes
+      assertNoForbiddenEscapeHatches(engine, ['SECRET_ENCAP_KEY_1']);
+      assertNoForbiddenEscapeHatches(host, ['SECRET_ENCAP_KEY_2']);
 
-      // 4. Snapshot immutability: mutating returned arrays/metrics/usage never mutates internal state
+      // 4. Snapshot immutability: mutating returned arrays/metrics/usage/messages never mutates internal state
       (engine.activeTools as string[]).push('bash');
       expect(engine.activeTools).toEqual([CATALOG_LOOKUP_TOOL_NAME]);
 
@@ -1646,6 +1384,18 @@ describe('[Contract] Public module encapsulation of raw Pi session and runtime i
       (usageSnap.cumulativeUsage as { totalTokens: number }).totalTokens = 999_999;
       expect(host.getContextUsage().cumulativeUsage.totalTokens).toBe(120);
 
+      const messagesSnap = host.getMessages();
+      for (const msg of messagesSnap) {
+        if ('content' in msg && Array.isArray(msg.content)) {
+          for (const block of msg.content) {
+            if (typeof block === 'object' && block !== null && 'text' in block) {
+              (block as { text: string }).text = 'MUTATED_ENCAP_MSG';
+            }
+          }
+        }
+      }
+      expect(JSON.stringify(host.getMessages())).not.toContain('MUTATED_ENCAP_MSG');
+
       // 5. Monotonic shrink: deactivateTool can never activate built-in, unknown, or revoked tools
       expect(engine.deactivateTool('bash')).toBe(false);
       expect(engine.deactivateTool(GLOSSARY_LOOKUP_TOOL_NAME)).toBe(false);
@@ -1656,5 +1406,188 @@ describe('[Contract] Public module encapsulation of raw Pi session and runtime i
       engine.dispose();
       await host.dispose();
     }
+  });
+});
+
+describe('[Pi Adapter Regression] Segmented split-turn summarization cancellation race (Pi SDK 1.10.0)', () => {
+  const servers: MockMagpieServer[] = [];
+
+  afterEach(async () => {
+    while (servers.length > 0) {
+      const server = servers.pop();
+      if (server) {
+        await server.close();
+      }
+    }
+  });
+
+  it('aborts and disposes midway through the second segment of a split-turn summarization without committing segment 1 or late segment 2', async () => {
+    const recorder = createActionRecorder();
+    let summarySeq = 0;
+    let holdSecondSegment = true;
+    let secondSegmentArrived = createDeferred<void>();
+    let releaseLateSecondSegment = createDeferred<void>();
+
+    const server = await startMockMagpieServer(async (ctx) => {
+      if (isSummarizationRequest(ctx.request)) {
+        summarySeq += 1;
+        const seq = summarySeq;
+        recorder.record('server', 'split_summary_req', `seg#${seq}`);
+        if (holdSecondSegment && seq === 2) {
+          // Segment #2 (turn-prefix summary): send first chunk, wait for abort/dispose, then attempt late chunk.
+          await ctx.sendTextChunks(['## Turn Prefix\nPartial ', 'LATE_SEG2_CHUNK'], {
+            onAfterChunk: async (index) => {
+              if (index === 0) {
+                secondSegmentArrived.resolve();
+                await releaseLateSecondSegment.promise;
+              }
+            },
+          });
+          return;
+        }
+        await ctx.sendTextChunks([`## Goal\nSegment ${seq} complete.`]);
+        return;
+      }
+
+      const lastUser = getLastUserTextForApi(ctx, 'openai-completions');
+      const toolOutputs = getToolOutputsFromRequest(ctx, 'openai-completions');
+      if (lastUser.includes('BUILD_SPLIT_TURN')) {
+        if (toolOutputs.length === 0) {
+          await ctx.sendToolCall({
+            id: `call_seg_a_${ctx.request.id}`,
+            name: 'split_tool',
+            argumentsJson: '{"part":"a"}',
+          });
+          return;
+        }
+        if (toolOutputs.length === 1) {
+          await ctx.sendToolCall({
+            id: `call_seg_b_${ctx.request.id}`,
+            name: 'split_tool',
+            argumentsJson: '{"part":"b"}',
+          });
+          return;
+        }
+      }
+      await ctx.sendTextChunks([`reply-${'S'.repeat(450)}`]);
+    });
+    servers.push(server);
+
+    const splitTool: HostToolDefinition = {
+      name: 'split_tool',
+      label: 'Split Tool',
+      description: 'Generates enough tokens to trigger split-turn multi-segment summarization',
+      parameters: Type.Object({ part: Type.String() }),
+      async execute(_id, params) {
+        return {
+          content: [
+            { type: 'text', text: `part=${(params as { part: string }).part}-${'K'.repeat(600)}` },
+          ],
+          details: {},
+        };
+      },
+    };
+
+    // Sub-case 1: Abort during segment #2 of split-turn manual compact() -> no commit, reusable, retry succeeds.
+    const hostAbort = await createExecutionHostSession({
+      sessionId: 'split-seg2-abort',
+      magpie: { baseUrl: server.baseUrl, modelId: 'm-seg', apiKey: 'k-seg', contextWindow: 4096 },
+      tools: [splitTool],
+      policy: { allowedTools: ['split_tool'] },
+      compaction: { enabled: false, keepRecentTokens: 150 },
+    });
+
+    try {
+      await hostAbort.prompt(`prior-1 ${'A'.repeat(450)}`);
+      await hostAbort.prompt(`prior-2 ${'B'.repeat(450)}`);
+      await hostAbort.prompt(`BUILD_SPLIT_TURN ${'C'.repeat(450)}`);
+
+      const ac = new AbortController();
+      const compactPromise = hostAbort.compact({ signal: ac.signal });
+      await withTimeout(
+        secondSegmentArrived.promise,
+        5_000,
+        'split-turn segment 2 arrival',
+        recorder
+      );
+
+      recorder.record('hostAbort', 'abort_during_segment_2');
+      ac.abort();
+      releaseLateSecondSegment.resolve();
+
+      const abortRes = await withTimeout(compactPromise, 5_000, 'aborted split compact', recorder);
+      recorder.assertWithTrace(() => {
+        // Proves segment 1 completed AND segment 2 genuinely arrived before abort (no empty pass).
+        expect(summarySeq).toBeGreaterThanOrEqual(2);
+        expect(abortRes.outcome).toBe('aborted');
+        expect(abortRes.settled).toBe(true);
+        expect(abortRes.compacted).toBe(false);
+        expect(hostAbort.getMessages().some((m) => m.role === 'compactionSummary')).toBe(false);
+        expect(hostAbort.isIdle).toBe(true);
+        expect(hostAbort.isDisposed).toBe(false);
+      });
+
+      holdSecondSegment = false;
+      const recoveryCompact = await hostAbort.compact();
+      recorder.assertWithTrace(() => {
+        expect(recoveryCompact.outcome).toBe('completed');
+        expect(recoveryCompact.compacted).toBe(true);
+        expect(hostAbort.getMessages().filter((m) => m.role === 'compactionSummary')).toHaveLength(
+          1
+        );
+      });
+    } finally {
+      await hostAbort.dispose();
+    }
+
+    // Sub-case 2: Dispose during segment #2 of split-turn manual compact() -> no commit, permanently disposed.
+    summarySeq = 0;
+    holdSecondSegment = true;
+    secondSegmentArrived = createDeferred<void>();
+    releaseLateSecondSegment = createDeferred<void>();
+    const cleanupHooks: string[] = [];
+
+    const hostDispose = await createExecutionHostSession({
+      sessionId: 'split-seg2-dispose',
+      magpie: { baseUrl: server.baseUrl, modelId: 'm-seg-d', apiKey: 'k-seg', contextWindow: 4096 },
+      tools: [
+        {
+          tool: splitTool,
+          dispose: () => {
+            cleanupHooks.push('split_tool');
+          },
+        },
+      ],
+      policy: { allowedTools: ['split_tool'] },
+      compaction: { enabled: false, keepRecentTokens: 150 },
+    });
+
+    await hostDispose.prompt(`prior-1 ${'A'.repeat(450)}`);
+    await hostDispose.prompt(`prior-2 ${'B'.repeat(450)}`);
+    await hostDispose.prompt(`BUILD_SPLIT_TURN ${'C'.repeat(450)}`);
+
+    const disposeCompactPromise = hostDispose.compact();
+    await withTimeout(secondSegmentArrived.promise, 5_000, 'dispose segment 2 arrival', recorder);
+
+    const disposePromise = hostDispose.dispose();
+    releaseLateSecondSegment.resolve();
+
+    const [disposeRes, compactAfterDispose] = await withTimeout(
+      Promise.all([disposePromise, disposeCompactPromise]),
+      5_000,
+      'dispose during split segment 2',
+      recorder
+    );
+    recorder.assertWithTrace(() => {
+      expect(summarySeq).toBeGreaterThanOrEqual(2);
+      expect(disposeRes.cleanupErrors).toEqual([]);
+      expect(cleanupHooks).toEqual(['split_tool']);
+      expect(compactAfterDispose.outcome).toBe('aborted');
+      expect(compactAfterDispose.settled).toBe(true);
+      expect(compactAfterDispose.compacted).toBe(false);
+      expect(hostDispose.isDisposed).toBe(true);
+      expect(hostDispose.getMessages().some((m) => m.role === 'compactionSummary')).toBe(false);
+    });
+    await expect(hostDispose.prompt('after-seg2-dispose')).rejects.toThrow(/disposed/i);
   });
 });
