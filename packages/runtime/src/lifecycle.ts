@@ -50,6 +50,7 @@ export function createDeferredSignal<T = void>(): DeferredSignal<T> {
 
 export interface ActiveRunHandle {
   readonly runId: string;
+  readonly deliveryId?: string;
   readonly kind: 'prompt' | 'compact';
   readonly hostInstance: ExecutionHostSession;
   readonly abortController: AbortController;
@@ -76,9 +77,12 @@ export type SessionLifecycleState =
   | { readonly phase: 'unloaded' };
 
 export interface QueuedSendItem {
+  readonly deliveryId: string;
   readonly id: string;
   readonly input: string;
   readonly options: RuntimeSendOptions | undefined;
+  readonly enqueuedAt: string;
+  readonly promise: Promise<RuntimeSendResult>;
   cancelled: boolean;
   settled: boolean;
   cleanupAbortListener: () => void;
@@ -115,11 +119,13 @@ export function resolveQueueConfig(
 
 export function makeCancelledSendResult(
   sessionId: string,
+  deliveryId: string,
   runId: string,
   cancellationReason: QueueCancellationReason
 ): RuntimeSendResult {
   return {
     sessionId,
+    deliveryId,
     runId,
     executed: false,
     outcome: 'aborted',

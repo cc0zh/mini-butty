@@ -16,6 +16,15 @@ import {
   type HostToolInput,
   resolveInterruptedTranscript,
 } from '@mini-butty/engine';
+import {
+  buildQueueSnapshot,
+  computeDeliveryPayloadDigest,
+  DeliveryLedger,
+  guardResultPromise,
+  normalizeDeliveryId,
+  requireDeliveryId,
+  type TerminalDeliveryStatus,
+} from './delivery.js';
 import { RuntimeError } from './errors.js';
 import {
   type ActiveRunHandle,
@@ -48,10 +57,14 @@ import type {
   QueueCancellationReason,
   ResolveInterruptionOptions,
   RuntimeAbortResult,
+  RuntimeDeliveryReceipt,
+  RuntimeDeliveryStatus,
   RuntimeHostSessionOptions,
+  RuntimeQueuedDelivery,
   RuntimeSendOptions,
   RuntimeSendResult,
   RuntimeSession,
+  RuntimeWithdrawResult,
 } from './types.js';
 
 function buildCombinedSecretValues(
@@ -143,6 +156,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
   #record: PersistedSessionRecord;
   #state: SessionLifecycleState;
   readonly #queue: QueuedSendItem[] = [];
+  readonly #deliveryLedger = new DeliveryLedger();
 
   constructor(params: {
     readonly dataDir: string;
@@ -273,18 +287,32 @@ export class RuntimeSessionImpl implements RuntimeSession {
     }
   }
 
+  #settleCancelledQueueItem(
+    item: QueuedSendItem,
+    reason: QueueCancellationReason,
+    status: TerminalDeliveryStatus = 'aborted'
+  ): void {
+    item.cancelled = true;
+    item.cleanupAbortListener();
+    if (item.settled) {
+      return;
+    }
+    item.settled = true;
+    const cancelled = makeCancelledSendResult(this.sessionId, item.deliveryId, item.id, reason);
+    const phase = this.#phase();
+    if (phase !== 'unloading' && phase !== 'unloaded') {
+      this.#deliveryLedger.markSettledResolved(item.deliveryId, status, cancelled);
+    }
+    item.resolve(cancelled);
+  }
+
   #cancelQueuedItems(reason: QueueCancellationReason): number {
     if (this.#queue.length === 0) {
       return 0;
     }
     const items = this.#queue.splice(0, this.#queue.length);
     for (const item of items) {
-      item.cancelled = true;
-      item.cleanupAbortListener();
-      if (!item.settled) {
-        item.settled = true;
-        item.resolve(makeCancelledSendResult(this.sessionId, item.id, reason));
-      }
+      this.#settleCancelledQueueItem(item, reason);
     }
     return items.length;
   }
@@ -318,7 +346,8 @@ export class RuntimeSessionImpl implements RuntimeSession {
   #createActiveHandle(
     runId: string,
     kind: 'prompt' | 'compact',
-    externalSignal: AbortSignal | undefined
+    externalSignal: AbortSignal | undefined,
+    deliveryId?: string
   ): { readonly handle: ActiveRunHandle; readonly cleanupSignal: () => void } {
     const abortController = new AbortController();
     const onExternalAbort = (): void => {
@@ -328,6 +357,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
 
     const handle: ActiveRunHandle = {
       runId,
+      ...(deliveryId !== undefined ? { deliveryId } : {}),
       kind,
       hostInstance: this.#hostSession,
       abortController,
@@ -494,23 +524,21 @@ export class RuntimeSessionImpl implements RuntimeSession {
       }
       next.cleanupAbortListener();
       if (next.cancelled || next.settled) {
-        if (!next.settled) {
-          next.settled = true;
-          next.resolve(makeCancelledSendResult(this.sessionId, next.id, 'session_aborted'));
-        }
+        this.#settleCancelledQueueItem(next, 'session_aborted');
         continue;
       }
       if (next.options?.signal?.aborted) {
-        next.settled = true;
-        next.resolve(makeCancelledSendResult(this.sessionId, next.id, 'caller_signal_aborted'));
+        this.#settleCancelledQueueItem(next, 'caller_signal_aborted');
         continue;
       }
 
       const { handle, cleanupSignal } = this.#createActiveHandle(
         next.id,
         'prompt',
-        next.options?.signal
+        next.options?.signal,
+        next.deliveryId
       );
+      this.#deliveryLedger.markRunning(next.deliveryId);
       this.#state = { phase: 'running', active: handle };
       void this.#executePromptItem(next, handle, cleanupSignal);
       return;
@@ -523,6 +551,15 @@ export class RuntimeSessionImpl implements RuntimeSession {
     cleanupSignal: () => void
   ): Promise<void> {
     let settleItem: (() => void) | undefined;
+    let settledOutcome:
+      | {
+          readonly kind: 'resolved';
+          readonly status: 'completed' | 'aborted' | 'failed';
+          readonly result: RuntimeSendResult;
+        }
+      | { readonly kind: 'rejected'; readonly error: unknown }
+      | undefined;
+
     try {
       const observer = item.options?.onEvent;
       let preExecCancelledResult: RuntimeSendResult | undefined;
@@ -549,7 +586,12 @@ export class RuntimeSessionImpl implements RuntimeSession {
               : {}),
           }),
         onPreExecCancelled: (reason) => {
-          preExecCancelledResult = makeCancelledSendResult(this.sessionId, active.runId, reason);
+          preExecCancelledResult = makeCancelledSendResult(
+            this.sessionId,
+            item.deliveryId,
+            active.runId,
+            reason
+          );
           return {
             sessionId: this.sessionId,
             runId: active.runId,
@@ -566,14 +608,33 @@ export class RuntimeSessionImpl implements RuntimeSession {
 
       if (!item.settled) {
         item.settled = true;
-        settleItem = () => item.resolve(preExecCancelledResult ?? { ...runResult, executed: true });
+        const finalResult: RuntimeSendResult = preExecCancelledResult ?? {
+          ...runResult,
+          deliveryId: item.deliveryId,
+          executed: true,
+        };
+        const status = preExecCancelledResult ? 'aborted' : runResult.outcome;
+        settledOutcome = { kind: 'resolved', status, result: finalResult };
+        settleItem = () => item.resolve(finalResult);
       }
     } catch (error) {
       if (!item.settled) {
         item.settled = true;
+        settledOutcome = { kind: 'rejected', error };
         settleItem = () => item.reject(error);
       }
     } finally {
+      if (settledOutcome && this.#phase() !== 'unloading' && this.#phase() !== 'unloaded') {
+        if (settledOutcome.kind === 'resolved') {
+          this.#deliveryLedger.markSettledResolved(
+            item.deliveryId,
+            settledOutcome.status,
+            settledOutcome.result
+          );
+        } else {
+          this.#deliveryLedger.markSettledRejected(item.deliveryId, settledOutcome.error);
+        }
+      }
       settleItem?.();
       if (this.#phase() === 'idle' && this.#queue.length > 0) {
         this.#scheduleNext();
@@ -581,102 +642,217 @@ export class RuntimeSessionImpl implements RuntimeSession {
     }
   }
 
-  send(input: string, options?: RuntimeSendOptions): Promise<RuntimeSendResult> {
+  #acceptDelivery(input: string, options?: RuntimeSendOptions): RuntimeDeliveryReceipt {
     if (typeof input !== 'string') {
-      return Promise.reject(new RuntimeError('INVALID_CONFIG', 'send() input must be a string.'));
+      throw new RuntimeError('INVALID_CONFIG', 'send() input must be a string.');
     }
 
-    try {
-      this.#assertUsableForMutation();
-    } catch (error) {
-      return Promise.reject(error);
+    this.#assertUsableForMutation();
+
+    const deliveryId = normalizeDeliveryId(options?.deliveryId);
+    const busyPolicy = options?.busyPolicy ?? this.#queueConfig.busyPolicy;
+    if (busyPolicy !== 'queue' && busyPolicy !== 'reject') {
+      throw new RuntimeError(
+        'INVALID_CONFIG',
+        `Invalid busyPolicy "${String(busyPolicy)}": expected "queue" or "reject".`
+      );
+    }
+
+    const explicitRunId =
+      typeof options?.runId === 'string' && options.runId.trim().length > 0
+        ? options.runId.trim()
+        : undefined;
+    const payloadDigest = computeDeliveryPayloadDigest(
+      input,
+      explicitRunId,
+      options?.transientContext
+    );
+
+    const existing = this.#deliveryLedger.lookup(deliveryId);
+    if (existing) {
+      const queueIndex =
+        existing.kind === 'active'
+          ? this.#queue.findIndex((queued) => queued.deliveryId === deliveryId)
+          : -1;
+      return this.#deliveryLedger.buildDeduplicatedReceipt({
+        sessionId: this.sessionId,
+        deliveryId,
+        payloadDigest,
+        entry: existing,
+        queueIndex,
+      });
     }
 
     const phase = this.#phase();
     if (phase === 'interrupted' || phase === 'resolving') {
-      return Promise.reject(
-        new RuntimeError(
-          'SESSION_INTERRUPTED',
-          `RuntimeSession "${this.sessionId}" is in interrupted state; call resolveInterruption() before sending new messages.`
-        )
-      );
-    }
-
-    const busyPolicy = options?.busyPolicy ?? this.#queueConfig.busyPolicy;
-    if (busyPolicy !== 'queue' && busyPolicy !== 'reject') {
-      return Promise.reject(
-        new RuntimeError(
-          'INVALID_CONFIG',
-          `Invalid busyPolicy "${String(busyPolicy)}": expected "queue" or "reject".`
-        )
-      );
-    }
-
-    const runId = (options?.runId ?? randomUUID()).trim() || randomUUID();
-    if (options?.signal?.aborted) {
-      return Promise.resolve(
-        makeCancelledSendResult(this.sessionId, runId, 'caller_signal_aborted')
+      throw new RuntimeError(
+        'SESSION_INTERRUPTED',
+        `RuntimeSession "${this.sessionId}" is in interrupted state; call resolveInterruption() before sending new messages.`
       );
     }
 
     if (this.isBusy) {
       if (busyPolicy === 'reject') {
-        return Promise.reject(
-          new RuntimeError(
-            'SESSION_BUSY',
-            `RuntimeSession "${this.sessionId}" is busy and busyPolicy is "reject".`
-          )
+        throw new RuntimeError(
+          'SESSION_BUSY',
+          `RuntimeSession "${this.sessionId}" is busy and busyPolicy is "reject".`
         );
       }
       if (this.#queue.length >= this.#queueConfig.maxQueueSize) {
-        return Promise.reject(
-          new RuntimeError(
-            'QUEUE_FULL',
-            `RuntimeSession "${this.sessionId}" queue is full (maxQueueSize=${this.#queueConfig.maxQueueSize}).`
-          )
+        throw new RuntimeError(
+          'QUEUE_FULL',
+          `RuntimeSession "${this.sessionId}" queue is full (maxQueueSize=${this.#queueConfig.maxQueueSize}).`
         );
       }
     }
 
-    return new Promise<RuntimeSendResult>((resolve, reject) => {
-      const item: QueuedSendItem = {
-        id: runId,
-        input,
-        options,
-        cancelled: false,
-        settled: false,
-        cleanupAbortListener: () => undefined,
-        resolve,
-        reject,
+    const runId = explicitRunId ?? randomUUID();
+    const acceptedAt = new Date().toISOString();
+
+    if (options?.signal?.aborted) {
+      const cancelled = makeCancelledSendResult(
+        this.sessionId,
+        deliveryId,
+        runId,
+        'caller_signal_aborted'
+      );
+      this.#deliveryLedger.recordPreSettled({
+        deliveryId,
+        runId,
+        acceptedAt,
+        payloadDigest,
+        status: 'aborted',
+        result: cancelled,
+      });
+      return {
+        sessionId: this.sessionId,
+        deliveryId,
+        runId,
+        acceptedAt,
+        initialStatus: 'aborted',
+        deduplicated: false,
+        result: Promise.resolve(cancelled),
       };
+    }
 
-      const signal = options?.signal;
-      if (signal) {
-        const onAbort = (): void => {
-          item.cancelled = true;
-          const idx = this.#queue.indexOf(item);
-          if (idx >= 0) {
-            this.#queue.splice(idx, 1);
-            item.cleanupAbortListener();
-            if (!item.settled) {
-              item.settled = true;
-              item.resolve(
-                makeCancelledSendResult(this.sessionId, item.id, 'caller_signal_aborted')
-              );
-            }
-          }
-        };
-        signal.addEventListener('abort', onAbort, { once: true });
-        item.cleanupAbortListener = () => {
-          signal.removeEventListener('abort', onAbort);
-        };
-      }
+    let resolveItem!: (result: RuntimeSendResult) => void;
+    let rejectItem!: (error: unknown) => void;
+    const resultPromise = guardResultPromise(
+      new Promise<RuntimeSendResult>((resolve, reject) => {
+        resolveItem = resolve;
+        rejectItem = reject;
+      })
+    );
 
-      this.#queue.push(item);
-      if (this.#phase() === 'idle') {
-        this.#scheduleNext();
-      }
+    const item: QueuedSendItem = {
+      deliveryId,
+      id: runId,
+      input,
+      options,
+      enqueuedAt: acceptedAt,
+      promise: resultPromise,
+      cancelled: false,
+      settled: false,
+      cleanupAbortListener: () => undefined,
+      resolve: resolveItem,
+      reject: rejectItem,
+    };
+
+    const signal = options?.signal;
+    if (signal) {
+      const onAbort = (): void => {
+        item.cancelled = true;
+        const idx = this.#queue.indexOf(item);
+        if (idx >= 0) {
+          this.#queue.splice(idx, 1);
+          this.#settleCancelledQueueItem(item, 'caller_signal_aborted');
+        }
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      item.cleanupAbortListener = () => {
+        signal.removeEventListener('abort', onAbort);
+      };
+    }
+
+    this.#deliveryLedger.registerActive({
+      deliveryId,
+      runId,
+      acceptedAt,
+      payloadDigest,
+      promise: resultPromise,
     });
+    this.#queue.push(item);
+
+    if (this.#phase() === 'idle') {
+      this.#scheduleNext();
+    }
+
+    const queueIndex = this.#queue.indexOf(item);
+    const initialStatus: RuntimeDeliveryStatus = queueIndex >= 0 ? 'queued' : 'running';
+
+    return {
+      sessionId: this.sessionId,
+      deliveryId,
+      runId,
+      acceptedAt,
+      initialStatus,
+      deduplicated: false,
+      ...(queueIndex >= 0 ? { queuePosition: queueIndex } : {}),
+      result: resultPromise,
+    };
+  }
+
+  send(input: string, options?: RuntimeSendOptions): Promise<RuntimeSendResult> {
+    try {
+      return this.#acceptDelivery(input, options).result;
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
+  deliver(input: string, options?: RuntimeSendOptions): Promise<RuntimeDeliveryReceipt> {
+    try {
+      return Promise.resolve(this.#acceptDelivery(input, options));
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
+  getQueueSnapshot(): readonly RuntimeQueuedDelivery[] {
+    const phase = this.#phase();
+    if (phase === 'unloading' || phase === 'unloaded') {
+      return Object.freeze([]);
+    }
+    return buildQueueSnapshot(this.#queue);
+  }
+
+  withdrawDelivery(deliveryId: string): RuntimeWithdrawResult {
+    const normalizedId = requireDeliveryId(deliveryId);
+    const phase = this.#phase();
+    if (this.#isRuntimeClosed() || phase === 'unloading' || phase === 'unloaded') {
+      return {
+        deliveryId: normalizedId,
+        withdrawn: false,
+        status: 'not_found',
+        reason: 'session_unloaded',
+      };
+    }
+
+    const idx = this.#queue.findIndex((item) => item.deliveryId === normalizedId);
+    if (idx >= 0) {
+      const [item] = this.#queue.splice(idx, 1);
+      if (item) {
+        this.#settleCancelledQueueItem(item, 'delivery_withdrawn', 'withdrawn');
+      }
+      return {
+        deliveryId: normalizedId,
+        withdrawn: true,
+        status: 'withdrawn',
+        reason: 'withdrawn',
+      };
+    }
+
+    return this.#deliveryLedger.resolveNonQueuedWithdraw(normalizedId);
   }
 
   async compact(options?: EngineCompactOptions): Promise<EngineCompactResult> {
@@ -953,6 +1129,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
       ? 'runtime_closed'
       : 'session_unloaded';
     this.#cancelQueuedItems(cancelReason);
+    this.#deliveryLedger.clear();
 
     if (activeBeforeUnload) {
       activeBeforeUnload.abortController.abort();

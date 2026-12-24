@@ -31,7 +31,8 @@ export type QueueCancellationReason =
   | 'caller_signal_aborted'
   | 'session_unloaded'
   | 'runtime_closed'
-  | 'session_interrupted';
+  | 'session_interrupted'
+  | 'delivery_withdrawn';
 
 export interface SessionQueueConfig {
   /** Behavior when session is busy (active run, active compaction, or draining). Default: `'queue'`. */
@@ -154,17 +155,59 @@ export interface OpenRuntimeSessionOptions extends RuntimeHostSessionOptions {
   readonly sessionId: string;
 }
 
+export type RuntimeDeliveryStatus =
+  'queued' | 'running' | 'completed' | 'aborted' | 'failed' | 'withdrawn';
+
+export interface RuntimeQueuedDelivery {
+  readonly deliveryId: string;
+  readonly runId: string;
+  /** 0-based FIFO queue position (`0` is the next item to dequeue). */
+  readonly position: number;
+  readonly enqueuedAt: string;
+}
+
+export type RuntimeWithdrawOutcome =
+  | 'withdrawn'
+  | 'already_running'
+  | 'already_settled'
+  | 'already_withdrawn'
+  | 'not_found'
+  | 'session_unloaded';
+
+export interface RuntimeWithdrawResult {
+  readonly deliveryId: string;
+  readonly withdrawn: boolean;
+  readonly status: RuntimeDeliveryStatus | 'not_found';
+  readonly reason: RuntimeWithdrawOutcome;
+}
+
 export interface RuntimeSendOptions extends EnginePromptOptions {
+  /** Optional caller-provided idempotency/delivery identifier (auto-generated when omitted). */
+  readonly deliveryId?: string;
   /** Optional per-send override of the session's default `busyPolicy`. */
   readonly busyPolicy?: SessionBusyPolicy;
 }
 
+export interface RuntimeDeliveryReceipt {
+  readonly sessionId: string;
+  readonly deliveryId: string;
+  readonly runId: string;
+  readonly acceptedAt: string;
+  readonly initialStatus: RuntimeDeliveryStatus;
+  readonly deduplicated: boolean;
+  /** 0-based FIFO queue index when `initialStatus === 'queued'`. */
+  readonly queuePosition?: number;
+  readonly result: Promise<RuntimeSendResult>;
+}
+
 export type RuntimeSendResult =
   | (EngineRunResult & {
+      readonly deliveryId: string;
       readonly executed: true;
     })
   | {
       readonly sessionId: string;
+      readonly deliveryId: string;
       readonly runId: string;
       readonly executed: false;
       readonly outcome: 'aborted';
@@ -228,6 +271,9 @@ export interface RuntimeSession {
   resolveInterruption(options: ResolveInterruptionOptions): Promise<PersistedSessionSummary>;
 
   send(input: string, options?: RuntimeSendOptions): Promise<RuntimeSendResult>;
+  deliver(input: string, options?: RuntimeSendOptions): Promise<RuntimeDeliveryReceipt>;
+  getQueueSnapshot(): readonly RuntimeQueuedDelivery[];
+  withdrawDelivery(deliveryId: string): RuntimeWithdrawResult;
   compact(options?: EngineCompactOptions): Promise<EngineCompactResult>;
   abort(): Promise<RuntimeAbortResult>;
 
