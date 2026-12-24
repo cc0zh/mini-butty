@@ -1,0 +1,229 @@
+import { existsSync } from 'node:fs';
+import { EnginePersistenceError, validateAndInspectTranscriptFile } from '@mini-butty/engine';
+import { RuntimeError } from './errors.js';
+import { resolveAndVerifySessionPaths, type SerializedIndexStore } from './storage.js';
+import type {
+  InterruptionReason,
+  PersistedInterruptionInfo,
+  PersistedSessionRecord,
+  PersistedSessionSummary,
+} from './types.js';
+
+const DEFAULT_INTERRUPTION_WARNING =
+  'Previous run did not settle cleanly (tool execution or turn state may have produced partial or unknown side effects). Automatic replay is disabled; inspect history and explicitly resolve interruption before continuing.';
+
+export function mapEnginePersistenceError(error: unknown): never {
+  if (error instanceof RuntimeError) {
+    throw error;
+  }
+  if (error instanceof EnginePersistenceError) {
+    switch (error.code) {
+      case 'FORBIDDEN_DEFAULT_PI_PATH':
+        throw new RuntimeError('DATA_DIR_FORBIDDEN', error.message, { cause: error });
+      case 'STORAGE_BOUNDARY_VIOLATION':
+        throw new RuntimeError('STORAGE_BOUNDARY_VIOLATION', error.message, { cause: error });
+      case 'TRANSCRIPT_MISSING':
+        throw new RuntimeError('TRANSCRIPT_MISSING', error.message, { cause: error });
+      case 'TRANSCRIPT_CORRUPT':
+        throw new RuntimeError('TRANSCRIPT_CORRUPT', error.message, { cause: error });
+      case 'SESSION_IDENTITY_MISMATCH':
+        throw new RuntimeError('PROJECT_MISMATCH', error.message, { cause: error });
+      default:
+        throw new RuntimeError('INVALID_CONFIG', error.message, { cause: error });
+    }
+  }
+  throw error;
+}
+
+export function buildInterruptionInfo(params: {
+  readonly reason: InterruptionReason;
+  readonly runId?: string;
+  readonly unpairedToolCalls: PersistedInterruptionInfo['unpairedToolCalls'];
+  readonly detectedAt?: string;
+}): PersistedInterruptionInfo {
+  return {
+    status: 'interrupted',
+    reason: params.reason,
+    detectedAt: params.detectedAt ?? new Date().toISOString(),
+    ...(params.runId !== undefined ? { runId: params.runId } : {}),
+    unpairedToolCalls: params.unpairedToolCalls,
+    warning: DEFAULT_INTERRUPTION_WARNING,
+    requiresExplicitHandling: true,
+  };
+}
+
+export function toSessionSummary(
+  record: PersistedSessionRecord,
+  isLoaded: boolean
+): PersistedSessionSummary {
+  return {
+    sessionId: record.sessionId,
+    projectId: record.projectId,
+    workspace: record.workspace,
+    status: record.status,
+    transcriptCreated: record.transcriptCreated,
+    isLoaded,
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+    ...(record.lastSettledAt !== undefined ? { lastSettledAt: record.lastSettledAt } : {}),
+    ...(record.interruption !== undefined ? { interruption: record.interruption } : {}),
+  };
+}
+
+/**
+ * Reconciles an unloaded session record against its persisted Pi JSONL file (if present)
+ * without opening a model runtime or sending any model/tool requests.
+ */
+export async function reconcileSessionRecord(params: {
+  readonly dataDir: string;
+  readonly indexStore: SerializedIndexStore;
+  readonly sessionId: string;
+  readonly isLoaded: boolean;
+}): Promise<PersistedSessionRecord> {
+  const snapshot = params.indexStore.getSnapshot();
+  const current = snapshot.sessions[params.sessionId];
+  if (!current) {
+    throw new RuntimeError('SESSION_NOT_FOUND', `Session "${params.sessionId}" not found.`);
+  }
+
+  // Live loaded sessions manage their active in-flight run directly in memory.
+  if (params.isLoaded) {
+    return current;
+  }
+
+  const { resolvedDir, resolvedFile } = resolveAndVerifySessionPaths(params.dataDir, current);
+  const fileExists = existsSync(resolvedFile);
+
+  if (!current.transcriptCreated && !fileExists) {
+    if (current.status === 'idle') {
+      return current;
+    }
+    const interruption =
+      current.interruption ??
+      buildInterruptionInfo({
+        reason: current.status === 'in_flight' ? 'unsettled_run' : 'unknown_state',
+        ...(current.activeRun?.runId !== undefined ? { runId: current.activeRun.runId } : {}),
+        unpairedToolCalls: [],
+      });
+    const { result } = await params.indexStore.mutate((draft) => {
+      const target = draft.sessions[params.sessionId];
+      if (!target) {
+        throw new RuntimeError('SESSION_NOT_FOUND', `Session "${params.sessionId}" not found.`);
+      }
+      const nextRecord: PersistedSessionRecord = {
+        sessionId: target.sessionId,
+        projectId: target.projectId,
+        workspace: target.workspace,
+        projectDirKey: target.projectDirKey,
+        sessionDir: target.sessionDir,
+        sessionFile: target.sessionFile,
+        transcriptCreated: false,
+        status: 'interrupted',
+        createdAt: target.createdAt,
+        updatedAt: new Date().toISOString(),
+        ...(target.lastSettledAt !== undefined ? { lastSettledAt: target.lastSettledAt } : {}),
+        interruption,
+      };
+      draft.sessions[params.sessionId] = nextRecord;
+      return nextRecord;
+    });
+    return result;
+  }
+
+  if (current.transcriptCreated && !fileExists) {
+    throw new RuntimeError(
+      'TRANSCRIPT_MISSING',
+      `Transcript file missing for session "${current.sessionId}" at "${resolvedFile}". Refusing to silently create replacement history.`
+    );
+  }
+
+  let inspection: ReturnType<typeof validateAndInspectTranscriptFile>;
+  try {
+    inspection = validateAndInspectTranscriptFile({
+      sessionDir: resolvedDir,
+      sessionFile: resolvedFile,
+      expectedSessionId: current.sessionId,
+      expectedCwd: current.workspace,
+    });
+  } catch (error) {
+    mapEnginePersistenceError(error);
+  }
+
+  const hasUnpaired = inspection.unpairedToolCalls.length > 0;
+  const needsInterrupt =
+    hasUnpaired || current.status === 'in_flight' || current.status === 'interrupted';
+
+  if (needsInterrupt) {
+    const reason: InterruptionReason = hasUnpaired
+      ? 'unpaired_tool_call'
+      : current.status === 'in_flight'
+        ? 'unsettled_run'
+        : (current.interruption?.reason ?? 'unknown_state');
+    const interruption = buildInterruptionInfo({
+      reason,
+      ...(current.activeRun?.runId !== undefined
+        ? { runId: current.activeRun.runId }
+        : current.interruption?.runId !== undefined
+          ? { runId: current.interruption.runId }
+          : {}),
+      unpairedToolCalls: inspection.unpairedToolCalls,
+      ...(current.interruption?.detectedAt !== undefined && !hasUnpaired
+        ? { detectedAt: current.interruption.detectedAt }
+        : {}),
+    });
+
+    const changed =
+      current.status !== 'interrupted' ||
+      !current.transcriptCreated ||
+      current.activeRun !== undefined ||
+      JSON.stringify(current.interruption?.unpairedToolCalls ?? []) !==
+        JSON.stringify(interruption.unpairedToolCalls);
+
+    if (!changed) {
+      return current;
+    }
+
+    const { result } = await params.indexStore.mutate((draft) => {
+      const target = draft.sessions[params.sessionId];
+      if (!target) {
+        throw new RuntimeError('SESSION_NOT_FOUND', `Session "${params.sessionId}" not found.`);
+      }
+      const nextRecord: PersistedSessionRecord = {
+        sessionId: target.sessionId,
+        projectId: target.projectId,
+        workspace: target.workspace,
+        projectDirKey: target.projectDirKey,
+        sessionDir: target.sessionDir,
+        sessionFile: target.sessionFile,
+        transcriptCreated: true,
+        status: 'interrupted',
+        createdAt: target.createdAt,
+        updatedAt: new Date().toISOString(),
+        ...(target.lastSettledAt !== undefined ? { lastSettledAt: target.lastSettledAt } : {}),
+        interruption,
+      };
+      draft.sessions[params.sessionId] = nextRecord;
+      return nextRecord;
+    });
+    return result;
+  }
+
+  if (!current.transcriptCreated) {
+    const { result } = await params.indexStore.mutate((draft) => {
+      const target = draft.sessions[params.sessionId];
+      if (!target) {
+        throw new RuntimeError('SESSION_NOT_FOUND', `Session "${params.sessionId}" not found.`);
+      }
+      const nextRecord: PersistedSessionRecord = {
+        ...target,
+        transcriptCreated: true,
+        updatedAt: new Date().toISOString(),
+      };
+      draft.sessions[params.sessionId] = nextRecord;
+      return nextRecord;
+    });
+    return result;
+  }
+
+  return current;
+}

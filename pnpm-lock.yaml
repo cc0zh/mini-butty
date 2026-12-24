@@ -39,6 +39,12 @@ importers:
         specifier: 1.3.27
         version: 1.3.27
 
+  packages/runtime:
+    dependencies:
+      '@mini-butty/engine':
+        specifier: workspace:*
+        version: link:../engine
+
 packages:
 
   '@anthropic-ai/sdk@0.129.0':

@@ -149,6 +149,17 @@ pnpm verify:live
 
 > `getMessages()` 返回的是**当前活跃会话视图**（压缩后由 Pi 会话投影生成，包含 `compactionSummary` 与保留片段，不含已被摘要替换的更早原始消息）。
 
+## 阶段 3.1 Session Runtime（`@mini-butty/runtime`）
+
+在 `packages/runtime/` 提供阶段 3.1 持久化会话运行时，依赖 `@mini-butty/engine` 公开 Execution Host 能力（Engine 内仅最小适配 Pi 1.10.0 公开 `SessionManager.create` / `SessionManager.open`；未选持久化时仍默认纯内存）：
+
+- **隔离存储**：显式 `dataDir`（禁写 `~/.pi` / `PI_CODING_AGENT_DIR`）、单写者锁、串行化与同目录临时文件原子替换的 `index.json`，以及原版 Pi JSONL 对话文件。
+- **后台凭据注入与隐私边界**：不拦截改写 `SessionManager.appendMessage`，敏感凭据仅在宿主工具执行端从后台注入，在正常工具返回、报错、摘要与对外读取视图（`getMessages()` / `readSessionHistory()`）中脱敏；原始 JSONL 保留非凭据 `toolCall` 参数，且不承诺对用户任意正文自动脱敏。
+- **内存 FIFO 排队与 `abort()` 清队**：会话忙时默认在内存 FIFO 排队（有界可配置、可选 `reject`），`abort()` 同步停止出队、清空所有待发并中止当前运行或压缩，等待安全收敛后可复用。
+- **重开核权与崩溃对账**：重开时按可信项目/workspace 与当前最新权限重建 Host（默认拒绝，不从历史恢复授权）；异常重启存在未结算 `in_flight` 或无结果 `toolCall` 时仅标为 `interrupted` 并提醒可能存在未知副作用，严禁自动重放，须调用方显式 `resolveInterruption()` 处理后才可继续。
+
+详细设计与边界见 [packages/runtime/README.md](packages/runtime/README.md)。
+
 ## 测试分层与离线长程稳定性说明
 
 为兼顾重构自由度与回归防护，测试按所保护行为分为两层，并将 Pi/内核特定适配回归单独标记（不引入重型外部依赖）：
@@ -166,7 +177,7 @@ pnpm verify:live
 
 ## 范围与已知限制
 
-- 仅覆盖阶段 1.0 无界面单节点内存执行内核；**不包含** 秘书、UI/TUI、数据库、会话持久化、工作流、多 Agent、长期记忆、外部遥测平台或生产级权限系统。
+- 当前覆盖阶段 1.0 执行内核、阶段 2.x Execution Host 与阶段 3.1 `@mini-butty/runtime` 会话持久化运行时；**不包含** Gateway、秘书业务、持久消息队列、自动工具重放、SQLite/数据库、UI/TUI 或多 Agent 编排。
 - 默认禁用全部 Pi 内置裸工具（无 shell、无读/写盘能力）；仅暴露调用方显式传入的 `customTools`。
 - 同一 `EngineSession` 实例不支持并行重入 `prompt()`（会显式报错），多请求并发应使用独立 `EngineSession` 实例。
 - 每次 `createEngineSession` 创建独立 `ModelRuntime` 与 `InMemoryCredentialStore` 以保证完全隔离；若未来需高并发低开销复用，可在后续阶段引入只读 `ModelRuntime` 共享策略。

@@ -1,0 +1,36 @@
+# @mini-butty/runtime (Stage 3.1)
+
+`@mini-butty/runtime` 在 `@mini-butty/engine` 公开 Execution Host 能力之上提供阶段 3.1 最小会话运行时：基于原版 Pi SDK JSONL 文件与独立轻量 JSON 目录索引实现会话持久化、跨进程重开与最小崩溃对账。
+
+## 核心设计原则
+
+1. **隔离目录与存储结构**
+   - 必须显式传入 `dataDir`（绝对路径）；缺失、空白、相对路径或指向 `~/.pi` / `PI_CODING_AGENT_DIR` 时直接拒绝，绝不回退默认 Pi 目录。
+   - 磁盘布局：
+
+     ```text
+     <dataDir>/
+       runtime.lock                        # 单写者进程锁（含 stale PID 回收检查）
+       index.json                          # 轻量 JSON 目录索引（同目录临时文件 + 原子重命名替换）
+       projects/<slug>_<sha256>/sessions/
+         <timestamp>_<sessionId>.jsonl     # 原版 Pi SDK SessionManager JSONL 对话文件
+     ```
+   - 索引更新在 Runtime 内串行化并通过同目录临时文件原子替换，避免多项目/多会话并发互相覆盖索引；不把索引与 JSONL 捆绑为同一事务。
+   - 逻辑会话区别于运行实例：`unload()` / `unloadSession()` 释放内存与工具资源，不删除磁盘 JSONL 或索引条目；Runtime 无自动物理删除。
+   - 空会话在首条 user/assistant 消息前 Pi 尚未建立 `.jsonl` 文件，重开时保留原 `sessionId`；索引缺失（当 `projects/` 非空时）、索引损坏、JSONL 缺失/损坏或身份/路径越界均失败关闭，绝不静默创建替代历史。
+
+2. **原始 JSONL 隐私边界与后台凭据注入**
+   - **禁止包装或改写 `SessionManager.appendMessage`**：无 Proxy、无猴子补丁、无原地抹除 `assistant toolCall` 参数，确保模型多轮上下文记忆完整。
+   - **敏感凭据走后台注入、不进模型工具参数**：使用 `createInMemoryCredentialStore` 与 `createCredentialBoundTool` 时，模型可见工具 Schema 仅暴露业务字段或非敏感引用；凭据仅在宿主执行端绑定，不进入 `prompt`、`schema`、`transientContext`、事件、`index.json` 或 JSONL。
+   - 复用 Execution Host 的工具结果（含正常返回与报错）、`details`、压缩摘要及对外读取视图（`getMessages()` / `readSessionHistory()`）脱敏与限量，确保后台注入的模拟凭据不会回传模型或写入磁盘。
+   - **原始 JSONL 隐私边界**：磁盘上的原始 `.jsonl` 保留模型发出的非凭据 `assistant toolCall` 业务参数，且**不保证对用户任意自由文本正文做自动脱敏**；对外展示应使用 `session.getMessages()` 或 `runtime.readSessionHistory()` 提供的脱敏读取视图。
+
+3. **忙时内存 FIFO 队列与 `abort()` 清队**
+   - 会话忙时默认采用每会话独立的内存有界 FIFO 队列（`busyPolicy: 'queue'`，默认 `maxQueueSize: 32`，可选 `busyPolicy: 'reject'`），不依赖 Pi 隐式 `steer`/`followUp` 队列。
+   - 每条已接收 `send()` 独立结算：未执行的排队项在 `abort()`、单条 `signal` 中止、`unload()` 或 `runtime.close()` 时立即通知调用者（`executed: false, outcome: 'aborted', cancellationReason, events: []`），零出站请求、零假运行事件、零遗留 Promise。
+   - `abort()` 同步阻止继续出队、清空当时全部待发队列并立即中止当前运行或压缩，等待安全收敛后会话可继续复用；迟到事件无法复活已取消任务或污染重开实例。
+
+4. **重开核权与崩溃中断对账（严禁自动重放）**
+   - 每次 `openSession()` 均依据可信 `project.projectId`、`project.workspace` 与调用方当前传入的最新 `tools`/`policy` 重建 Execution Host（无授权默认拒绝，绝不从历史恢复权限）。
+   - 执行前先在 `index.json` 记录 `in_flight` 在途状态；异常重启后若存在未结算 `in_flight` 状态或 JSONL 存在无结果的 `toolCall`，`getSession()` / `reconcileSession()` / `openSession()` 均不发送任何模型或工具请求，只标记为 `status: 'interrupted'` 并附带可能存在未知副作用的明确提醒，**严禁自动重跑工具**。
+   - 处于 `interrupted` 状态的会话会阻塞 `send()` 与 `compact()`，需调用方显式调用 `resolveInterruption({ strategy })`（`'acknowledge'` | `'close-unpaired-tool-calls'` | `'discard-unsettled-turn'`）后方可继续。

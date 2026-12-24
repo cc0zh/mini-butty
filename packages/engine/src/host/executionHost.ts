@@ -14,6 +14,7 @@ import type {
   EnginePromptOptions,
   EngineRunResult,
   EngineSession,
+  EngineSessionPersistenceInfo,
   EngineStartupMetrics,
 } from '../types.js';
 import { assembleHostSystemPrompt } from './promptAssembly.js';
@@ -22,6 +23,7 @@ import {
   extractScrubValues,
   extractSensitiveValues,
   governToolErrorText,
+  indexSensitiveValuesFromHistory,
   type SessionRedactorConfig,
   sanitizeCompactionPreparation,
   sanitizeCompactionResult,
@@ -30,6 +32,7 @@ import {
   sanitizeEngineMessages,
   sanitizeEngineRunResult,
   sanitizeHostToolResultMessage,
+  scrubToolResultSecrets,
   type ToolRedactionRule,
 } from './redaction.js';
 import { limitToolResultOutput, resolveToolOutputLimits } from './toolOutput.js';
@@ -334,6 +337,23 @@ export async function createExecutionHostSession(
     const inFlightToolExecutions = new Set<Promise<unknown>>();
     const scrubValuesByCallId = new Map<string, readonly string[]>();
     const knownSensitiveValues = new Set<string>();
+    const registeredSecretSource = options.redaction?.secretValues;
+
+    const syncRegisteredSecrets = (): void => {
+      if (!registeredSecretSource) {
+        return;
+      }
+      const secrets =
+        typeof registeredSecretSource === 'function'
+          ? registeredSecretSource()
+          : registeredSecretSource;
+      for (const secret of secrets) {
+        if (typeof secret === 'string' && secret.length >= 3) {
+          knownSensitiveValues.add(secret);
+        }
+      }
+    };
+    syncRegisteredSecrets();
 
     const recordSensitiveValues = (toolName: string, rawArgs: unknown): void => {
       for (const secret of extractSensitiveValues(toolName, rawArgs, redactorConfig)) {
@@ -423,6 +443,7 @@ export async function createExecutionHostSession(
           }
 
           // 4. Execute underlying tool with untouched original validated params.
+          syncRegisteredSecrets();
           recordSensitiveValues(toolName, params);
           const execPromise = (async () => {
             try {
@@ -433,7 +454,13 @@ export async function createExecutionHostSession(
                 onUpdate,
                 ctx
               );
-              return limitToolResultOutput(rawResult, toolOutputLimits.effectiveMaxBytes).result;
+              syncRegisteredSecrets();
+              const scrubbedResult =
+                knownSensitiveValues.size > 0
+                  ? scrubToolResultSecrets(rawResult, knownSensitiveValues).result
+                  : rawResult;
+              return limitToolResultOutput(scrubbedResult, toolOutputLimits.effectiveMaxBytes)
+                .result;
             } catch (error) {
               if (disposed) {
                 throw createSafeDenialError(toolName, 'SESSION_DISPOSED');
@@ -441,6 +468,7 @@ export async function createExecutionHostSession(
               if (combinedSignal.aborted) {
                 throw createSafeDenialError(toolName, 'EXECUTION_ABORTED');
               }
+              syncRegisteredSecrets();
               const scrubValues =
                 scrubValuesByCallId.get(toolCallId) ??
                 extractScrubValues(toolName, params, redactorConfig);
@@ -475,6 +503,7 @@ export async function createExecutionHostSession(
 
     const compactionGuard: InternalCompactionGuard = {
       sanitizePreparation(preparation, branchEntries) {
+        syncRegisteredSecrets();
         return sanitizeCompactionPreparation(
           preparation,
           branchEntries,
@@ -486,15 +515,18 @@ export async function createExecutionHostSession(
         );
       },
       sanitizeResult(result) {
+        syncRegisteredSecrets();
         return sanitizeCompactionResult(result, knownSensitiveValues);
       },
       sanitizeErrorMessage(message) {
+        syncRegisteredSecrets();
         return governToolErrorText('', message, { knownSensitiveValues });
       },
     };
 
     const toolResultGuard: InternalToolResultGuard = {
       sanitizeToolResultMessage(message) {
+        syncRegisteredSecrets();
         return sanitizeHostToolResultMessage(message, {
           scrubValuesByCallId,
           revokedTools,
@@ -515,12 +547,23 @@ export async function createExecutionHostSession(
         ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
         ...(wrappedCustomTools.length > 0 ? { customTools: wrappedCustomTools } : {}),
         ...(options.compaction !== undefined ? { compaction: options.compaction } : {}),
+        ...(options.persistence !== undefined ? { persistence: options.persistence } : {}),
       },
       { compactionGuard, toolResultGuard }
     );
     resolvedSessionId = engineSession.sessionId;
+    if (options.persistence?.mode === 'open') {
+      indexSensitiveValuesFromHistory(
+        engineSession.getMessages(),
+        [],
+        redactorConfig,
+        scrubValuesByCallId,
+        knownSensitiveValues
+      );
+    }
 
     const assembledTools = Object.freeze([...engineSession.activeTools]);
+    const persistenceInfo = Object.freeze({ ...engineSession.persistenceInfo });
 
     return {
       get sessionId(): string {
@@ -531,6 +574,9 @@ export async function createExecutionHostSession(
       },
       get startupMetrics(): EngineStartupMetrics {
         return engineSession.startupMetrics;
+      },
+      get persistenceInfo(): EngineSessionPersistenceInfo {
+        return persistenceInfo;
       },
       get isIdle(): boolean {
         return engineSession.isIdle;
@@ -751,6 +797,7 @@ export async function createExecutionHostSession(
         return engineSession.getContextUsage();
       },
       getMessages(): readonly AgentMessage[] {
+        syncRegisteredSecrets();
         return sanitizeEngineMessages(
           engineSession.getMessages(),
           redactorConfig,

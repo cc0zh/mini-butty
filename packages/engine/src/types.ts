@@ -8,6 +8,8 @@ import type {
 import type { CreateAgentSessionOptions } from '@earendil-works/pi-coding-agent';
 import type { RunInputCacheStats, TurnInputCacheStats } from './inputCache.js';
 
+export type { AgentMessage };
+
 export type MagpieApi = 'openai-completions' | 'openai-responses';
 
 export interface TransientContextItem {
@@ -272,6 +274,31 @@ export interface EngineRunResult extends TraceIds {
   readonly durationMs: number;
 }
 
+export type EngineSessionPersistenceConfig =
+  | {
+      readonly mode: 'memory';
+    }
+  | {
+      readonly mode: 'create';
+      /** Explicit isolated session directory; never falls back to default ~/.pi directory. */
+      readonly sessionDir: string;
+    }
+  | {
+      readonly mode: 'open';
+      /** Explicit isolated session directory; never falls back to default ~/.pi directory. */
+      readonly sessionDir: string;
+      /** Explicit JSONL transcript file inside `sessionDir`. */
+      readonly sessionFile: string;
+      /** Optional expected session ID verified against the JSONL header on open. */
+      readonly expectedSessionId?: string;
+    };
+
+export interface EngineSessionPersistenceInfo {
+  readonly mode: 'memory' | 'persisted';
+  readonly sessionDir?: string;
+  readonly sessionFile?: string;
+}
+
 export interface CreateEngineSessionOptions {
   readonly magpie: MagpieConfig;
   /** Optional explicit dynamic session identifier. Generated via randomUUID() when omitted. */
@@ -286,6 +313,8 @@ export interface CreateEngineSessionOptions {
   readonly cwd?: string;
   /** Optional Pi native compaction configuration (default disabled to preserve Stage 2.2 behavior). */
   readonly compaction?: EngineCompactionConfig;
+  /** Optional persistence mode (defaults to pure in-memory SessionManager). */
+  readonly persistence?: EngineSessionPersistenceConfig;
 }
 
 export type ContextUsageSource = 'unknown' | 'reported' | 'estimated';
@@ -334,6 +363,7 @@ export interface EngineSession {
   readonly sessionId: string;
   readonly activeTools: readonly string[];
   readonly startupMetrics: EngineStartupMetrics;
+  readonly persistenceInfo: EngineSessionPersistenceInfo;
   readonly isIdle: boolean;
   /**
    * Monotonically deactivates an originally assembled custom tool for subsequent model requests

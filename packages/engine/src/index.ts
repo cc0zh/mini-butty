@@ -20,6 +20,8 @@ export {
   type HostToolPolicy,
   type HostToolRegistration,
   REDACTED_VALUE,
+  type ReadSanitizedPersistedMessagesOptions,
+  readSanitizedPersistedMessages,
   type ToolArgRedactionMode,
   type ToolExecutionPolicyContext,
   type ToolPolicyDecision,
@@ -48,6 +50,19 @@ export {
   SUPPORTED_MAGPIE_APIS,
 } from './magpie.js';
 export {
+  createConfiguredSessionManager,
+  EnginePersistenceError,
+  type EnginePersistenceErrorCode,
+  type InspectTranscriptOptions,
+  isPathWithinDirectory,
+  type ResolveInterruptedTranscriptOptions,
+  resolveInterruptedTranscript,
+  type TranscriptInspection,
+  type UnpairedToolCallInfo,
+  validateAndInspectTranscriptFile,
+  validateSessionDirPath,
+} from './persistence.js';
+export {
   DEFAULT_HEADLESS_SYSTEM_PROMPT,
   /** @deprecated Compatibility/diagnostic export; standard callers should use `createEngineSession` / `createExecutionHostSession`. */
   HeadlessResourceLoader,
@@ -75,6 +90,7 @@ export {
   type GlossaryLookupParams,
 } from './tools/glossaryLookup.js';
 export type {
+  AgentMessage,
   CatalogEntry,
   CompactionOutcome,
   CompactionReason,
@@ -91,6 +107,8 @@ export type {
   EngineRunOutcome,
   EngineRunResult,
   EngineSession,
+  EngineSessionPersistenceConfig,
+  EngineSessionPersistenceInfo,
   EngineStartupMetrics,
   MagpieApi,
   MagpieConfig,

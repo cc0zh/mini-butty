@@ -1,0 +1,258 @@
+import type {
+  AgentMessage,
+  EngineCompactionConfig,
+  EngineCompactOptions,
+  EngineCompactResult,
+  EngineContextUsage,
+  EngineEvent,
+  EnginePromptOptions,
+  EngineRunResult,
+  EngineStartupMetrics,
+  HostDisposeResult,
+  HostPromptConfig,
+  HostRedactionOptions,
+  HostToolInput,
+  HostToolOutputOptions,
+  HostToolPolicy,
+  MagpieConfig,
+  UnpairedToolCallInfo,
+} from '@mini-butty/engine';
+
+export type { AgentMessage };
+
+export type PersistedSessionStatus = 'idle' | 'in_flight' | 'interrupted';
+
+export type InterruptionReason = 'unpaired_tool_call' | 'unsettled_run' | 'unknown_state';
+
+export type SessionBusyPolicy = 'queue' | 'reject';
+
+export type QueueCancellationReason =
+  | 'session_aborted'
+  | 'caller_signal_aborted'
+  | 'session_unloaded'
+  | 'runtime_closed'
+  | 'session_interrupted';
+
+export interface SessionQueueConfig {
+  /** Behavior when session is busy (active run, active compaction, or draining). Default: `'queue'`. */
+  readonly busyPolicy?: SessionBusyPolicy;
+  /** Maximum pending items allowed in the per-session in-memory FIFO queue. Default: `32`. */
+  readonly maxQueueSize?: number;
+}
+
+export interface RuntimeProjectContext {
+  /** Stable logical project identifier (`[A-Za-z0-9][A-Za-z0-9._-]*`). */
+  readonly projectId: string;
+  /** Explicit trusted workspace path bound to this project. */
+  readonly workspace: string;
+}
+
+export interface RuntimeSessionIdentity extends RuntimeProjectContext {
+  /** Stable logical session identifier. */
+  readonly sessionId: string;
+}
+
+export interface RuntimeSessionLookup {
+  readonly projectId: string;
+  readonly sessionId: string;
+  /** When provided, also verifies workspace ownership matches the persisted session. */
+  readonly workspace?: string;
+}
+
+export interface ListRuntimeSessionsFilter {
+  readonly projectId?: string;
+  readonly workspace?: string;
+}
+
+export interface PersistedInterruptionInfo {
+  readonly status: 'interrupted';
+  readonly reason: InterruptionReason;
+  readonly detectedAt: string;
+  readonly runId?: string;
+  readonly unpairedToolCalls: readonly UnpairedToolCallInfo[];
+  readonly warning: string;
+  readonly requiresExplicitHandling: true;
+}
+
+export interface PersistedActiveRunInfo {
+  readonly runId: string;
+  readonly kind: 'prompt' | 'compact';
+  readonly startedAt: string;
+}
+
+export interface PersistedSessionRecord {
+  readonly sessionId: string;
+  readonly projectId: string;
+  readonly workspace: string;
+  readonly projectDirKey: string;
+  /** Relative path from runtime `dataDir` to the project's isolated Pi sessions directory. */
+  readonly sessionDir: string;
+  /** Relative path from runtime `dataDir` to this session's Pi JSONL file. */
+  readonly sessionFile: string;
+  readonly transcriptCreated: boolean;
+  readonly status: PersistedSessionStatus;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly lastSettledAt?: string;
+  readonly activeRun?: PersistedActiveRunInfo;
+  readonly interruption?: PersistedInterruptionInfo;
+}
+
+export interface RuntimeIndexFile {
+  readonly schemaVersion: 1;
+  readonly updatedAt: string;
+  readonly sessions: Record<string, PersistedSessionRecord>;
+}
+
+export interface PersistedSessionSummary {
+  readonly sessionId: string;
+  readonly projectId: string;
+  readonly workspace: string;
+  readonly status: PersistedSessionStatus;
+  readonly transcriptCreated: boolean;
+  readonly isLoaded: boolean;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly lastSettledAt?: string;
+  readonly interruption?: PersistedInterruptionInfo;
+}
+
+export interface RuntimeCredentialStore {
+  get(credentialRef: string): string | undefined;
+  has(credentialRef: string): boolean;
+  getSecretValues(): readonly string[];
+}
+
+export type RuntimeToolsInput =
+  | readonly HostToolInput[]
+  | ((context: { readonly credentials?: RuntimeCredentialStore }) => readonly HostToolInput[]);
+
+export interface RuntimeHostSessionOptions {
+  readonly project: RuntimeProjectContext;
+  readonly magpie: MagpieConfig;
+  readonly systemPrompt?: string;
+  readonly appendSystemPrompt?: readonly string[];
+  readonly prompt?: HostPromptConfig;
+  /** Tools compiled with fresh policy and optional background credentials (never persisted). */
+  readonly tools?: RuntimeToolsInput;
+  /** Fresh default-deny tool policy applied to this host instance (never restored from history). */
+  readonly policy?: HostToolPolicy;
+  /** Optional background credentials injected strictly on host tool execution side. */
+  readonly credentials?: RuntimeCredentialStore;
+  readonly redaction?: HostRedactionOptions;
+  readonly toolOutput?: HostToolOutputOptions;
+  readonly compaction?: EngineCompactionConfig;
+  readonly queue?: SessionQueueConfig;
+  readonly disposeGracePeriodMs?: number;
+}
+
+export interface CreateRuntimeSessionOptions extends RuntimeHostSessionOptions {
+  readonly sessionId?: string;
+}
+
+export interface OpenRuntimeSessionOptions extends RuntimeHostSessionOptions {
+  readonly sessionId: string;
+}
+
+export interface RuntimeSendOptions extends EnginePromptOptions {
+  /** Optional per-send override of the session's default `busyPolicy`. */
+  readonly busyPolicy?: SessionBusyPolicy;
+}
+
+export type RuntimeSendResult =
+  | (EngineRunResult & {
+      readonly executed: true;
+    })
+  | {
+      readonly sessionId: string;
+      readonly runId: string;
+      readonly executed: false;
+      readonly outcome: 'aborted';
+      readonly settled: true;
+      readonly cancellationReason: QueueCancellationReason;
+      readonly text: '';
+      readonly streamedText: '';
+      readonly toolCalls: readonly [];
+      readonly events: readonly [];
+      readonly durationMs: 0;
+    };
+
+export interface RuntimeAbortResult {
+  readonly clearedQueueCount: number;
+  readonly abortedActiveRun: boolean;
+}
+
+export type InterruptionResolutionStrategy =
+  'acknowledge' | 'close-unpaired-tool-calls' | 'discard-unsettled-turn';
+
+export interface ResolveInterruptionOptions {
+  readonly strategy: InterruptionResolutionStrategy;
+}
+
+export interface CreateSessionRuntimeOptions {
+  /**
+   * Explicit mini-butty isolated storage root directory.
+   * Required; missing, blank, or `~/.pi` paths are strictly rejected without fallback.
+   */
+  readonly dataDir: string;
+  /** Default queue behavior for sessions managed by this runtime. */
+  readonly defaultQueue?: SessionQueueConfig;
+}
+
+export interface RuntimeCloseResult {
+  readonly unloadedSessions: number;
+  readonly cleanupErrors: readonly {
+    readonly sessionId: string;
+    readonly toolName: string;
+    readonly message: string;
+  }[];
+}
+
+export interface RuntimeSession {
+  readonly sessionId: string;
+  readonly projectId: string;
+  readonly workspace: string;
+  readonly status: PersistedSessionStatus;
+  readonly isBusy: boolean;
+  readonly isUnloaded: boolean;
+  readonly queueLength: number;
+  readonly assembledTools: readonly string[];
+  readonly startupMetrics: EngineStartupMetrics;
+
+  getGrantedTools(): readonly string[];
+  isToolGranted(toolName: string): boolean;
+  revokeTool(toolName: string): boolean;
+  revokeAllTools(): void;
+
+  getInterruption(): PersistedInterruptionInfo | undefined;
+  resolveInterruption(options: ResolveInterruptionOptions): Promise<PersistedSessionSummary>;
+
+  send(input: string, options?: RuntimeSendOptions): Promise<RuntimeSendResult>;
+  compact(options?: EngineCompactOptions): Promise<EngineCompactResult>;
+  abort(): Promise<RuntimeAbortResult>;
+
+  getContextUsage(): EngineContextUsage;
+  getMessages(): readonly AgentMessage[];
+  unload(): Promise<HostDisposeResult>;
+}
+
+export interface SessionRuntime {
+  readonly dataDir: string;
+  readonly isClosed: boolean;
+
+  createSession(options: CreateRuntimeSessionOptions): Promise<RuntimeSession>;
+  openSession(options: OpenRuntimeSessionOptions): Promise<RuntimeSession>;
+  listSessions(filter?: ListRuntimeSessionsFilter): Promise<readonly PersistedSessionSummary[]>;
+  getSession(identity: RuntimeSessionLookup): Promise<PersistedSessionSummary | undefined>;
+  reconcileSession(identity: RuntimeSessionLookup): Promise<PersistedSessionSummary>;
+  readSessionHistory(
+    identity: RuntimeSessionLookup & {
+      readonly tools?: readonly HostToolInput[];
+      readonly redaction?: HostRedactionOptions;
+    }
+  ): Promise<readonly AgentMessage[]>;
+  unloadSession(identity: RuntimeSessionLookup): Promise<boolean>;
+  close(): Promise<RuntimeCloseResult>;
+}
+
+export type RuntimeEventCallback = (event: EngineEvent) => void;

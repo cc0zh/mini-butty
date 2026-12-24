@@ -470,6 +470,112 @@ export function scrubKnownSensitiveText(
   return cleaned;
 }
 
+function scrubUnknownSecretsInternal(
+  value: unknown,
+  knownSensitiveValues: ReadonlySet<string>,
+  depth: number,
+  seen: WeakSet<object>
+): { readonly value: unknown; readonly changed: boolean } {
+  if (depth > MAX_REDACTION_DEPTH) {
+    return { value: REDACTED_VALUE, changed: true };
+  }
+  if (typeof value === 'string') {
+    const cleaned = scrubKnownSensitiveText(value, knownSensitiveValues);
+    return { value: cleaned, changed: cleaned !== value };
+  }
+  if (value === null || typeof value !== 'object') {
+    return { value, changed: false };
+  }
+  if (seen.has(value)) {
+    return { value: REDACTED_VALUE, changed: true };
+  }
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      let changed = false;
+      const out = value.map((item) => {
+        const res = scrubUnknownSecretsInternal(item, knownSensitiveValues, depth + 1, seen);
+        if (res.changed) {
+          changed = true;
+        }
+        return res.value;
+      });
+      return changed ? { value: out, changed: true } : { value, changed: false };
+    }
+    if (!isPlainRecord(value)) {
+      return { value, changed: false };
+    }
+    let changed = false;
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value)) {
+      const res = scrubUnknownSecretsInternal(value[key], knownSensitiveValues, depth + 1, seen);
+      if (res.changed) {
+        changed = true;
+      }
+      out[key] = res.value;
+    }
+    return changed ? { value: out, changed: true } : { value, changed: false };
+  } finally {
+    seen.delete(value);
+  }
+}
+
+/**
+ * Scrubs known sensitive values (e.g. host-injected background credentials) from normal tool
+ * result `content` text blocks and `details` before the result is returned to Pi SDK or written to disk.
+ */
+export function scrubToolResultSecrets<
+  T extends {
+    readonly content: readonly (TextContent | ImageContent | ToolContentBlock)[];
+    readonly details?: unknown;
+  },
+>(
+  result: T,
+  knownSensitiveValues: ReadonlySet<string>
+): { readonly result: T; readonly changed: boolean } {
+  if (knownSensitiveValues.size === 0 || !result || !Array.isArray(result.content)) {
+    return { result, changed: false };
+  }
+  let contentChanged = false;
+  const nextContent = result.content.map((block) => {
+    if (isTextBlock(block)) {
+      const cleaned = scrubKnownSensitiveText(block.text, knownSensitiveValues);
+      if (cleaned !== block.text) {
+        contentChanged = true;
+        return { ...block, text: cleaned };
+      }
+    }
+    return block;
+  });
+
+  let detailsChanged = false;
+  let nextDetails = result.details;
+  if ('details' in result && result.details !== undefined) {
+    const scrubbedDetails = scrubUnknownSecretsInternal(
+      result.details,
+      knownSensitiveValues,
+      0,
+      new WeakSet<object>()
+    );
+    if (scrubbedDetails.changed) {
+      detailsChanged = true;
+      nextDetails = scrubbedDetails.value;
+    }
+  }
+
+  if (!contentChanged && !detailsChanged) {
+    return { result, changed: false };
+  }
+  return {
+    result: {
+      ...result,
+      content: contentChanged ? nextContent : result.content,
+      ...(detailsChanged ? { details: nextDetails } : {}),
+    },
+    changed: true,
+  };
+}
+
 /**
  * Scans messages and session entries to ensure all assistant `toolCall` blocks have their
  * scrub values and known sensitive values indexed before compaction serialization runs.
@@ -740,13 +846,30 @@ export function sanitizeHostToolResultMessage(
   try {
     const rawContent = Array.isArray(message.content) ? message.content : [];
     if (!isError) {
-      const limited = limitToolResultOutput({ content: rawContent }, options.maxBytes);
-      if (!limited.truncated) {
+      const scrubbed =
+        options.knownSensitiveValues && options.knownSensitiveValues.size > 0
+          ? scrubToolResultSecrets(
+              {
+                content: rawContent,
+                ...('details' in message ? { details: message.details } : {}),
+              },
+              options.knownSensitiveValues
+            )
+          : {
+              result: {
+                content: rawContent,
+                ...('details' in message ? { details: message.details } : {}),
+              },
+              changed: false,
+            };
+      const limited = limitToolResultOutput({ content: scrubbed.result.content }, options.maxBytes);
+      if (!scrubbed.changed && !limited.truncated) {
         return undefined;
       }
       return {
         ...message,
         content: limited.result.content,
+        ...('details' in scrubbed.result ? { details: scrubbed.result.details } : {}),
       } as AgentMessage;
     }
 
@@ -824,6 +947,12 @@ export function sanitizeEngineEvent(
       };
     case 'tool_call_end': {
       if (!event.isError) {
+        if (knownSensitiveValues && knownSensitiveValues.size > 0) {
+          return {
+            ...event,
+            resultText: scrubKnownSensitiveText(event.resultText, knownSensitiveValues),
+          };
+        }
         return { ...event };
       }
       const scrubValues = scrubValuesByCallId.get(event.toolCallId);
@@ -884,7 +1013,11 @@ export function sanitizeObservedToolCall(
             ...(maxToolErrorBytes !== undefined ? { maxBytes: maxToolErrorBytes } : {}),
           }),
         }
-      : {}),
+      : knownSensitiveValues && knownSensitiveValues.size > 0
+        ? {
+            resultText: scrubKnownSensitiveText(toolCall.resultText, knownSensitiveValues),
+          }
+        : {}),
   };
 }
 
@@ -1033,6 +1166,30 @@ export function sanitizeEngineMessages(
       return {
         ...message,
         content: sanitizedContent,
+      } as AgentMessage;
+    }
+
+    if (
+      message.role === 'toolResult' &&
+      (!('isError' in message) || message.isError !== true) &&
+      knownSensitiveValues &&
+      knownSensitiveValues.size > 0
+    ) {
+      const rawContent = Array.isArray(message.content) ? message.content : [];
+      const scrubbed = scrubToolResultSecrets(
+        {
+          content: rawContent,
+          ...('details' in message ? { details: message.details } : {}),
+        },
+        knownSensitiveValues
+      );
+      if (!scrubbed.changed) {
+        return message;
+      }
+      return {
+        ...message,
+        content: scrubbed.result.content,
+        ...('details' in scrubbed.result ? { details: scrubbed.result.details } : {}),
       } as AgentMessage;
     }
 

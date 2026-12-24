@@ -1,5 +1,9 @@
 export { createExecutionHostSession } from './executionHost.js';
 export {
+  type ReadSanitizedPersistedMessagesOptions,
+  readSanitizedPersistedMessages,
+} from './persistenceView.js';
+export {
   type AssembledHostPrompt,
   assembleHostSystemPrompt,
   type HostPromptAssemblyInput,

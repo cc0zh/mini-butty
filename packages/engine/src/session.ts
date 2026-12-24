@@ -17,7 +17,6 @@ import {
   compact as piCompact,
   type SessionBeforeCompactEvent,
   type SessionEntry,
-  SessionManager,
   SettingsManager,
 } from '@earendil-works/pi-coding-agent';
 import {
@@ -29,6 +28,7 @@ import {
   type TurnInputCacheStats,
 } from './inputCache.js';
 import { createMagpieRegistration } from './magpie.js';
+import { createConfiguredSessionManager } from './persistence.js';
 import { HeadlessResourceLoader } from './resourceLoader.js';
 import { formatTransientContext, TRANSIENT_CONTEXT_CUSTOM_TYPE } from './transientContext.js';
 import type {
@@ -46,6 +46,7 @@ import type {
   EngineRunOutcome,
   EngineRunResult,
   EngineSession,
+  EngineSessionPersistenceInfo,
   EngineStartupMetrics,
   ObservedToolCall,
   ResolvedCompactionConfig,
@@ -458,7 +459,7 @@ function findTransientContextInsertIndex(
 const DEFAULT_VIRTUAL_CWD = '/virtual/mini-butty';
 const DEFAULT_VIRTUAL_AGENT_DIR = '/virtual/mini-butty-agent';
 
-function normalizeExplicitCwd(cwd: string | undefined): string | undefined {
+export function normalizeExplicitCwd(cwd: string | undefined): string | undefined {
   if (typeof cwd !== 'string') {
     return undefined;
   }
@@ -476,7 +477,7 @@ function normalizeExplicitCwd(cwd: string | undefined): string | undefined {
  * - When `explicitCwd` is explicitly provided, preserves its normalized form verbatim without
  *   injecting a Windows host drive letter onto POSIX-style paths.
  */
-function projectSystemMessageCwd(
+export function projectSystemMessageCwd(
   messages: readonly AgentMessage[],
   explicitCwd: string | undefined
 ): AgentMessage[] {
@@ -648,7 +649,7 @@ export async function createEngineSessionInternal(
   let currentTurnCacheReadReported: boolean | undefined;
   let pendingGuardFailure: PendingGuardFailure | undefined;
 
-  const sessionManager = SessionManager.inMemory(cwd, { id: sessionId });
+  const sessionManager = createConfiguredSessionManager(cwd, sessionId, options.persistence);
   const resourceLoader = new HeadlessResourceLoader({
     ...(options.systemPrompt !== undefined ? { systemPrompt: options.systemPrompt } : {}),
     ...(options.appendSystemPrompt !== undefined
@@ -802,6 +803,15 @@ export async function createEngineSessionInternal(
     totalCreateMs,
   };
 
+  const sessionFile = sessionManager.getSessionFile();
+  const persistenceInfo: EngineSessionPersistenceInfo = sessionManager.isPersisted()
+    ? {
+        mode: 'persisted',
+        sessionDir: sessionManager.getSessionDir(),
+        ...(sessionFile !== undefined ? { sessionFile } : {}),
+      }
+    : { mode: 'memory' };
+
   return {
     get sessionId(): string {
       return session.sessionId;
@@ -811,6 +821,9 @@ export async function createEngineSessionInternal(
     },
     get startupMetrics(): EngineStartupMetrics {
       return { ...startupMetrics };
+    },
+    get persistenceInfo(): EngineSessionPersistenceInfo {
+      return { ...persistenceInfo };
     },
     get isIdle(): boolean {
       return session.isIdle;

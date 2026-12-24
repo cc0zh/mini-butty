@@ -7,6 +7,8 @@ import type {
   EngineContextUsage,
   EnginePromptOptions,
   EngineRunResult,
+  EngineSessionPersistenceConfig,
+  EngineSessionPersistenceInfo,
   EngineStartupMetrics,
   MagpieConfig,
 } from '../types.js';
@@ -101,6 +103,12 @@ export interface HostRedactionOptions {
    * value falls back to a safe redacted placeholder and never returns raw arguments.
    */
   readonly redactArgs?: (context: HostRedactionContext) => unknown;
+  /**
+   * Optional out-of-band sensitive values (such as host-injected background credentials)
+   * that must be scrubbed from normal tool results, error messages, details, and summaries.
+   * Never persisted or exposed in events.
+   */
+  readonly secretValues?: readonly string[] | (() => Iterable<string>);
 }
 
 export interface HostPromptConfig {
@@ -169,6 +177,8 @@ export interface CreateExecutionHostSessionOptions {
    * to settle before releasing host-owned tool resources. Default: `5000`.
    */
   readonly disposeGracePeriodMs?: number;
+  /** Optional persistence configuration (defaults to pure in-memory SessionManager). */
+  readonly persistence?: EngineSessionPersistenceConfig;
 }
 
 export interface HostCleanupError {
@@ -185,6 +195,7 @@ export interface ExecutionHostSession {
   /** Tool names initially assembled and declared to the underlying Pi SDK session. */
   readonly assembledTools: readonly string[];
   readonly startupMetrics: EngineStartupMetrics;
+  readonly persistenceInfo: EngineSessionPersistenceInfo;
   readonly isIdle: boolean;
   readonly isDisposed: boolean;
   /** Snapshot of tool names currently granted by host policy (empty once disposed). */

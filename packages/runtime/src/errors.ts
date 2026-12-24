@@ -1,0 +1,32 @@
+export type RuntimeErrorCode =
+  | 'INVALID_CONFIG'
+  | 'DATA_DIR_FORBIDDEN'
+  | 'DATA_DIR_IN_USE'
+  | 'INVALID_IDENTITY'
+  | 'PROJECT_MISMATCH'
+  | 'WORKSPACE_MISMATCH'
+  | 'STORAGE_BOUNDARY_VIOLATION'
+  | 'INDEX_MISSING'
+  | 'INDEX_CORRUPT'
+  | 'TRANSCRIPT_MISSING'
+  | 'TRANSCRIPT_CORRUPT'
+  | 'SESSION_NOT_FOUND'
+  | 'SESSION_ALREADY_EXISTS'
+  | 'SESSION_ALREADY_LOADED'
+  | 'SESSION_BUSY'
+  | 'QUEUE_FULL'
+  | 'SESSION_INTERRUPTED'
+  | 'SESSION_UNLOADED'
+  | 'RUNTIME_CLOSED'
+  | 'WRITE_FAILED'
+  | 'CREDENTIAL_POLICY_VIOLATION';
+
+export class RuntimeError extends Error {
+  readonly code: RuntimeErrorCode;
+
+  constructor(code: RuntimeErrorCode, message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'RuntimeError';
+    this.code = code;
+  }
+}
