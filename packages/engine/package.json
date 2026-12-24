@@ -1,0 +1,21 @@
+{
+  "name": "@mini-butty/engine",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "verify:e2e": "tsx src/scripts/verify-e2e.ts",
+    "verify:live": "tsx src/scripts/verify-live.ts"
+  },
+  "dependencies": {
+    "@earendil-works/pi-agent-core": "1.10.0",
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "typebox": "1.3.27"
+  }
+}

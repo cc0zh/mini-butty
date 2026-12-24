@@ -1,0 +1,110 @@
+# mini-butty (Stage 1.0)
+
+`mini-butty` 阶段 1.0 最小无界面后端执行内核：基于原版官方 Pi SDK（不 fork、不 patch），通过显式配置的 Magpie OpenAI-compatible 流式接口驱动内存会话与受控只读工具。
+
+## 版本与环境基线
+
+- **Node.js**: `>=22.19.0`（与官方 Pi SDK `engines.node` 对齐；本工作树实测 `v24.20.0`）
+- **包管理**: `pnpm@10.4.1`（pnpm workspace）
+- **核心官方依赖**:
+  - `@earendil-works/pi-coding-agent`: `1.10.0`
+  - `@earendil-works/pi-ai`: `1.10.0`
+  - `@earendil-works/pi-agent-core`: `1.10.0`
+  - `typebox`: `1.3.27`（用于受控工具参数 Schema，与 Pi SDK 内置版本一致）
+- **工程工具**: TypeScript `5.9.3`（`strict` + `exactOptionalPropertyTypes` + `noUncheckedIndexedAccess`）、Biome `2.6.12`、Vitest `4.1.12`、tsx `4.23.16`
+
+## 目录结构
+
+```text
+packages/engine/src/
+  index.ts                   公开 API 导出
+  types.ts                   配置、事件、结果与关联 ID 类型
+  magpie.ts                  Magpie 显式 OpenAI-compatible 注册与 MAGPIE_* 环境变量解析
+  resourceLoader.ts          纯内存 HeadlessResourceLoader（禁用目录扫描与资源发现）
+  session.ts                 基于 createAgentSession 的无界面内存会话封装
+  tools/catalogLookup.ts     无副作用、确定性的内存只读目录查询工具
+  testing/mockMagpieServer.ts 本地 HTTP/1.1 SSE 模拟网关（离线全链路验证，不 mock SDK）
+  scripts/verify-e2e.ts      独立端到端验证与 SDK 导入/发现成本观测入口
+  scripts/verify-live.ts     有条件的最小真实 Magpie 网关验证入口
+```
+
+## 最小公开调用示例
+
+```ts
+import { createCatalogLookupTool, createEngineSession } from '@mini-butty/engine';
+
+const session = await createEngineSession({
+  sessionId: 'demo-session-01',
+  systemPrompt: '你是精简的无界面后端助手。',
+  customTools: [createCatalogLookupTool()],
+  magpie: {
+    baseUrl: 'https://<magpie-host>/v1',
+    modelId: '<model-id>',
+    apiKey: '<explicit-api-key>',
+  },
+});
+
+try {
+  const result = await session.prompt('查询 MB-001 的目录条目', {
+    runId: 'run-01',
+    onEvent: (event) => {
+      if (event.type === 'text_delta') {
+        process.stdout.write(event.delta);
+      }
+    },
+  });
+  console.log({ outcome: result.outcome, settled: result.settled, text: result.text });
+} finally {
+  session.dispose();
+}
+```
+
+## 运行与验证命令
+
+```bash
+pnpm install        # 安装依赖
+pnpm typecheck      # TypeScript strict 类型检查
+pnpm check          # Biome 格式与 lint 检查
+pnpm test           # Vitest 单元测试 + 本地 HTTP SSE 真实 SDK 全链路测试
+pnpm verify:e2e     # 独立端到端样例（边界输入、中文分片、工具回填、取消复用、并发隔离、导入/发现耗时）
+pnpm verify:live    # 有条件的最小真实 Magpie 网关验证（缺少 MAGPIE_* 时退出码为 2）
+```
+
+## Magpie 环境变量说明
+
+`loadMagpieConfigFromEnv` **仅读取显式 `MAGPIE_*` 环境变量**，不读取 `~/.pi` / `PI_CODING_AGENT_DIR` / 其他 provider 环境变量，也不回退到隐式凭据。
+
+| 变量名                  | 必填 | 说明                                                                            |
+| ----------------------- | ---- | ------------------------------------------------------------------------------- |
+| `MAGPIE_BASE_URL`       | 是   | OpenAI-compatible 网关根地址（`http://` 或 `https://`，如 `https://<host>/v1`） |
+| `MAGPIE_MODEL`          | 是   | 网关上的显式模型 ID                                                             |
+| `MAGPIE_API_KEY`        | 是   | Bearer 鉴权密钥（仅存入内存 `InMemoryCredentialStore`，不落盘、不输出）         |
+| `MAGPIE_PROVIDER_ID`    | 否   | 隔离运行时的 provider 标识，默认 `magpie`                                       |
+| `MAGPIE_TIMEOUT_MS`     | 否   | 单次请求 HTTP 空闲超时（毫秒正整数），默认 `60000`                              |
+| `MAGPIE_MAX_TOKENS`     | 否   | 输出 token 上限（正整数），默认 `4096`（`verify:live` 上限封顶为 `128`）        |
+| `MAGPIE_CONTEXT_WINDOW` | 否   | 上下文窗口大小（正整数），默认 `128000`                                         |
+| `MAGPIE_HEADERS_JSON`   | 否   | 附加静态请求头 JSON 对象（值须为字符串）                                        |
+
+真实联调示例：
+
+```powershell
+$env:MAGPIE_BASE_URL="https://<magpie-host>/v1"
+$env:MAGPIE_MODEL="<model-id>"
+$env:MAGPIE_API_KEY="<your-key>"
+pnpm verify:live
+```
+
+## 默认资源发现与 SDK 导入成本说明
+
+`pnpm verify:e2e` 内置轻量观测（实测环境 Node `v24.20.0` / Windows）：
+
+- **SDK 冷导入成本**: `@earendil-works/pi-ai` 约 `~105 ms`，`@earendil-works/pi-coding-agent` 约 `~1.6 s`。原因是 `pi-coding-agent` 公开入口会连带加载交互/TUI、图片处理及内置扩展相关模块；长驻后端进程只需冷导入一次即可复用。
+- **默认资源发现 vs 纯内存加载**: 即使给 `DefaultResourceLoader` 传入空 `agentDir`，`reload()` 仍会扫描用户宿主技能目录（实测发现 `11` 个技能，耗时约 `~19.5 ms`）。本引擎改用纯内存 `HeadlessResourceLoader` + `SettingsManager.inMemory()` + `SessionManager.inMemory()` + `ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null, refreshOnCreate: false, allowModelNetwork: false })`，加载耗时约 `~0.05 ms`，零磁盘读写、零隐式扩展/技能/上下文文件注入。
+
+## 范围与已知限制
+
+- 仅覆盖阶段 1.0 无界面单节点内存执行内核；**不包含** 秘书、UI/TUI、数据库、会话持久化、工作流、多 Agent、长期记忆、外部遥测平台或生产级权限系统。
+- 默认禁用全部 Pi 内置裸工具（无 shell、无读/写盘能力）；仅暴露调用方显式传入的 `customTools`。
+- 同一 `EngineSession` 实例不支持并行重入 `prompt()`（会显式报错），多请求并发应使用独立 `EngineSession` 实例。
+- 每次 `createEngineSession` 创建独立 `ModelRuntime` 与 `InMemoryCredentialStore` 以保证完全隔离；若未来需高并发低开销复用，可在后续阶段引入只读 `ModelRuntime` 共享策略。
+- 离线验证（`pnpm test`、`pnpm verify:e2e`）仅覆盖本地 HTTP SSE 协议闭环，不等价于真实 Magpie 网关线上联调结果；真实网关需显式配置 `MAGPIE_*` 并执行 `pnpm verify:live` 独立验证。

@@ -1,0 +1,444 @@
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+
+export interface OpenAiChatMessage {
+  readonly role: string;
+  readonly content?: unknown;
+  readonly tool_call_id?: string;
+  readonly name?: string;
+  readonly tool_calls?: ReadonlyArray<{
+    readonly id: string;
+    readonly type: string;
+    readonly function: { readonly name: string; readonly arguments: string };
+  }>;
+}
+
+export interface OpenAiChatCompletionBody {
+  readonly model?: string;
+  readonly stream?: boolean;
+  readonly messages?: readonly OpenAiChatMessage[];
+  readonly tools?: ReadonlyArray<{
+    readonly type: string;
+    readonly function: { readonly name: string };
+  }>;
+  readonly prompt_cache_key?: string;
+  readonly max_tokens?: number;
+  readonly [key: string]: unknown;
+}
+
+export interface RecordedGatewayRequest {
+  readonly id: number;
+  readonly method: string;
+  readonly url: string;
+  readonly headers: Readonly<Record<string, string | undefined>>;
+  readonly body: OpenAiChatCompletionBody;
+  readonly authorization: string | undefined;
+  readonly sessionHeader: string | undefined;
+  readonly clientRequestId: string | undefined;
+  readonly sessionAffinity: string | undefined;
+  readonly promptCacheKey: string | undefined;
+  aborted: boolean;
+  finishedNormally: boolean;
+  readonly closed: Promise<{ readonly aborted: boolean }>;
+}
+
+export interface TextStreamOptions {
+  readonly delayMs?: number;
+  /** Split raw UTF-8 buffers mid-character to test multi-byte Chinese SSE decoding. */
+  readonly splitUtf8Bytes?: boolean;
+  readonly lineEnding?: '\n' | '\r\n';
+  readonly includeKeepAliveComments?: boolean;
+  readonly usage?: {
+    readonly prompt_tokens: number;
+    readonly completion_tokens: number;
+    readonly total_tokens: number;
+  };
+}
+
+export interface ToolCallStreamOptions {
+  readonly id: string;
+  readonly name: string;
+  readonly argumentsJson: string;
+  readonly splitArguments?: boolean;
+  readonly delayMs?: number;
+}
+
+export interface MockGatewayContext {
+  readonly request: RecordedGatewayRequest;
+  readonly rawRequest: IncomingMessage;
+  readonly rawResponse: ServerResponse;
+  isAborted(): boolean;
+  wait(ms: number): Promise<boolean>;
+  sendSseHeaders(): void;
+  writeRaw(chunk: string | Buffer): Promise<void>;
+  sendSseJson(
+    payload: unknown,
+    options?: {
+      readonly lineEnding?: '\n' | '\r\n';
+      readonly prefixComment?: string;
+      readonly splitUtf8Bytes?: boolean;
+    }
+  ): Promise<void>;
+  sendDone(lineEnding?: '\n' | '\r\n'): Promise<void>;
+  sendTextChunks(chunks: readonly string[], options?: TextStreamOptions): Promise<void>;
+  sendToolCall(options: ToolCallStreamOptions): Promise<void>;
+  sendJsonError(statusCode: number, message: string): void;
+}
+
+export type MockGatewayHandler = (ctx: MockGatewayContext) => Promise<void> | void;
+
+export interface MockMagpieServer {
+  readonly baseUrl: string;
+  readonly requests: readonly RecordedGatewayRequest[];
+  clearRequests(): void;
+  close(): Promise<void>;
+}
+
+function readRequestBody(req: IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer | string) => {
+      chunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+function normalizeHeaders(req: IncomingMessage): Record<string, string | undefined> {
+  const normalized: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(req.headers)) {
+    normalized[key.toLowerCase()] = Array.isArray(value) ? value.join(', ') : value;
+  }
+  return normalized;
+}
+
+function writeBuffer(res: ServerResponse, data: string | Buffer): Promise<void> {
+  return new Promise((resolve) => {
+    if (res.destroyed || res.writableEnded) {
+      resolve();
+      return;
+    }
+    res.write(data, () => resolve());
+  });
+}
+
+/**
+ * Real local HTTP/1.1 SSE server implementing OpenAI-compatible `/v1/chat/completions`
+ * for full-path offline verification of the official Pi SDK without mocking the SDK.
+ */
+export async function startMockMagpieServer(
+  handler: MockGatewayHandler
+): Promise<MockMagpieServer> {
+  const requests: RecordedGatewayRequest[] = [];
+  let nextRequestId = 0;
+
+  const server: Server = createServer(async (req, res) => {
+    const requestId = ++nextRequestId;
+    const headers = normalizeHeaders(req);
+    let rawBody = '';
+    try {
+      rawBody = await readRequestBody(req);
+    } catch {
+      if (!res.headersSent) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+      }
+      res.end(JSON.stringify({ error: { message: 'Failed to read request body' } }));
+      return;
+    }
+
+    let body: OpenAiChatCompletionBody = {};
+    if (rawBody.trim().length > 0) {
+      try {
+        body = JSON.parse(rawBody) as OpenAiChatCompletionBody;
+      } catch {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Invalid JSON request body' } }));
+        return;
+      }
+    }
+
+    let resolveClosed!: (value: { readonly aborted: boolean }) => void;
+    const closed = new Promise<{ readonly aborted: boolean }>((resolve) => {
+      resolveClosed = resolve;
+    });
+
+    const recorded: RecordedGatewayRequest = {
+      id: requestId,
+      method: req.method ?? 'GET',
+      url: req.url ?? '/',
+      headers,
+      body,
+      authorization: headers.authorization,
+      sessionHeader: headers.session_id,
+      clientRequestId: headers['x-client-request-id'],
+      sessionAffinity: headers['x-session-affinity'],
+      promptCacheKey: typeof body.prompt_cache_key === 'string' ? body.prompt_cache_key : undefined,
+      aborted: false,
+      finishedNormally: false,
+      closed,
+    };
+    requests.push(recorded);
+
+    const abortListeners = new Set<() => void>();
+    const markClosed = () => {
+      if (!recorded.finishedNormally) {
+        recorded.aborted = true;
+        for (const listener of abortListeners) {
+          listener();
+        }
+        abortListeners.clear();
+      }
+      resolveClosed({ aborted: recorded.aborted });
+    };
+
+    req.on('aborted', markClosed);
+    res.on('close', markClosed);
+
+    const ctx: MockGatewayContext = {
+      request: recorded,
+      rawRequest: req,
+      rawResponse: res,
+      isAborted(): boolean {
+        return recorded.aborted || res.destroyed;
+      },
+      wait(ms: number): Promise<boolean> {
+        if (recorded.aborted || res.destroyed) {
+          return Promise.resolve(false);
+        }
+        return new Promise((resolve) => {
+          const onAbort = () => {
+            clearTimeout(timer);
+            resolve(false);
+          };
+          const timer = setTimeout(() => {
+            abortListeners.delete(onAbort);
+            resolve(!recorded.aborted && !res.destroyed);
+          }, ms);
+          abortListeners.add(onAbort);
+        });
+      },
+      sendSseHeaders(): void {
+        if (!res.headersSent) {
+          res.writeHead(200, {
+            'content-type': 'text/event-stream; charset=utf-8',
+            'cache-control': 'no-cache',
+            connection: 'keep-alive',
+          });
+          res.flushHeaders();
+        }
+      },
+      async writeRaw(chunk: string | Buffer): Promise<void> {
+        await writeBuffer(res, chunk);
+      },
+      async sendSseJson(payload, options): Promise<void> {
+        const eol = options?.lineEnding ?? '\n';
+        const prefix = options?.prefixComment ? `: ${options.prefixComment}${eol}` : '';
+        const frame = `${prefix}data: ${JSON.stringify(payload)}${eol}${eol}`;
+        if (options?.splitUtf8Bytes) {
+          const raw = Buffer.from(frame, 'utf8');
+          // Split across odd byte lengths (2 bytes) so 3-byte Chinese UTF-8 codepoints span chunks.
+          for (let offset = 0; offset < raw.length; offset += 2) {
+            if (ctx.isAborted()) {
+              return;
+            }
+            await writeBuffer(res, raw.subarray(offset, offset + 2));
+          }
+          return;
+        }
+        await writeBuffer(res, frame);
+      },
+      async sendDone(lineEnding = '\n'): Promise<void> {
+        if (ctx.isAborted()) {
+          return;
+        }
+        await writeBuffer(res, `data: [DONE]${lineEnding}${lineEnding}`);
+      },
+      async sendTextChunks(chunks, options): Promise<void> {
+        ctx.sendSseHeaders();
+        const model = body.model ?? 'magpie-mock-model';
+        const completionId = `chatcmpl-mock-${requestId}`;
+        const created = Math.floor(Date.now() / 1000);
+        const eol = options?.lineEnding ?? '\n';
+
+        for (let index = 0; index < chunks.length; index += 1) {
+          if (ctx.isAborted()) {
+            return;
+          }
+          if (options?.delayMs && options.delayMs > 0) {
+            const ok = await ctx.wait(options.delayMs);
+            if (!ok) {
+              return;
+            }
+          }
+          const delta: Record<string, unknown> = { content: chunks[index] };
+          if (index === 0) {
+            delta.role = 'assistant';
+          }
+          await ctx.sendSseJson(
+            {
+              id: completionId,
+              object: 'chat.completion.chunk',
+              created,
+              model,
+              choices: [{ index: 0, delta, finish_reason: null }],
+            },
+            {
+              lineEnding: eol,
+              ...(options?.includeKeepAliveComments
+                ? { prefixComment: `keep-alive-${index}` }
+                : {}),
+              ...(options?.splitUtf8Bytes ? { splitUtf8Bytes: true } : {}),
+            }
+          );
+        }
+
+        if (ctx.isAborted()) {
+          return;
+        }
+        await ctx.sendSseJson(
+          {
+            id: completionId,
+            object: 'chat.completion.chunk',
+            created,
+            model,
+            choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+            ...(options?.usage ? { usage: options.usage } : {}),
+          },
+          { lineEnding: eol }
+        );
+        await ctx.sendDone(eol);
+        recorded.finishedNormally = true;
+        res.end();
+      },
+      async sendToolCall(options): Promise<void> {
+        ctx.sendSseHeaders();
+        const model = body.model ?? 'magpie-mock-model';
+        const completionId = `chatcmpl-tool-${requestId}`;
+        const created = Math.floor(Date.now() / 1000);
+
+        const argParts = options.splitArguments
+          ? [
+              options.argumentsJson.slice(0, Math.ceil(options.argumentsJson.length / 2)),
+              options.argumentsJson.slice(Math.ceil(options.argumentsJson.length / 2)),
+            ]
+          : [options.argumentsJson];
+
+        for (let i = 0; i < argParts.length; i += 1) {
+          if (ctx.isAborted()) {
+            return;
+          }
+          if (options.delayMs && options.delayMs > 0) {
+            const ok = await ctx.wait(options.delayMs);
+            if (!ok) {
+              return;
+            }
+          }
+          const toolCallDelta =
+            i === 0
+              ? {
+                  index: 0,
+                  id: options.id,
+                  type: 'function',
+                  function: { name: options.name, arguments: argParts[i] },
+                }
+              : {
+                  index: 0,
+                  function: { arguments: argParts[i] },
+                };
+
+          await ctx.sendSseJson({
+            id: completionId,
+            object: 'chat.completion.chunk',
+            created,
+            model,
+            choices: [
+              {
+                index: 0,
+                delta:
+                  i === 0
+                    ? { role: 'assistant', content: null, tool_calls: [toolCallDelta] }
+                    : { tool_calls: [toolCallDelta] },
+                finish_reason: null,
+              },
+            ],
+          });
+        }
+
+        if (ctx.isAborted()) {
+          return;
+        }
+        await ctx.sendSseJson({
+          id: completionId,
+          object: 'chat.completion.chunk',
+          created,
+          model,
+          choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+        });
+        await ctx.sendDone();
+        recorded.finishedNormally = true;
+        res.end();
+      },
+      sendJsonError(statusCode, message): void {
+        if (!res.headersSent) {
+          res.writeHead(statusCode, { 'content-type': 'application/json; charset=utf-8' });
+        }
+        recorded.finishedNormally = true;
+        res.end(
+          JSON.stringify({
+            error: {
+              message,
+              type: 'mock_gateway_error',
+              code: statusCode,
+            },
+          })
+        );
+      },
+    };
+
+    try {
+      await handler(ctx);
+      if (!res.writableEnded && !res.destroyed) {
+        recorded.finishedNormally = true;
+        res.end();
+      }
+    } catch (error) {
+      if (!res.headersSent) {
+        res.writeHead(500, { 'content-type': 'application/json' });
+      }
+      if (!res.writableEnded && !res.destroyed) {
+        recorded.finishedNormally = true;
+        res.end(
+          JSON.stringify({
+            error: { message: error instanceof Error ? error.message : String(error) },
+          })
+        );
+      }
+    }
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+
+  const address = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${address.port}/v1`;
+
+  return {
+    baseUrl,
+    requests,
+    clearRequests(): void {
+      requests.length = 0;
+    },
+    close(): Promise<void> {
+      return new Promise((resolve, reject) => {
+        server.closeAllConnections();
+        server.close((error) => (error ? reject(error) : resolve()));
+      });
+    },
+  };
+}
