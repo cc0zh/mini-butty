@@ -581,8 +581,9 @@ export class RuntimeSessionImpl implements RuntimeSession {
               ? {
                   onEvent: (event: EngineEvent) => {
                     if (!item.settled && this.#canDeliverEventsFor(active)) {
-                      observer(event);
+                      return observer(event);
                     }
+                    return undefined;
                   },
                 }
               : {}),
@@ -901,8 +902,9 @@ export class RuntimeSessionImpl implements RuntimeSession {
               ? {
                   onEvent: (event: EngineEvent) => {
                     if (this.#canDeliverEventsFor(active)) {
-                      observer(event);
+                      return observer(event);
                     }
+                    return undefined;
                   },
                 }
               : {}),

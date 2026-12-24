@@ -1,6 +1,16 @@
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   createCatalogLookupTool,
   createGlossaryLookupTool,
@@ -12,6 +22,7 @@ import {
   createActionRecorder,
   createBarrier,
   createDeferred,
+  flushAsyncQueues,
   getLastWireUserText,
   getWireToolNames,
   isPiSummarizationRequest,
@@ -888,5 +899,187 @@ describe('[Runtime Contract] Stage 3.1 persistence, credentials, queues, abort, 
     expect(unloadedOmitWs).toBe(true);
     expect(createdOmitWs.isUnloaded).toBe(true);
     expect(outboundRequests).toBe(1);
+  });
+
+  for (const mode of ['message-async-reject', 'compact-async-reject'] as const) {
+    it(`isolates async onEvent rejections under Node --unhandled-rejections=strict for ${mode}`, async () => {
+      const root = createExactTempRoot(`mini-butty-rt-obs-strict-${mode}-`);
+      const dataDir = join(root, 'data');
+      const isolatedHome = join(root, 'home');
+      const isolatedPiDir = join(root, 'pi-agent');
+      const workerPath = join(
+        dirname(fileURLToPath(import.meta.url)),
+        'testing',
+        'observerIsolationWorker.ts'
+      );
+
+      const payload = {
+        mode,
+        dataDir,
+        projectId: `proj-obs-${mode}`,
+        workspace: `/virtual/proj-obs-${mode}`,
+        sessionId: `sess-obs-${mode}`,
+      };
+
+      const outcome = await withTimeout(
+        new Promise<{
+          readonly code: number | null;
+          readonly signal: NodeJS.Signals | null;
+          readonly stdout: string;
+          readonly stderr: string;
+        }>((resolve, reject) => {
+          const child = spawn(
+            process.execPath,
+            [
+              '--unhandled-rejections=strict',
+              '--import',
+              'tsx',
+              workerPath,
+              JSON.stringify(payload),
+            ],
+            {
+              env: {
+                ...process.env,
+                HOME: isolatedHome,
+                USERPROFILE: isolatedHome,
+                PI_CODING_AGENT_DIR: isolatedPiDir,
+              },
+              stdio: ['ignore', 'pipe', 'pipe'],
+            }
+          );
+          let stdout = '';
+          let stderr = '';
+          child.stdout?.on('data', (chunk: Buffer) => {
+            stdout += chunk.toString('utf8');
+          });
+          child.stderr?.on('data', (chunk: Buffer) => {
+            stderr += chunk.toString('utf8');
+          });
+          child.on('error', reject);
+          child.on('exit', (code, signal) => {
+            resolve({ code, signal, stdout, stderr });
+          });
+        }),
+        20_000,
+        `strict unhandledRejection worker (${mode})`
+      );
+
+      expect(outcome.code, `stderr: ${outcome.stderr}`).toBe(0);
+      expect(outcome.signal).toBeNull();
+      const markerLine = outcome.stdout
+        .split(/\r?\n/u)
+        .find((line) => line.startsWith('OBSERVER_WORKER_DONE:'));
+      expect(markerLine).toBeDefined();
+      const parsed = JSON.parse((markerLine ?? '').slice('OBSERVER_WORKER_DONE:'.length)) as Record<
+        string,
+        unknown
+      >;
+      expect(parsed.mode).toBe(mode);
+      expect(parsed.nonBlocking).toBe(true);
+      expect(parsed.reused).toBe(true);
+      if (mode === 'message-async-reject') {
+        expect(Number(parsed.sendRejections)).toBeGreaterThanOrEqual(1);
+        expect(Number(parsed.deliverRejections)).toBeGreaterThanOrEqual(1);
+      } else {
+        expect(parsed.compacted).toBe(true);
+        expect(Number(parsed.compactRejections)).toBeGreaterThanOrEqual(2);
+      }
+    });
+  }
+
+  it('isolates sync throws and async delays in onEvent across send, deliver, and compact without masking real execution failures', async () => {
+    const root = createExactTempRoot('mini-butty-rt-obs-ctrl-');
+    const dataDir = join(root, 'data');
+
+    const server = await startMockMagpieServer(async (ctx) => {
+      if (isPiSummarizationRequest(ctx.request)) {
+        await sendWireText(ctx, 'openai-completions', ['ctrl summary ok']);
+        return;
+      }
+      const userText = getLastWireUserText(ctx, 'openai-completions');
+      await sendWireText(ctx, 'openai-completions', [`ctrl:${userText}`]);
+    });
+    servers.push(server);
+
+    const rt = await createSessionRuntime({ dataDir });
+    runtimes.push(rt);
+
+    const session = await rt.createSession({
+      sessionId: 'sess-obs-ctrl',
+      project: { projectId: 'p-obs-ctrl', workspace: '/virtual/p-obs-ctrl' },
+      magpie: {
+        baseUrl: server.baseUrl,
+        api: 'openai-completions',
+        modelId: 'mock-model',
+        apiKey: 'mock-key',
+      },
+      compaction: { enabled: false, keepRecentTokens: 1, reserveTokens: 1 },
+    });
+
+    // 1. Sync throw on send / deliver / compact
+    const syncSendEvents: string[] = [];
+    const syncSendRes = await session.send('sync-send', {
+      onEvent: (ev) => {
+        syncSendEvents.push(ev.type);
+        throw new Error(`sync-send-boom:${ev.type}`);
+      },
+    });
+    expect(syncSendRes.executed && syncSendRes.text).toBe('ctrl:sync-send');
+    expect(syncSendEvents).toContain('text_delta');
+
+    const syncDeliverEvents: string[] = [];
+    const syncDeliverReceipt = await session.deliver('sync-deliver', {
+      onEvent: (ev) => {
+        syncDeliverEvents.push(ev.type);
+        throw new Error(`sync-deliver-boom:${ev.type}`);
+      },
+    });
+    const syncDeliverRes = await syncDeliverReceipt.result;
+    expect(syncDeliverRes.executed && syncDeliverRes.text).toBe('ctrl:sync-deliver');
+    expect(syncDeliverEvents).toContain('text_delta');
+
+    const syncCompactEvents: string[] = [];
+    const syncCompactRes = await session.compact({
+      onEvent: (ev) => {
+        syncCompactEvents.push(ev.type);
+        throw new Error(`sync-compact-boom:${ev.type}`);
+      },
+    });
+    expect(syncCompactRes.compacted).toBe(true);
+    expect(syncCompactEvents).toEqual(
+      expect.arrayContaining(['compaction_start', 'compaction_end'])
+    );
+
+    // 2. Normal sync + async observer succeeds cleanly
+    const normalEvents: string[] = [];
+    const normalRes = await session.send('normal-obs', {
+      onEvent: async (ev) => {
+        await Promise.resolve();
+        normalEvents.push(ev.type);
+      },
+    });
+    await flushAsyncQueues();
+    expect(normalRes.executed && normalRes.text).toBe('ctrl:normal-obs');
+    expect(normalEvents).toContain('run_end');
+
+    // 3. Real execution failure (WRITE_FAILED) still propagates and is NOT swallowed
+    const idxPath = join(dataDir, 'index.json');
+    const idxBackup = join(dataDir, 'index.json.bak');
+    renameSync(idxPath, idxBackup);
+    mkdirSync(idxPath);
+    try {
+      await expect(
+        session.send('real-write-failure', {
+          onEvent: () => {
+            throw new Error('observer-should-not-mask-real-failure');
+          },
+        })
+      ).rejects.toMatchObject({ code: 'WRITE_FAILED' });
+    } finally {
+      rmSync(idxPath, { recursive: true, force: true });
+      if (existsSync(idxBackup)) {
+        renameSync(idxBackup, idxPath);
+      }
+    }
   });
 });
