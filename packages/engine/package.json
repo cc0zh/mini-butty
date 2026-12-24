@@ -13,6 +13,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "verify:e2e": "tsx src/scripts/verify-e2e.ts",
+    "verify:soak": "node --expose-gc --import tsx src/scripts/verify-soak.ts",
     "verify:live": "tsx src/scripts/verify-live.ts"
   },
   "dependencies": {

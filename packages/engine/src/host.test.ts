@@ -203,7 +203,10 @@ async function sendTextForApi(
   ctx: MockGatewayContext,
   api: MagpieApi,
   chunks: readonly string[],
-  options?: { readonly delayMs?: number }
+  options?: {
+    readonly delayMs?: number;
+    readonly onAfterChunk?: (index: number) => Promise<void> | void;
+  }
 ): Promise<void> {
   if (api === 'openai-responses') {
     await ctx.sendResponsesTextChunks(chunks, options);
@@ -888,7 +891,13 @@ describe('Stage 2.1 Execution Host (tool assembly, policy, redaction, lifecycle)
 
     const server = await startMockMagpieServer(async (ctx) => {
       if (ctx.request.id === 1) {
-        await ctx.sendTextChunks(['慢1/', '慢2/', '慢3'], { delayMs: 120 });
+        await ctx.sendTextChunks(['慢1/', '慢2/', '慢3'], {
+          onAfterChunk: async (index) => {
+            if (index === 0) {
+              await ctx.waitUntilAborted();
+            }
+          },
+        });
         return;
       }
       if (ctx.request.id === 2) {
@@ -1423,7 +1432,13 @@ describe('Stage 2.2 Execution Host (prompt assembly, virtual cwd, transient cont
           return;
         }
         if (rawUser === 'ABORT_TRANSIENT') {
-          await sendTextForApi(ctx, api, ['慢片1', '慢片2', '慢片3'], { delayMs: 120 });
+          await sendTextForApi(ctx, api, ['慢片1', '慢片2', '慢片3'], {
+            onAfterChunk: async (index) => {
+              if (index === 0) {
+                await ctx.waitUntilAborted();
+              }
+            },
+          });
           return;
         }
         if (rawUser === 'MULTI_TOOL_TRANSIENT') {

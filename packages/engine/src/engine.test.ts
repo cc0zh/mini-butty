@@ -12,6 +12,12 @@ import { loadMagpieConfigFromEnv } from './magpie.js';
 import { runLiveVerification } from './scripts/verify-live.js';
 import { createEngineSession } from './session.js';
 import { type MockMagpieServer, startMockMagpieServer } from './testing/mockMagpieServer.js';
+import {
+  createBarrier,
+  createDeferred,
+  flushAsyncQueues,
+  withTimeout,
+} from './testing/syncHelpers.js';
 import { CATALOG_LOOKUP_TOOL_NAME, createCatalogLookupTool } from './tools/catalogLookup.js';
 
 function getLastUserText(
@@ -302,7 +308,13 @@ describe('mini-butty headless engine (real Pi SDK + local HTTP SSE)', () => {
       const promptText = getLastUserText(ctx.request.body.messages ?? []);
       if (promptText.includes('慢流取消')) {
         ctx.sendSseHeaders();
-        await ctx.sendTextChunks(['第一片，', '第二片，', '绝不应到达'], { delayMs: 120 });
+        await ctx.sendTextChunks(['第一片，', '第二片，', '绝不应到达'], {
+          onAfterChunk: async (index) => {
+            if (index === 0) {
+              await ctx.waitUntilAborted();
+            }
+          },
+        });
         return;
       }
       await ctx.sendTextChunks(['取消后复用成功']);
@@ -356,6 +368,10 @@ describe('mini-butty headless engine (real Pi SDK + local HTTP SSE)', () => {
   });
 
   it('AC6: two concurrent sessions keep session IDs, messages, tool results, and cancellation isolated', async () => {
+    const toolPhaseBarrier = createBarrier(2);
+    const cancelPhaseBarrier = createBarrier(2);
+    const aAbortedOnWire = createDeferred<void>();
+
     const server = await startMockMagpieServer(async (ctx) => {
       const sid = ctx.request.sessionHeader ?? 'unknown';
       const messages = ctx.request.body.messages ?? [];
@@ -363,22 +379,37 @@ describe('mini-butty headless engine (real Pi SDK + local HTTP SSE)', () => {
       const toolResult = messages.find((m) => m.role === 'tool');
 
       if (promptText.includes('phase-cancel-a') && sid === 'sess-concurrent-A') {
-        await ctx.sendTextChunks(['A慢流1', 'A慢流2', 'A慢流3'], { delayMs: 120 });
+        await cancelPhaseBarrier.arrive();
+        await ctx.sendTextChunks(['A慢流1', 'A慢流2', 'A慢流3'], {
+          onAfterChunk: async (index) => {
+            if (index === 0) {
+              await ctx.waitUntilAborted();
+              aAbortedOnWire.resolve();
+            }
+          },
+        });
         return;
       }
 
       if (promptText.includes('phase-keep-b') && sid === 'sess-concurrent-B') {
-        await ctx.sendTextChunks(['B稳定1-', 'B稳定2-', 'B完成'], { delayMs: 60 });
+        await cancelPhaseBarrier.arrive();
+        await ctx.sendTextChunks(['B稳定1-', 'B稳定2-', 'B完成'], {
+          onAfterChunk: async (index) => {
+            if (index === 0) {
+              await aAbortedOnWire.promise;
+            }
+          },
+        });
         return;
       }
 
       if (!toolResult) {
+        await toolPhaseBarrier.arrive();
         const targetId = sid === 'sess-concurrent-A' ? 'MB-001' : 'MB-002';
         await ctx.sendToolCall({
           id: `call_${sid}_${targetId}`,
           name: CATALOG_LOOKUP_TOOL_NAME,
           argumentsJson: JSON.stringify({ id: targetId }),
-          delayMs: sid === 'sess-concurrent-A' ? 40 : 15,
         });
         return;
       }
@@ -386,9 +417,7 @@ describe('mini-butty headless engine (real Pi SDK + local HTTP SSE)', () => {
       const parsed = JSON.parse(String(toolResult.content)) as {
         entry?: { id: string; title: string };
       };
-      await ctx.sendTextChunks([`[${sid}]`, `:${parsed.entry?.id}:`, `${parsed.entry?.title}`], {
-        delayMs: sid === 'sess-concurrent-A' ? 20 : 35,
-      });
+      await ctx.sendTextChunks([`[${sid}]`, `:${parsed.entry?.id}:`, `${parsed.entry?.title}`]);
     });
     servers.push(server);
 
@@ -736,14 +765,21 @@ describe('verify:live judgment (local request-level verification)', () => {
     expect(errRes.report.liveGatewayVerified).toBe(false);
     expect(errRes.report.toolCheck?.skipped).toBe(true);
 
+    const slowChunkSent = createDeferred<void>();
     const slowServer = await startMockMagpieServer(async (ctx) => {
-      await ctx.sendTextChunks(['慢', '流', '中'], { delayMs: 120 });
+      await ctx.sendTextChunks(['慢', '流', '中'], {
+        onAfterChunk: async (index) => {
+          if (index === 0) {
+            slowChunkSent.resolve();
+            await ctx.waitUntilAborted();
+          }
+        },
+      });
     });
     servers.push(slowServer);
 
     const ac = new AbortController();
-    setTimeout(() => ac.abort(), 50);
-    const abortRes = await runLiveVerification({
+    const abortRunPromise = runLiveVerification({
       env: {
         MAGPIE_BASE_URL: slowServer.baseUrl,
         MAGPIE_MODEL: 'mock-live',
@@ -751,6 +787,9 @@ describe('verify:live judgment (local request-level verification)', () => {
       },
       signal: ac.signal,
     });
+    await withTimeout(slowChunkSent.promise, 5_000, 'slowServer first chunk');
+    ac.abort();
+    const abortRes = await abortRunPromise;
     expect(abortRes.exitCode).toBe(1);
     expect(abortRes.report.status).toBe('ABORTED');
     expect(abortRes.report.liveGatewayVerified).toBe(false);
@@ -872,7 +911,13 @@ describe('openai-responses protocol (real Pi SDK + local HTTP SSE)', () => {
         return;
       }
       if (userText === 'slow-abort') {
-        await ctx.sendResponsesTextChunks(['片1-', '片2-', '片3'], { delayMs: 120 });
+        await ctx.sendResponsesTextChunks(['片1-', '片2-', '片3'], {
+          onAfterChunk: async (index) => {
+            if (index === 0) {
+              await ctx.waitUntilAborted();
+            }
+          },
+        });
         return;
       }
       if (userText === 'run-tool') {
@@ -983,6 +1028,10 @@ describe('openai-responses protocol (real Pi SDK + local HTTP SSE)', () => {
   });
 
   it('isolates two concurrent openai-responses sessions (session-id, keys, routing headers, tool call_id, independent abort)', async () => {
+    const toolPhaseBarrier = createBarrier(2);
+    const cancelPhaseBarrier = createBarrier(2);
+    const aAbortedOnWire = createDeferred<void>();
+
     const server = await startMockMagpieServer(async (ctx) => {
       const sid = ctx.request.headers['session-id'] ?? 'missing';
       const items = ctx.request.body.input ?? [];
@@ -990,21 +1039,36 @@ describe('openai-responses protocol (real Pi SDK + local HTTP SSE)', () => {
       const fnOutput = items.find((item) => item.type === 'function_call_output');
 
       if (userText === 'cancel-a' && sid === 'resp-conc-A') {
-        await ctx.sendResponsesTextChunks(['A1', 'A2', 'A3'], { delayMs: 120 });
+        await cancelPhaseBarrier.arrive();
+        await ctx.sendResponsesTextChunks(['A1', 'A2', 'A3'], {
+          onAfterChunk: async (index) => {
+            if (index === 0) {
+              await ctx.waitUntilAborted();
+              aAbortedOnWire.resolve();
+            }
+          },
+        });
         return;
       }
       if (userText === 'keep-b' && sid === 'resp-conc-B') {
-        await ctx.sendResponsesTextChunks(['B稳1-', 'B稳2'], { delayMs: 55 });
+        await cancelPhaseBarrier.arrive();
+        await ctx.sendResponsesTextChunks(['B稳1-', 'B稳2'], {
+          onAfterChunk: async (index) => {
+            if (index === 0) {
+              await aAbortedOnWire.promise;
+            }
+          },
+        });
         return;
       }
       if (!fnOutput) {
+        await toolPhaseBarrier.arrive();
         const targetId = sid === 'resp-conc-A' ? 'MB-001' : 'MB-002';
         await ctx.sendResponsesToolCall({
           callId: `call_${sid}_${targetId}`,
           itemId: `fc_${sid}`,
           name: CATALOG_LOOKUP_TOOL_NAME,
           argumentsJson: JSON.stringify({ id: targetId }),
-          delayMs: sid === 'resp-conc-A' ? 35 : 15,
         });
         return;
       }
@@ -1165,10 +1229,19 @@ describe('session resilience and controlled error edges', () => {
   });
 
   it('isolates onEvent throws on run_start or pre-aborted events and releases activeRun cleanly while still blocking real in-flight reentry', async () => {
+    const slowArrived = createDeferred<void>();
+    const releaseSlow = createDeferred<void>();
     const server = await startMockMagpieServer(async (ctx) => {
       const promptText = getLastUserText(ctx.request.body.messages ?? []);
       if (promptText === 'slow') {
-        await ctx.sendTextChunks(['慢1', '慢2'], { delayMs: 70 });
+        await ctx.sendTextChunks(['慢1', '慢2'], {
+          onAfterChunk: async (index) => {
+            if (index === 0) {
+              slowArrived.resolve();
+              await releaseSlow.promise;
+            }
+          },
+        });
         return;
       }
       await ctx.sendTextChunks(['恢复可用']);
@@ -1221,7 +1294,9 @@ describe('session resilience and controlled error edges', () => {
       expect(ok.text).toBe('恢复可用');
 
       const inFlight = session.prompt('slow');
+      await withTimeout(slowArrived.promise, 5_000, 'slow request arrival');
       await expect(session.prompt('reenter')).rejects.toThrow(/active run/i);
+      releaseSlow.resolve();
       const finished = await inFlight;
       expect(finished.outcome).toBe('completed');
       expect(finished.text).toBe('慢1慢2');
@@ -1366,8 +1441,8 @@ describe('session resilience and controlled error edges', () => {
         return;
       }
       if (promptText === 'timeout-stall') {
-        ctx.sendSseHeaders();
-        await ctx.wait(400);
+        // Stall before sending response headers so Pi SDK's header timeoutMs (120ms) truly fires.
+        await ctx.waitUntilAborted(5_000);
         return;
       }
       if (promptText === 'unknown-tool') {
@@ -1428,6 +1503,7 @@ describe('session resilience and controlled error edges', () => {
       const timedOut = await chatSession.prompt('timeout-stall');
       expect(timedOut.outcome).toBe('failed');
       expect(timedOut.settled).toBe(true);
+      expect(timedOut.errorMessage).toMatch(/timed out/i);
 
       const unknownTool = await chatSession.prompt('unknown-tool');
       expect(unknownTool.outcome).toBe('completed');
@@ -1471,7 +1547,11 @@ describe('Stage 1.2 session stability regressions', () => {
         const text = getLastResponsesUserText(items);
         if (text === 'slow-dispose') {
           await ctx.sendResponsesTextChunks(['响应首片-', '响应二片-', '不应到达'], {
-            delayMs: 120,
+            onAfterChunk: async (index) => {
+              if (index === 0) {
+                await ctx.waitUntilAborted();
+              }
+            },
           });
           return;
         }
@@ -1481,7 +1561,13 @@ describe('Stage 1.2 session stability regressions', () => {
 
       const text = getLastUserText(ctx.request.body.messages ?? []);
       if (text === 'slow-dispose') {
-        await ctx.sendTextChunks(['首片-', '二片-', '不应到达'], { delayMs: 120 });
+        await ctx.sendTextChunks(['首片-', '二片-', '不应到达'], {
+          onAfterChunk: async (index) => {
+            if (index === 0) {
+              await ctx.waitUntilAborted();
+            }
+          },
+        });
         return;
       }
       await ctx.sendTextChunks(['正常完成']);
@@ -1580,11 +1666,19 @@ describe('Stage 1.2 session stability regressions', () => {
     };
     process.on('unhandledRejection', onUnhandled);
 
+    const slowSettledArrived = createDeferred<void>();
     const server = await startMockMagpieServer(async (ctx) => {
       const messages = ctx.request.body.messages ?? [];
       const userText = getLastUserText(messages);
       if (userText === 'slow-settled-throw') {
-        await ctx.sendTextChunks(['慢1', '慢2'], { delayMs: 80 });
+        await ctx.sendTextChunks(['慢1', '慢2'], {
+          onAfterChunk: async (index) => {
+            if (index === 0) {
+              slowSettledArrived.resolve();
+              await ctx.waitUntilAborted();
+            }
+          },
+        });
         return;
       }
       await ctx.sendTextChunks(['段1', '段2']);
@@ -1621,12 +1715,8 @@ describe('Stage 1.2 session stability regressions', () => {
           }
         },
       });
-      await new Promise((r) => setTimeout(r, 30));
-      const abortWithTimeout = Promise.race([
-        session.abort().then(() => 'aborted-ok'),
-        new Promise<string>((r) => setTimeout(() => r('deadlock-timeout'), 1500)),
-      ]);
-      expect(await abortWithTimeout).toBe('aborted-ok');
+      await withTimeout(slowSettledArrived.promise, 5_000, 'slow-settled-throw chunk 0');
+      await withTimeout(session.abort(), 1_500, 'session.abort() without deadlock');
       const slowRes = await slowPromise;
       expect(slowRes.outcome).toBe('aborted');
       expect(slowRes.settled).toBe(true);
@@ -1666,8 +1756,8 @@ describe('Stage 1.2 session stability regressions', () => {
       expect(asyncRejectRes.outcome).toBe('completed');
       expect(asyncRejectRes.text).toBe('段1段2');
 
-      // Allow any microtasks/timers to flush and verify zero unhandledRejection
-      await new Promise((r) => setTimeout(r, 40));
+      // Flush async queues deterministically and verify zero unhandledRejection
+      await flushAsyncQueues();
       expect(unhandled).toEqual([]);
     } finally {
       process.off('unhandledRejection', onUnhandled);

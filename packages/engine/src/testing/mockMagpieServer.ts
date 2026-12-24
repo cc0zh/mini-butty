@@ -83,6 +83,10 @@ export interface TextStreamOptions {
   readonly usage?: MockGatewayUsage;
   /** Optional terminal finish reason (`'stop'` default, or `'length'` to simulate truncation). */
   readonly finishReason?: 'stop' | 'length';
+  /** Optional deterministic hook invoked right before writing chunk `index`. */
+  readonly onBeforeChunk?: (index: number) => Promise<void> | void;
+  /** Optional deterministic hook invoked right after writing chunk `index`. */
+  readonly onAfterChunk?: (index: number) => Promise<void> | void;
 }
 
 export interface ToolCallStreamOptions {
@@ -92,6 +96,8 @@ export interface ToolCallStreamOptions {
   readonly splitArguments?: boolean;
   readonly delayMs?: number;
   readonly usage?: MockGatewayUsage;
+  readonly onBeforePart?: (index: number) => Promise<void> | void;
+  readonly onAfterPart?: (index: number) => Promise<void> | void;
 }
 
 export interface ResponsesToolCallStreamOptions {
@@ -102,6 +108,8 @@ export interface ResponsesToolCallStreamOptions {
   readonly splitArguments?: boolean;
   readonly delayMs?: number;
   readonly usage?: MockGatewayUsage;
+  readonly onBeforePart?: (index: number) => Promise<void> | void;
+  readonly onAfterPart?: (index: number) => Promise<void> | void;
 }
 
 export interface MockGatewayContext {
@@ -110,6 +118,11 @@ export interface MockGatewayContext {
   readonly rawResponse: ServerResponse;
   isAborted(): boolean;
   wait(ms: number): Promise<boolean>;
+  /**
+   * Waits until the client aborts/closes this HTTP request, or until `maxWaitMs` elapses.
+   * Returns `true` if aborted, `false` if the anti-hang timeout expired first.
+   */
+  waitUntilAborted(maxWaitMs?: number): Promise<boolean>;
   sendSseHeaders(): void;
   writeRaw(chunk: string | Buffer): Promise<void>;
   sendSseJson(
@@ -308,6 +321,24 @@ export async function startMockMagpieServer(
             abortListeners.delete(onAbort);
             resolve(!recorded.aborted && !res.destroyed);
           }, ms);
+          timer.unref();
+          abortListeners.add(onAbort);
+        });
+      },
+      waitUntilAborted(maxWaitMs = 10_000): Promise<boolean> {
+        if (recorded.aborted || res.destroyed) {
+          return Promise.resolve(true);
+        }
+        return new Promise((resolve) => {
+          const onAbort = () => {
+            clearTimeout(timer);
+            resolve(true);
+          };
+          const timer = setTimeout(() => {
+            abortListeners.delete(onAbort);
+            resolve(recorded.aborted || res.destroyed);
+          }, maxWaitMs);
+          timer.unref();
           abortListeners.add(onAbort);
         });
       },
@@ -359,6 +390,12 @@ export async function startMockMagpieServer(
           if (ctx.isAborted()) {
             return;
           }
+          if (options?.onBeforeChunk) {
+            await options.onBeforeChunk(index);
+            if (ctx.isAborted()) {
+              return;
+            }
+          }
           if (options?.delayMs && options.delayMs > 0) {
             const ok = await ctx.wait(options.delayMs);
             if (!ok) {
@@ -385,6 +422,9 @@ export async function startMockMagpieServer(
               ...(options?.splitUtf8Bytes ? { splitUtf8Bytes: true } : {}),
             }
           );
+          if (options?.onAfterChunk) {
+            await options.onAfterChunk(index);
+          }
         }
 
         if (ctx.isAborted()) {
@@ -422,6 +462,12 @@ export async function startMockMagpieServer(
           if (ctx.isAborted()) {
             return;
           }
+          if (options.onBeforePart) {
+            await options.onBeforePart(i);
+            if (ctx.isAborted()) {
+              return;
+            }
+          }
           if (options.delayMs && options.delayMs > 0) {
             const ok = await ctx.wait(options.delayMs);
             if (!ok) {
@@ -457,6 +503,9 @@ export async function startMockMagpieServer(
               },
             ],
           });
+          if (options.onAfterPart) {
+            await options.onAfterPart(i);
+          }
         }
 
         if (ctx.isAborted()) {
@@ -508,6 +557,12 @@ export async function startMockMagpieServer(
             if (ctx.isAborted()) {
               return;
             }
+            if (options?.onBeforeChunk) {
+              await options.onBeforeChunk(index);
+              if (ctx.isAborted()) {
+                return;
+              }
+            }
             if (options?.delayMs && options.delayMs > 0) {
               const ok = await ctx.wait(options.delayMs);
               if (!ok) {
@@ -531,6 +586,9 @@ export async function startMockMagpieServer(
                 ...(options?.splitUtf8Bytes ? { splitUtf8Bytes: true } : {}),
               }
             );
+            if (options?.onAfterChunk) {
+              await options.onAfterChunk(index);
+            }
           }
 
           if (ctx.isAborted()) {
@@ -608,9 +666,16 @@ export async function startMockMagpieServer(
             ]
           : [options.argumentsJson];
 
-        for (const part of argParts) {
+        for (let i = 0; i < argParts.length; i += 1) {
+          const part = argParts[i];
           if (ctx.isAborted()) {
             return;
+          }
+          if (options.onBeforePart) {
+            await options.onBeforePart(i);
+            if (ctx.isAborted()) {
+              return;
+            }
           }
           if (options.delayMs && options.delayMs > 0) {
             const ok = await ctx.wait(options.delayMs);
@@ -627,6 +692,9 @@ export async function startMockMagpieServer(
             },
             { event: 'response.function_call_arguments.delta' }
           );
+          if (options.onAfterPart) {
+            await options.onAfterPart(i);
+          }
         }
 
         if (ctx.isAborted()) {

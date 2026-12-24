@@ -135,3 +135,4 @@ try {
 - **`transientContext` 与撤权保护**：`transientContext` 永不进入历史或摘要、不跨轮残留；同轮工具回填及 split-turn 压缩后仍绑定当次输入（位于 `compactionSummary` 之后、保留工具调用/结果之前，绝不落在最后 `toolResult` 后冒充新用户消息）。已撤工具在压缩后不复活。
 - **`getMessages()` 语义**：返回当前活跃会话投影视图（压缩后包含 `compactionSummary` 及保留片段，不包含已被摘要替代的更早消息）。
 - **明确局限**：脱敏仅针对结构化工具参数、错误清洗及已知敏感参数值，**不承诺清理任意自由文本中的未标记敏感信息**；不提供压缩策略框架、独立分词器、后台预压缩、微压缩或会话持久化。
+- **测试边界与稳定性验证**：新增对外契约回归集中在 [contractInterleaving.test.ts](../contractInterleaving.test.ts)（覆盖 `prompt`/`compact` 重入、溢出与分段摘要中途 `abort`/`dispose` 抗迟到响应、异步授权故障与多会话并发隔离、摘要脱敏正负对照与公开封装断言），模块边界单测集中在 [moduleBoundaries.test.ts](../moduleBoundaries.test.ts)，长程稳定性通过独立的 `pnpm verify:soak`（[verify-soak.ts](../scripts/verify-soak.ts)）离线验证。

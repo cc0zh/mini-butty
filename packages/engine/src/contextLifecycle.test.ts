@@ -21,6 +21,7 @@ import {
   type RecordedGatewayRequest,
   startMockMagpieServer,
 } from './testing/mockMagpieServer.js';
+import { createDeferred, withTimeout } from './testing/syncHelpers.js';
 
 const servers: MockMagpieServer[] = [];
 
@@ -1084,6 +1085,7 @@ describe('Stage 2.3 Step 2: Safe native compaction, redaction, overflow recovery
   it('rejects compaction fail-closed on guard error, HTTP 500, length truncation, abort, and mid-compaction dispose without committing corrupted summary', async () => {
     const SECRET_IN_ERR = 'SYNTH_ERR_LEAK_GUARD_999';
     let summaryMode: 'length' | 'http500' | 'slow_abort' | 'ok' = 'length';
+    let onSlowSummaryStarted: (() => void) | undefined;
 
     const server = await startMockMagpieServer(async (ctx) => {
       if (isSummarizationRequest(ctx.request)) {
@@ -1096,7 +1098,14 @@ describe('Stage 2.3 Step 2: Safe native compaction, redaction, overflow recovery
           return;
         }
         if (summaryMode === 'slow_abort') {
-          await ctx.sendTextChunks(['slow-1', 'slow-2', 'slow-3'], { delayMs: 120 });
+          await ctx.sendTextChunks(['slow-1', 'slow-2', 'slow-3'], {
+            onAfterChunk: async (index) => {
+              if (index === 0) {
+                onSlowSummaryStarted?.();
+                await ctx.waitUntilAborted();
+              }
+            },
+          });
           return;
         }
         await ctx.sendTextChunks(['## Goal\nClean summary after recovery.']);
@@ -1172,10 +1181,13 @@ describe('Stage 2.3 Step 2: Safe native compaction, redaction, overflow recovery
 
       // 3. Mid-flight abort of manual compaction -> aborts HTTP socket, does NOT commit, session remains reusable!
       summaryMode = 'slow_abort';
+      const abortSummaryStarted = createDeferred<void>();
+      onSlowSummaryStarted = () => abortSummaryStarted.resolve();
       const beforeAbortIdx = server.requests.length;
       const ac = new AbortController();
       const abortPromise = host.compact({ signal: ac.signal });
-      setTimeout(() => ac.abort(), 45);
+      await withTimeout(abortSummaryStarted.promise, 5_000, 'manual compaction request arrival');
+      ac.abort();
       const abortRes = await abortPromise;
       expect(abortRes.outcome).toBe('aborted');
       expect(abortRes.settled).toBe(true);
@@ -1218,8 +1230,10 @@ describe('Stage 2.3 Step 2: Safe native compaction, redaction, overflow recovery
     await hostDispose.prompt(`turn-a ${'X'.repeat(500)}`);
     await hostDispose.prompt(`turn-b ${'Y'.repeat(500)}`);
     summaryMode = 'slow_abort';
+    const disposeSummaryStarted = createDeferred<void>();
+    onSlowSummaryStarted = () => disposeSummaryStarted.resolve();
     const compactInFlight = hostDispose.compact();
-    await new Promise((r) => setTimeout(r, 40));
+    await withTimeout(disposeSummaryStarted.promise, 5_000, 'dispose-mid-compact request arrival');
     const disposeResult = await hostDispose.dispose();
     const settledCompact = await compactInFlight;
     expect(disposeResult.cleanupErrors).toEqual([]);

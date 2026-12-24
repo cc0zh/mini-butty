@@ -26,7 +26,9 @@ packages/engine/src/
   tools/catalogLookup.ts     无副作用、确定性的内存只读目录查询工具
   tools/glossaryLookup.ts    第二个无副作用合成只读工具（验证无需改动 session.ts 即可接入）
   testing/mockMagpieServer.ts 本地 HTTP/1.1 SSE 模拟网关（离线全链路验证，不 mock SDK）
+  testing/syncHelpers.ts     确定性同步原语（Deferred / Barrier / ActionRecorder / 防挂起超时）
   scripts/verify-e2e.ts      独立端到端验证与 SDK 导入/发现成本观测入口
+  scripts/verify-soak.ts     独立离线长程稳定性验证（数百轮对话、多次压缩、并发与生命周期残留趋势）
   scripts/verify-live.ts     有条件的最小真实 Magpie 网关验证入口
 ```
 
@@ -67,8 +69,9 @@ try {
 pnpm install --frozen-lockfile  # 按锁文件安装依赖
 pnpm typecheck                  # TypeScript strict 类型检查
 pnpm check                      # Biome 格式与 lint 检查
-pnpm test                       # Vitest 单元测试 + 本地 HTTP SSE 真实 SDK 全链路测试（含显式路由头与 verify:live 判定测试）
+pnpm test                       # Vitest 快速回归套件（对外契约/HTTP 行为测试 + 模块内部边界单测）
 pnpm verify:e2e                 # 独立离线端到端样例（纯内存无宿主扫描、边界输入、中文分片、工具回填、取消复用、并发隔离、显式路由头）
+pnpm verify:soak                # 独立离线长程稳定性验证（数百轮合成对话、多次真实 SDK 压缩、并发隔离与创建/取消/销毁资源趋势；不拖慢默认 test）
 pnpm verify:live                # 有条件的最小真实 Magpie 网关验证（退出码：0=PASS，1=FAIL/FAILED/ABORTED，2=未配置）
 ```
 
@@ -143,6 +146,19 @@ pnpm verify:live
 详细职责、默认值、统计口径与局限见 [packages/engine/src/host/README.md](packages/engine/src/host/README.md)。
 
 > `getMessages()` 返回的是**当前活跃会话视图**（压缩后由 Pi 会话投影生成，包含 `compactionSummary` 与保留片段，不含已被摘要替换的更早原始消息）。
+
+## 测试分层与离线长程稳定性说明
+
+为兼顾重构自由度与回归防护，测试按所保护行为分为两层（通过分组与命名区分，不引入重型外部依赖）：
+
+1. **对外契约 / HTTP 行为测试（`[Contract / HTTP Behavior]`）**：仅从 `@mini-butty/engine` 公开入口与本机回环 HTTP SSE 模拟网关观察对外承诺（如撤权后移除声明、拒绝零执行、`tool_call_id`/`call_id` 配对、单终态、取消与销毁不复活、显式重试次数上限、摘要正负对照脱敏、并发隔离与公开封装边界），**纯内部重构必须保持通过**；避免绑定 Pi 私有字段/方法、完整 JSON 快照、随机 ID 具体值或无契约依据的内部调用顺序，且用请求到达/事件门控替代固定等待猜时序。
+2. **模块内部单测（`[Module Unit]`）**：聚焦单模块纯算法与输入/格式边界（如 `promptAssembly`、`toolOutput`、`inputCache`、`magpie`、`resolveEffectiveCompactionSettings`、`HeadlessResourceLoader`），随模块职责拆分同步调整，不做跨层 mock。
+
+### 独立离线长跑（`pnpm verify:soak`）
+
+- 单独执行 `pnpm verify:soak`（内部启用 `node --expose-gc` 与进程级隔离环境变量，不拖慢 `pnpm test`，不访问真实网关或宿主配置）。
+- 默认运行 3 个阶段：240 轮单会话长对话（覆盖阈值/溢出/手动压缩、超限输出裁剪、撤权持续、脱敏与 `transientContext` 隔离）+ 4 会话 × 20 轮双协议并发 + 40 轮创建/正常完成/中途取消/中途销毁生命周期循环（可通过 `SOAK_LONG_TURNS`、`SOAK_CONCURRENT_SESSIONS`、`SOAK_CONCURRENT_TURNS`、`SOAK_LIFECYCLE_BATCHES`、`SOAK_LIFECYCLE_BATCH_SIZE` 调整规模）。
+- 报告严格区分**活跃历史增长（Phase 1 存活会话内 `SessionManager` 历史树留存，而活跃投影视图经压缩收敛）**与**销毁后残留趋势（Phase 3 多批次 `dispose()` 后采样）**，**绝不将单点内存读数作为泄漏证明**。
 
 ## 范围与已知限制
 

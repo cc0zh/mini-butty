@@ -33,6 +33,7 @@ async function main(): Promise<void> {
     REDACTED_VALUE,
   } = await import('../index.js');
   const { startMockMagpieServer } = await import('../testing/mockMagpieServer.js');
+  const { createBarrier, createDeferred } = await import('../testing/syncHelpers.js');
 
   // 2. Verify pure in-memory HeadlessResourceLoader performs zero host discovery.
   // Intentionally never instantiate DefaultResourceLoader here so host skills,
@@ -60,6 +61,8 @@ async function main(): Promise<void> {
   });
 
   const results: ScenarioResult[] = [];
+  const concCancelBarrier = createBarrier(2);
+  const concAAborted = createDeferred<void>();
   const server = await startMockMagpieServer(async (ctx) => {
     const sid =
       ctx.request.sessionHeader ?? ctx.request.headers['x-explicit-session-route'] ?? 'missing';
@@ -104,7 +107,11 @@ async function main(): Promise<void> {
 
       if (userText.startsWith('__SLOW_CANCEL__')) {
         await ctx.sendResponsesTextChunks(['响应慢片1|', '响应慢片2|', '响应慢片3'], {
-          delayMs: 120,
+          onAfterChunk: async (index) => {
+            if (index === 0) {
+              await ctx.waitUntilAborted();
+            }
+          },
         });
         return;
       }
@@ -175,7 +182,20 @@ async function main(): Promise<void> {
     }
 
     if (userText.startsWith('__SLOW_CANCEL__')) {
-      await ctx.sendTextChunks(['慢流片1|', '慢流片2|', '慢流片3'], { delayMs: 120 });
+      const isConcA = sid === 'e2e-conc-A';
+      if (isConcA) {
+        await concCancelBarrier.arrive();
+      }
+      await ctx.sendTextChunks(['慢流片1|', '慢流片2|', '慢流片3'], {
+        onAfterChunk: async (index) => {
+          if (index === 0) {
+            await ctx.waitUntilAborted();
+            if (isConcA) {
+              concAAborted.resolve();
+            }
+          }
+        },
+      });
       return;
     }
 
@@ -208,9 +228,14 @@ async function main(): Promise<void> {
     }
 
     if (userText.startsWith('__CONC_KEEP__')) {
+      await concCancelBarrier.arrive();
       await ctx.sendTextChunks(['并发B-1/', '并发B-2/', '并发B-完成'], {
-        delayMs: 55,
         splitUtf8Bytes: true,
+        onAfterChunk: async (index) => {
+          if (index === 0) {
+            await concAAborted.promise;
+          }
+        },
       });
       return;
     }
