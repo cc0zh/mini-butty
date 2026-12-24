@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { performance } from 'node:perf_hooks';
+import { Type } from 'typebox';
 
 interface ScenarioResult {
   readonly name: string;
@@ -29,6 +30,7 @@ async function main(): Promise<void> {
     formatInputCacheHitRate,
     GLOSSARY_LOOKUP_TOOL_NAME,
     HeadlessResourceLoader,
+    REDACTED_VALUE,
   } = await import('../index.js');
   const { startMockMagpieServer } = await import('../testing/mockMagpieServer.js');
 
@@ -61,6 +63,22 @@ async function main(): Promise<void> {
   const server = await startMockMagpieServer(async (ctx) => {
     const sid =
       ctx.request.sessionHeader ?? ctx.request.headers['x-explicit-session-route'] ?? 'missing';
+    const rawBodyText = JSON.stringify(ctx.request.body);
+
+    if (rawBodyText.includes('You are a context summarization assistant')) {
+      const summaryText =
+        '## Goal\nE2E Stage 2.3 checkpoint summary.\n## Progress\n### Done\n- [x] compacted';
+      if (ctx.request.url === '/v1/responses') {
+        await ctx.sendResponsesTextChunks([summaryText], {
+          usage: { prompt_tokens: 90, completion_tokens: 20, total_tokens: 110, cached_tokens: 0 },
+        });
+        return;
+      }
+      await ctx.sendTextChunks([summaryText], {
+        usage: { prompt_tokens: 90, completion_tokens: 20, total_tokens: 110, cached_tokens: 0 },
+      });
+      return;
+    }
 
     if (ctx.request.url === '/v1/responses') {
       const items = ctx.request.body.input ?? [];
@@ -204,6 +222,35 @@ async function main(): Promise<void> {
           completion_tokens: 10,
           total_tokens: 210,
           cached_tokens: 150,
+        },
+      });
+      return;
+    }
+
+    if (userText.startsWith('__HOST_23__')) {
+      if (!toolResult) {
+        await ctx.sendToolCall({
+          id: `call_e2e_23_${ctx.request.id}`,
+          name: 'e2e_big_tool',
+          argumentsJson: JSON.stringify({
+            label: 'E2E_OBS_23',
+            apiKey: 'E2E_SECRET_23_NEVER_LEAK',
+          }),
+          usage: {
+            prompt_tokens: 900,
+            completion_tokens: 100,
+            total_tokens: 1000,
+            cached_tokens: 720,
+          },
+        });
+        return;
+      }
+      await ctx.sendTextChunks([`宿主2.3[${sid}]`], {
+        usage: {
+          prompt_tokens: 3100,
+          completion_tokens: 100,
+          total_tokens: 3200,
+          cached_tokens: 2480,
         },
       });
       return;
@@ -520,6 +567,104 @@ async function main(): Promise<void> {
       });
     } finally {
       await host22.dispose();
+    }
+
+    // Scenario H: Stage 2.3 Execution Host (small-window output limit, getContextUsage, safe threshold compaction + summary redaction)
+    const before23Idx = server.requests.length;
+    const host23 = await createExecutionHostSession({
+      sessionId: 'e2e-host-23',
+      magpie: {
+        baseUrl: server.baseUrl,
+        modelId: 'magpie-e2e-23',
+        apiKey: 'e2e-key-23',
+        contextWindow: 4096,
+      },
+      tools: [
+        {
+          tool: {
+            name: 'e2e_big_tool',
+            label: 'E2E Big Tool',
+            description: 'Emits oversized Chinese+emoji output to verify Stage 2.3 limits',
+            parameters: Type.Object({ label: Type.String(), apiKey: Type.String() }),
+            async execute() {
+              return {
+                content: [
+                  { type: 'text', text: `头部中文🚀_${'中'.repeat(8_000)}` },
+                  { type: 'text', text: `${'🎉'.repeat(5_000)}_尾部验证` },
+                ],
+                details: {},
+              };
+            },
+          },
+          observableArgs: ['label'],
+        },
+      ],
+      policy: { allowedTools: ['e2e_big_tool'] },
+      compaction: { enabled: true, reserveTokens: 1024, keepRecentTokens: 120 },
+    });
+    try {
+      assert.equal(host23.getContextUsage().source, 'unknown');
+      await host23.prompt(`warmup-23-${'A'.repeat(700)}`);
+      const r23 = await host23.prompt(`__HOST_23__ ${'B'.repeat(500)}`, {
+        transientContext: 'E2E_23_TRANSIENT_NEVER_IN_SUMMARY',
+      });
+      assert.equal(r23.outcome, 'completed');
+      assert.equal(r23.settled, true);
+      // Small-window (4096) adapted tool output cap <= 4096 bytes with intact UTF-8 / surrogate pairs
+      const toolOut = r23.toolCalls[0]?.resultText ?? '';
+      assert.ok(Buffer.byteLength(toolOut, 'utf8') <= 4096);
+      assert.ok(toolOut.startsWith('头部中文🚀_'));
+      assert.ok(toolOut.endsWith('_尾部验证'));
+      assert.ok(!toolOut.includes('\uFFFD'));
+      assert.ok(toolOut.includes('not saved to disk'));
+      assert.equal(
+        (r23.toolCalls[0]?.args as Record<string, unknown> | undefined)?.apiKey,
+        REDACTED_VALUE
+      );
+
+      // Threshold auto-compaction succeeded with separate usage and unpolluted inputCache
+      const sumReqs23 = server.requests
+        .slice(before23Idx)
+        .filter((r) =>
+          JSON.stringify(r.body).includes('You are a context summarization assistant')
+        );
+      assert.ok(sumReqs23.length >= 1);
+      assert.equal(r23.compactions?.length, 1);
+      assert.equal(r23.compactions?.[0]?.reason, 'threshold');
+      assert.equal(r23.compactions?.[0]?.outcome, 'completed');
+      assert.equal(r23.compactionUsage?.totalTokens, sumReqs23.length * 110);
+      assert.equal(r23.usage?.totalTokens, 4200);
+      assert.equal(r23.inputCache?.status, 'measured');
+      assert.equal(r23.inputCache?.totalInputTokens, 4000);
+      assert.equal(r23.inputCache?.cacheReadTokens, 3200);
+      assert.equal(r23.inputCache?.hitRate, 0.8);
+      assert.equal(host23.getContextUsage().source, 'unknown');
+      assert.equal(
+        host23.getContextUsage().cumulativeUsage.compactionTotalTokens,
+        sumReqs23.length * 110
+      );
+
+      // Verify summarization requests had redacted secret, preserved observable arg, and excluded transientContext
+      let sawObservableArg = false;
+      for (const req of sumReqs23) {
+        const text = JSON.stringify(req.body);
+        assert.ok(!text.includes('E2E_SECRET_23_NEVER_LEAK'));
+        assert.ok(!text.includes('E2E_23_TRANSIENT_NEVER_IN_SUMMARY'));
+        if (text.includes('E2E_OBS_23')) {
+          sawObservableArg = true;
+        }
+      }
+      assert.ok(sawObservableArg);
+      assert.ok(host23.getMessages().some((m) => m.role === 'compactionSummary'));
+
+      results.push({
+        name: 'stage_2_3_output_limit_budget_safe_compaction',
+        passed: true,
+        detail:
+          '4096B small-window Chinese+emoji output cap + threshold compaction + summary redaction + separate usage + unpolluted inputCache passed',
+      });
+    } finally {
+      await host23.dispose();
     }
 
     const summary = {

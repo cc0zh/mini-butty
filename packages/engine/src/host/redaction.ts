@@ -1,12 +1,22 @@
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
+import type { CompactionResult, SessionEntry } from '@earendil-works/pi-coding-agent';
 import { cloneRunInputCacheStats, cloneTurnInputCacheStats } from '../inputCache.js';
-import type { EngineEvent, EngineRunResult, ObservedToolCall } from '../types.js';
+import type { PiCompactionPreparation } from '../session.js';
+import type {
+  CompactionSummaryRecord,
+  EngineCompactResult,
+  EngineEvent,
+  EngineRunResult,
+  ObservedToolCall,
+} from '../types.js';
 import type { HostRedactionOptions, ToolArgRedactionMode } from './types.js';
 
 export const REDACTED_VALUE = '[REDACTED]';
 export const REDACTED_ERROR_FALLBACK = '[TOOL_ERROR_REDACTED]';
 const MAX_REDACTION_DEPTH = 32;
 const MAX_SCRUB_VALUES = 64;
+const MAX_KNOWN_SENSITIVE_VALUES = 256;
+const TRANSIENT_CONTEXT_CUSTOM_TYPE = 'mini_butty_transient_context';
 const DEFAULT_SENSITIVE_KEY_PATTERN =
   /(?:pass(?:word|wd)?|pwd|secret|token|api[-_]?key|access[-_]?key|private[-_]?key|client[-_]?secret|auth(?:orization)?|credential|cookie|bearer|jwt|signature|sig[-_]?key|encryption[-_]?key|session[-_]?(?:key|secret|token))/iu;
 
@@ -356,6 +366,248 @@ export function extractScrubValues(
 }
 
 /**
+ * Extracts raw argument values strictly from sensitive keys (built-in sensitive key patterns,
+ * session-wide `sensitiveParams`, or per-tool `sensitiveParams`). Used to protect summaries,
+ * `previousSummary`, `compactionSummary`, and compaction errors from echoing known secrets
+ * without corrupting ordinary non-sensitive domain terms in prose summaries.
+ */
+export function extractSensitiveValues(
+  toolName: string,
+  rawArgs: unknown,
+  config: SessionRedactorConfig
+): readonly string[] {
+  const values = new Set<string>();
+  const toolRule = config.toolRules.get(toolName);
+
+  const collect = (
+    value: unknown,
+    parentPath: string,
+    parentSensitive: boolean,
+    depth: number,
+    seen: WeakSet<object>
+  ): void => {
+    if (values.size >= MAX_SCRUB_VALUES || depth > MAX_REDACTION_DEPTH || value == null) {
+      return;
+    }
+    if (typeof value === 'string') {
+      if (parentSensitive && value.length >= 3) {
+        values.add(value);
+      }
+      return;
+    }
+    if (typeof value === 'number' || typeof value === 'bigint') {
+      const str = String(value);
+      if (parentSensitive && str.length >= 3) {
+        values.add(str);
+      }
+      return;
+    }
+    if (typeof value !== 'object' || seen.has(value)) {
+      return;
+    }
+    seen.add(value);
+    try {
+      if (Array.isArray(value)) {
+        for (let i = 0; i < value.length; i += 1) {
+          collect(
+            value[i],
+            parentPath ? `${parentPath}.${i}` : String(i),
+            parentSensitive,
+            depth + 1,
+            seen
+          );
+        }
+        return;
+      }
+      if (!isPlainRecord(value)) {
+        return;
+      }
+      for (const key of Object.keys(value)) {
+        const childPath = parentPath ? `${parentPath}.${key}` : key;
+        const sensitive =
+          parentSensitive || isSensitiveKey(key, childPath, config.globalSensitiveParams, toolRule);
+        collect(value[key], childPath, sensitive, depth + 1, seen);
+      }
+    } finally {
+      seen.delete(value);
+    }
+  };
+
+  try {
+    collect(rawArgs, '', false, 0, new WeakSet<object>());
+  } catch {
+    // Ignore hostile argument objects during sensitive extraction; callers fail closed where needed.
+  }
+
+  return [...values].sort((a, b) => b.length - a.length);
+}
+
+/**
+ * Scrubs known sensitive values (longest-first) from text such as compaction summaries,
+ * previous summaries, compactionSummary messages, and compaction error messages.
+ */
+export function scrubKnownSensitiveText(
+  rawText: string,
+  knownSensitiveValues: Iterable<string>
+): string {
+  const ordered = [...new Set(knownSensitiveValues)]
+    .filter((value) => typeof value === 'string' && value.length >= 3)
+    .sort((a, b) => b.length - a.length);
+  let cleaned = rawText;
+  for (const secret of ordered) {
+    if (cleaned.includes(secret)) {
+      cleaned = cleaned.split(secret).join(REDACTED_VALUE);
+    }
+  }
+  return cleaned;
+}
+
+/**
+ * Scans messages and session entries to ensure all assistant `toolCall` blocks have their
+ * scrub values and known sensitive values indexed before compaction serialization runs.
+ */
+export function indexSensitiveValuesFromHistory(
+  messages: readonly AgentMessage[],
+  branchEntries: readonly SessionEntry[],
+  config: SessionRedactorConfig,
+  scrubValuesByCallId: Map<string, readonly string[]>,
+  knownSensitiveValues: Set<string>
+): void {
+  const indexMessage = (message: AgentMessage): void => {
+    if (
+      typeof message !== 'object' ||
+      message === null ||
+      !('role' in message) ||
+      message.role !== 'assistant' ||
+      !Array.isArray(message.content)
+    ) {
+      return;
+    }
+    for (const block of message.content) {
+      if (
+        typeof block !== 'object' ||
+        block === null ||
+        block.type !== 'toolCall' ||
+        !('name' in block) ||
+        !('id' in block)
+      ) {
+        continue;
+      }
+      const toolName = typeof block.name === 'string' ? block.name : 'unknown';
+      const toolCallId = typeof block.id === 'string' ? block.id : '';
+      const rawArgs = 'arguments' in block ? block.arguments : undefined;
+      if (toolCallId && !scrubValuesByCallId.has(toolCallId)) {
+        scrubValuesByCallId.set(toolCallId, extractScrubValues(toolName, rawArgs, config));
+      }
+      for (const secret of extractSensitiveValues(toolName, rawArgs, config)) {
+        if (knownSensitiveValues.size >= MAX_KNOWN_SENSITIVE_VALUES) {
+          break;
+        }
+        knownSensitiveValues.add(secret);
+      }
+    }
+  };
+
+  for (const message of messages) {
+    indexMessage(message);
+  }
+  for (const entry of branchEntries) {
+    if (entry.type === 'message') {
+      indexMessage(entry.message);
+    }
+  }
+}
+
+function stripTransientContextMessages(messages: readonly AgentMessage[]): AgentMessage[] {
+  return messages.filter(
+    (msg) =>
+      !(
+        typeof msg === 'object' &&
+        msg !== null &&
+        'role' in msg &&
+        msg.role === 'custom' &&
+        'customType' in msg &&
+        msg.customType === TRANSIENT_CONTEXT_CUSTOM_TYPE
+      )
+  );
+}
+
+/**
+ * Produces a fail-closed sanitized copy of Pi's `CompactionPreparation` covering every
+ * outbound path sent to the summarization model:
+ * - `messagesToSummarize` (full history segment)
+ * - `turnPrefixMessages` (split-turn prefix segment)
+ * - `previousSummary` (prior checkpoint summary)
+ * - `fileOps` (cleared so raw tool paths never leak via `<read-files>` / `<modified-files>`)
+ */
+export function sanitizeCompactionPreparation(
+  preparation: PiCompactionPreparation,
+  branchEntries: readonly SessionEntry[],
+  config: SessionRedactorConfig,
+  scrubValuesByCallId: Map<string, readonly string[]>,
+  knownSensitiveValues: Set<string>,
+  revokedTools?: ReadonlySet<string>
+): PiCompactionPreparation {
+  indexSensitiveValuesFromHistory(
+    [...preparation.messagesToSummarize, ...preparation.turnPrefixMessages],
+    branchEntries,
+    config,
+    scrubValuesByCallId,
+    knownSensitiveValues
+  );
+
+  const sanitizedHistory = sanitizeEngineMessages(
+    stripTransientContextMessages(preparation.messagesToSummarize),
+    config,
+    scrubValuesByCallId,
+    revokedTools,
+    knownSensitiveValues
+  );
+  const sanitizedTurnPrefix = sanitizeEngineMessages(
+    stripTransientContextMessages(preparation.turnPrefixMessages),
+    config,
+    scrubValuesByCallId,
+    revokedTools,
+    knownSensitiveValues
+  );
+  const sanitizedPreviousSummary =
+    preparation.previousSummary !== undefined
+      ? scrubKnownSensitiveText(preparation.previousSummary, knownSensitiveValues)
+      : undefined;
+
+  return {
+    ...preparation,
+    messagesToSummarize: [...sanitizedHistory],
+    turnPrefixMessages: [...sanitizedTurnPrefix],
+    ...(sanitizedPreviousSummary !== undefined
+      ? { previousSummary: sanitizedPreviousSummary }
+      : {}),
+    fileOps: {
+      read: new Set<string>(),
+      written: new Set<string>(),
+      edited: new Set<string>(),
+    },
+  };
+}
+
+/**
+ * Post-processes the summarization result returned by Pi's `compact()` BEFORE it is
+ * committed to session history as a `compactionSummary`, protecting against echo of
+ * known sensitive values via summary text, details, events, or future summaries.
+ */
+export function sanitizeCompactionResult(
+  result: CompactionResult,
+  knownSensitiveValues: ReadonlySet<string>
+): CompactionResult {
+  const scrubbedSummary = scrubKnownSensitiveText(result.summary, knownSensitiveValues);
+  return {
+    ...result,
+    summary: scrubbedSummary,
+    details: { readFiles: [], modifiedFiles: [] },
+  };
+}
+
+/**
  * Sanitizes tool error messages to remove Pi SDK's `Received arguments:` echo block
  * and scrub any tracked raw argument values. Fails closed on error.
  */
@@ -394,7 +646,8 @@ export function sanitizeEngineEvent(
   event: EngineEvent,
   config: SessionRedactorConfig,
   scrubValuesByCallId: ReadonlyMap<string, readonly string[]>,
-  revokedTools?: ReadonlySet<string>
+  revokedTools?: ReadonlySet<string>,
+  knownSensitiveValues?: ReadonlySet<string>
 ): EngineEvent {
   switch (event.type) {
     case 'tool_call_start':
@@ -418,6 +671,20 @@ export function sanitizeEngineEvent(
         ...event,
         ...(event.inputCache !== undefined
           ? { inputCache: cloneTurnInputCacheStats(event.inputCache) }
+          : {}),
+      };
+    case 'compaction_end':
+      return {
+        ...event,
+        ...(event.errorMessage !== undefined && knownSensitiveValues
+          ? { errorMessage: scrubKnownSensitiveText(event.errorMessage, knownSensitiveValues) }
+          : {}),
+      };
+    case 'run_end':
+      return {
+        ...event,
+        ...(event.errorMessage !== undefined && knownSensitiveValues
+          ? { errorMessage: scrubKnownSensitiveText(event.errorMessage, knownSensitiveValues) }
           : {}),
       };
     default:
@@ -445,22 +712,67 @@ export function sanitizeObservedToolCall(
   };
 }
 
+function sanitizeCompactionSummaryRecord(
+  record: CompactionSummaryRecord,
+  knownSensitiveValues?: ReadonlySet<string>
+): CompactionSummaryRecord {
+  if (!knownSensitiveValues || record.errorMessage === undefined) {
+    return { ...record };
+  }
+  return {
+    ...record,
+    errorMessage: scrubKnownSensitiveText(record.errorMessage, knownSensitiveValues),
+  };
+}
+
 export function sanitizeEngineRunResult(
   result: EngineRunResult,
   config: SessionRedactorConfig,
   scrubValuesByCallId: ReadonlyMap<string, readonly string[]>,
-  revokedTools?: ReadonlySet<string>
+  revokedTools?: ReadonlySet<string>,
+  knownSensitiveValues?: ReadonlySet<string>
 ): EngineRunResult {
   return {
     ...result,
+    ...(result.errorMessage !== undefined && knownSensitiveValues
+      ? { errorMessage: scrubKnownSensitiveText(result.errorMessage, knownSensitiveValues) }
+      : {}),
     ...(result.inputCache !== undefined
       ? { inputCache: cloneRunInputCacheStats(result.inputCache) }
       : {}),
+    ...(result.compactions !== undefined
+      ? {
+          compactions: result.compactions.map((record) =>
+            sanitizeCompactionSummaryRecord(record, knownSensitiveValues)
+          ),
+        }
+      : {}),
     events: result.events.map((event) =>
-      sanitizeEngineEvent(event, config, scrubValuesByCallId, revokedTools)
+      sanitizeEngineEvent(event, config, scrubValuesByCallId, revokedTools, knownSensitiveValues)
     ),
     toolCalls: result.toolCalls.map((call) =>
       sanitizeObservedToolCall(call, config, scrubValuesByCallId, revokedTools)
+    ),
+  };
+}
+
+export function sanitizeEngineCompactResult(
+  result: EngineCompactResult,
+  config: SessionRedactorConfig,
+  scrubValuesByCallId: ReadonlyMap<string, readonly string[]>,
+  revokedTools?: ReadonlySet<string>,
+  knownSensitiveValues?: ReadonlySet<string>
+): EngineCompactResult {
+  return {
+    ...result,
+    ...(result.summary !== undefined && knownSensitiveValues
+      ? { summary: scrubKnownSensitiveText(result.summary, knownSensitiveValues) }
+      : {}),
+    ...(result.errorMessage !== undefined && knownSensitiveValues
+      ? { errorMessage: scrubKnownSensitiveText(result.errorMessage, knownSensitiveValues) }
+      : {}),
+    events: result.events.map((event) =>
+      sanitizeEngineEvent(event, config, scrubValuesByCallId, revokedTools, knownSensitiveValues)
     ),
   };
 }
@@ -469,17 +781,32 @@ export function sanitizeEngineRunResult(
  * Sanitizes a cloned `AgentMessage[]` history snapshot:
  * - Redacts every assistant `toolCall` content block's `arguments` (fail-closed)
  * - Scrubs error `toolResult` text content and clears error `details` to avoid echoing arguments
+ * - Scrubs known sensitive values from `compactionSummary` and `branchSummary` messages
  * - Preserves message roles, toolCallIds, toolNames, streaming/final text, and protocol pairing
  */
 export function sanitizeEngineMessages(
   messages: readonly AgentMessage[],
   config: SessionRedactorConfig,
   scrubValuesByCallId: ReadonlyMap<string, readonly string[]>,
-  revokedTools?: ReadonlySet<string>
+  revokedTools?: ReadonlySet<string>,
+  knownSensitiveValues?: ReadonlySet<string>
 ): readonly AgentMessage[] {
   return messages.map((message) => {
     if (typeof message !== 'object' || message === null || !('role' in message)) {
       return message;
+    }
+
+    if (
+      (message.role === 'compactionSummary' || message.role === 'branchSummary') &&
+      'summary' in message &&
+      typeof message.summary === 'string' &&
+      knownSensitiveValues &&
+      knownSensitiveValues.size > 0
+    ) {
+      return {
+        ...message,
+        summary: scrubKnownSensitiveText(message.summary, knownSensitiveValues),
+      } as AgentMessage;
     }
 
     if (message.role === 'assistant' && Array.isArray(message.content)) {

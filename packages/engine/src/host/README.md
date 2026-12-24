@@ -1,9 +1,10 @@
-# Execution Host（阶段 2.1 + 2.2）
+# Execution Host（阶段 2.1 + 2.2 + 2.3）
 
 `packages/engine/src/host/` 在现有 `createEngineSession` 之上提供最小无界面 **Execution Host**，负责：
 
 - **阶段 2.1**：工具校验与选择性装配、按会话实例隔离的权限与动态撤权、失败关闭脱敏、幂等资源回收（不暴露原始 `EngineSession` 或 `AgentSession`）。
 - **阶段 2.2**：稳定提示词拼装与虚拟路径保护、单次请求级临时上下文（不改历史）、撤权后顶层工具声明同步，以及轻量输入 Token 缓存命中率观测（全部基于原版官方 Pi SDK 1.10.0 公开 API，零补丁、零私有导入）。
+- **阶段 2.3**：自定义工具输出字节上限、基于 Pi 原生接口的上下文预算查询，以及默认安全的原生上下文压缩（阈值自动压缩、手动压缩、受限单次溢出恢复与摘要脱敏保护）。
 
 ## 最小用法
 
@@ -108,3 +109,29 @@ try {
     - 引擎通过 Pi 公开 `provider_stream_event` 检查原始响应是否显式上报了数值型缓存字段：仅在显式上报 `0` 且 `totalInputTokens > 0` 时输出 `status: 'measured', hitRate: 0`（`0.0%`）；上游未上报缓存字段时输出 `status: 'missing', hitRate: undefined`；直接传入归一化 `Usage` 且缺少字段存在性标记时，对 `cacheRead === 0` 输出 `status: 'unknown', hitRate: undefined`，绝不虚报 `0%`。
     - `totalInputTokens === 0` 输出 `status: 'zero_input', hitRate: undefined`。
     - 多轮中存在部分轮次有数据、部分轮次缺失/未知时，输出 `status: 'partial', complete: false, hitRate: undefined`（另附 `measuredOnlyHitRate` 仅供诊断，不冒充完整命中率）。
+
+### 6. 工具输出限制与上下文预算查询（阶段 2.3）
+
+- **工具单次输出上限 (`toolOutput`)**：
+  - 默认上限为 `32 KiB`（`32768` UTF-8 字节），可通过 `toolOutput.maxBytes` 配置；默认启用小窗口自适应（`adaptToContextWindow: true`），当 `contextWindow < 32768` 时按 `max(512, floor(contextWindow))` 字节收窄上限，避免单次工具结果立即撑爆小窗口。
+  - 按**整个工具结果（含多个文本块）**总 UTF-8 字节计量，超限时在 Unicode 码点边界安全保留头尾与诚实省略提示（不切坏 UTF-8 多字节字符或 UTF-16 代理对，原文不落盘、不伪造保存路径），保留非文本块（如 `image`）、`details` 与 `toolCallId` 配对。
+  - 工具抛出错误时**先脱敏再裁剪**，避免截断将已知敏感字段切半而绕过脱敏。
+- **上下文占用与预算查询 (`getContextUsage()`)**：
+  - 直接复用 Pi SDK 公开 `session.getContextUsage()`、`session.getSessionStats()` 与 `calculateContextTokens()`，不自创中文分词或独立估算算法。
+  - 严格区分四类指标：
+    1. `source: 'unknown'`（空会话、刚压缩完尚未收到下一次模型响应，此时 `tokens`/`remainingTokens`/`percent`/`ratio` 均为 `null`）；
+    2. `source: 'reported'`（来自最新有效 post-compaction 上游 usage）vs `source: 'estimated'`（上游未报/全零 usage 或存在尾随消息，使用 Pi 原生 `chars/4` 估算）；
+    3. `tokens`/`remainingTokens`/`percent`/`ratio`/`compactionThresholdTokens`（当前窗口占用与余量）vs `cumulativeUsage`（跨轮及摘要累积账单）；
+    4. `inputCache`（主请求输入缓存命中率，绝不被压缩摘要请求污染）。
+
+### 7. 安全原生压缩（阶段 2.3）
+
+- **简洁配置与默认兼容**：`compaction` 默认禁用（`enabled: false`，完整保持 2.2 行为）；开启后复用 Pi 原生阈值自动压缩、手动 `compact()` 与受限溢出恢复，**不盲目开启普通网络错误重试**（`retry.enabled: false, maxRetries: 0`）。
+- **小窗口自适应 (`resolveEffectiveCompactionSettings`)**：标准窗口沿用 Pi 默认值（`reserveTokens: 16384`, `keepRecentTokens: 20000`）；小窗口下未显式配置或配置 `>= contextWindow` 时自动按比例收窄（默认预留约 25%，保留最近约 35% 活跃预算），保证阈值与切分点可用。
+- **溢出恢复与事件语义**：provider 明确返回上下文溢出错误时，可恢复场景下最多触发一次压缩重试，保留已完成工具调用不重跑，不将首次 `agent_end` 误判为最终结果；`compaction_start` / `compaction_end` 与 `EngineRunResult.compactions` / `compactionUsage` 独立汇报，不重复计入主请求 `usage` 或污染 `inputCache`。
+- **失败关闭摘要脱敏**：Host 通过内部受控 `session_before_compact` 拦截并直接调用官方导出的 `compact()`（不递归调用 `session.compact()`，不暴露原始 Pi 会话或任意钩子）：
+  - 发送给摘要模型前，使用复用 2.1 `redact-all` / `sensitive-only` / `observableArgs` 与错误清洗语义的脱敏副本覆盖 `messagesToSummarize`、`turnPrefixMessages`（同轮拆分段）与 `previousSummary`，并清空 `fileOps`；真实工具仍接收原始校验参数。
+  - 摘要返回后与对外事件/错误/`getMessages()` 再次清理已知敏感参数值；任何异常、截断（`stopReason: 'length'`）、空白摘要、取消或销毁均失败关闭拒绝提交，**绝不降级回退到 Pi 未脱敏默认摘要**。
+- **`transientContext` 与撤权保护**：`transientContext` 永不进入历史或摘要、不跨轮残留；同轮工具回填及 split-turn 压缩后仍绑定当次输入（位于 `compactionSummary` 之后、保留工具调用/结果之前，绝不落在最后 `toolResult` 后冒充新用户消息）。已撤工具在压缩后不复活。
+- **`getMessages()` 语义**：返回当前活跃会话投影视图（压缩后包含 `compactionSummary` 及保留片段，不包含已被摘要替代的更早消息）。
+- **明确局限**：脱敏仅针对结构化工具参数、错误清洗及已知敏感参数值，**不承诺清理任意自由文本中的未标记敏感信息**；不提供压缩策略框架、独立分词器、后台预压缩、微压缩或会话持久化。

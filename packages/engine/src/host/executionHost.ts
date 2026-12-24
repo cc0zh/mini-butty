@@ -1,7 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
-import { createEngineSession } from '../session.js';
+import { DEFAULT_MAGPIE_CONTEXT_WINDOW } from '../magpie.js';
+import { createEngineSessionInternal, type InternalCompactionGuard } from '../session.js';
 import type {
+  EngineCompactOptions,
+  EngineCompactResult,
+  EngineContextUsage,
   EngineEvent,
   EnginePromptOptions,
   EngineRunResult,
@@ -12,13 +16,23 @@ import { assembleHostSystemPrompt } from './promptAssembly.js';
 import {
   buildRedactorConfig,
   extractScrubValues,
+  extractSensitiveValues,
   type SessionRedactorConfig,
+  sanitizeCompactionPreparation,
+  sanitizeCompactionResult,
+  sanitizeEngineCompactResult,
   sanitizeEngineEvent,
   sanitizeEngineMessages,
   sanitizeEngineRunResult,
   sanitizeToolErrorText,
+  scrubKnownSensitiveText,
   type ToolRedactionRule,
 } from './redaction.js';
+import {
+  limitToolResultOutput,
+  resolveToolOutputLimits,
+  truncateToolOutputText,
+} from './toolOutput.js';
 import type {
   CreateExecutionHostSessionOptions,
   ExecutionHostSession,
@@ -233,6 +247,8 @@ export async function createExecutionHostSession(
     if (!Number.isInteger(disposeGracePeriodMs) || disposeGracePeriodMs < 0) {
       throw new Error('disposeGracePeriodMs must be a non-negative integer.');
     }
+    const configuredContextWindow = options.magpie.contextWindow ?? DEFAULT_MAGPIE_CONTEXT_WINDOW;
+    const toolOutputLimits = resolveToolOutputLimits(options.toolOutput, configuredContextWindow);
     const normalizedEntries: NormalizedToolEntry[] = [];
     const seenToolNames = new Set<string>();
     const toolRules = new Map<string, ToolRedactionRule>();
@@ -306,7 +322,9 @@ export async function createExecutionHostSession(
     let disposed = false;
     let disposePromise: Promise<HostDisposeResult> | undefined;
     let activeRunPromise: Promise<EngineRunResult> | undefined;
+    let activeCompactPromise: Promise<EngineCompactResult> | undefined;
     let activeRunAbortController: AbortController | undefined;
+    let activeCompactAbortController: AbortController | undefined;
     let currentRunId = '';
     let resolvedSessionId = (options.sessionId ?? randomUUID()).trim();
     if (!resolvedSessionId) {
@@ -315,6 +333,13 @@ export async function createExecutionHostSession(
 
     const inFlightToolExecutions = new Set<Promise<unknown>>();
     const scrubValuesByCallId = new Map<string, readonly string[]>();
+    const knownSensitiveValues = new Set<string>();
+
+    const recordSensitiveValues = (toolName: string, rawArgs: unknown): void => {
+      for (const secret of extractSensitiveValues(toolName, rawArgs, redactorConfig)) {
+        knownSensitiveValues.add(secret);
+      }
+    };
 
     const wrappedCustomTools: HostToolDefinition[] = assembledEntries.map((entry) => {
       const originalTool = entry.tool;
@@ -398,9 +423,17 @@ export async function createExecutionHostSession(
           }
 
           // 4. Execute underlying tool with untouched original validated params.
+          recordSensitiveValues(toolName, params);
           const execPromise = (async () => {
             try {
-              return await originalTool.execute(toolCallId, params, combinedSignal, onUpdate, ctx);
+              const rawResult = await originalTool.execute(
+                toolCallId,
+                params,
+                combinedSignal,
+                onUpdate,
+                ctx
+              );
+              return limitToolResultOutput(rawResult, toolOutputLimits.effectiveMaxBytes).result;
             } catch (error) {
               if (disposed) {
                 throw createSafeDenialError(toolName, 'SESSION_DISPOSED');
@@ -411,8 +444,14 @@ export async function createExecutionHostSession(
               const scrubValues =
                 scrubValuesByCallId.get(toolCallId) ??
                 extractScrubValues(toolName, params, redactorConfig);
+              // Scrub known sensitive/redacted argument values FIRST so truncation can never
+              // split a secret across the cut boundary and leak an unscrubbed fragment.
               const safeMessage = sanitizeToolErrorText(formatSafeError(error), scrubValues);
-              throw new Error(safeMessage);
+              const boundedMessage = truncateToolOutputText(
+                safeMessage,
+                toolOutputLimits.effectiveMaxBytes
+              ).text;
+              throw new Error(boundedMessage);
             }
           })();
 
@@ -434,16 +473,42 @@ export async function createExecutionHostSession(
       ...(options.prompt !== undefined ? { prompt: options.prompt } : {}),
     });
 
-    const engineSession: EngineSession = await createEngineSession({
-      magpie: options.magpie,
-      sessionId: resolvedSessionId,
-      systemPrompt: assembledPrompt.systemPrompt,
-      ...(assembledPrompt.appendSystemPrompt.length > 0
-        ? { appendSystemPrompt: assembledPrompt.appendSystemPrompt }
-        : {}),
-      ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
-      ...(wrappedCustomTools.length > 0 ? { customTools: wrappedCustomTools } : {}),
-    });
+    const compactionGuard: InternalCompactionGuard = {
+      sanitizePreparation(preparation, branchEntries) {
+        return sanitizeCompactionPreparation(
+          preparation,
+          branchEntries,
+          redactorConfig,
+          scrubValuesByCallId,
+          knownSensitiveValues,
+          revokedTools
+        );
+      },
+      sanitizeResult(result) {
+        return sanitizeCompactionResult(result, knownSensitiveValues);
+      },
+      sanitizeErrorMessage(message) {
+        return scrubKnownSensitiveText(
+          sanitizeToolErrorText(message, [...knownSensitiveValues]),
+          knownSensitiveValues
+        );
+      },
+    };
+
+    const engineSession: EngineSession = await createEngineSessionInternal(
+      {
+        magpie: options.magpie,
+        sessionId: resolvedSessionId,
+        systemPrompt: assembledPrompt.systemPrompt,
+        ...(assembledPrompt.appendSystemPrompt.length > 0
+          ? { appendSystemPrompt: assembledPrompt.appendSystemPrompt }
+          : {}),
+        ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+        ...(wrappedCustomTools.length > 0 ? { customTools: wrappedCustomTools } : {}),
+        ...(options.compaction !== undefined ? { compaction: options.compaction } : {}),
+      },
+      { compactionGuard }
+    );
     resolvedSessionId = engineSession.sessionId;
 
     const assembledTools = Object.freeze([...engineSession.activeTools]);
@@ -493,9 +558,9 @@ export async function createExecutionHostSession(
         if (disposed) {
           throw new Error(`ExecutionHostSession "${resolvedSessionId}" has already been disposed.`);
         }
-        if (activeRunPromise) {
+        if (activeRunPromise || activeCompactPromise) {
           throw new Error(
-            `ExecutionHostSession "${resolvedSessionId}" already has an active run in progress.`
+            `ExecutionHostSession "${resolvedSessionId}" already has an active run or compaction in progress.`
           );
         }
 
@@ -540,13 +605,15 @@ export async function createExecutionHostSession(
                     event.toolCallId,
                     extractScrubValues(event.toolName, event.args, redactorConfig)
                   );
+                  recordSensitiveValues(event.toolName, event.args);
                 }
                 if (promptOptions?.onEvent) {
                   const safeEvent = sanitizeEngineEvent(
                     event,
                     redactorConfig,
                     scrubValuesByCallId,
-                    revokedTools
+                    revokedTools,
+                    knownSensitiveValues
                   );
                   notifyHostObserver(promptOptions.onEvent, safeEvent);
                 }
@@ -557,7 +624,8 @@ export async function createExecutionHostSession(
               rawResult,
               redactorConfig,
               scrubValuesByCallId,
-              revokedTools
+              revokedTools,
+              knownSensitiveValues
             );
           } finally {
             externalSignal?.removeEventListener('abort', onExternalAbort);
@@ -575,19 +643,107 @@ export async function createExecutionHostSession(
         activeRunPromise = runPromise;
         return runPromise;
       },
+      async compact(compactOptions?: EngineCompactOptions): Promise<EngineCompactResult> {
+        if (disposed) {
+          throw new Error(`ExecutionHostSession "${resolvedSessionId}" has already been disposed.`);
+        }
+        if (activeRunPromise || activeCompactPromise) {
+          throw new Error(
+            `ExecutionHostSession "${resolvedSessionId}" already has an active run or compaction in progress.`
+          );
+        }
+
+        const runId = (compactOptions?.runId ?? randomUUID()).trim() || randomUUID();
+        const compactAbortController = new AbortController();
+        activeCompactAbortController = compactAbortController;
+
+        const externalSignal = compactOptions?.signal;
+        const onExternalAbort = (): void => {
+          compactAbortController.abort();
+        };
+        if (externalSignal) {
+          if (externalSignal.aborted) {
+            compactAbortController.abort();
+          } else {
+            externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+          }
+        }
+
+        const onDisposeAbort = (): void => {
+          compactAbortController.abort();
+        };
+        if (disposeController.signal.aborted) {
+          compactAbortController.abort();
+        } else {
+          disposeController.signal.addEventListener('abort', onDisposeAbort, { once: true });
+        }
+
+        const compactOnEvent = compactOptions?.onEvent;
+        let compactPromise: Promise<EngineCompactResult> | undefined;
+        compactPromise = (async () => {
+          try {
+            const rawResult = await engineSession.compact({
+              runId,
+              signal: compactAbortController.signal,
+              ...(compactOptions?.customInstructions !== undefined
+                ? { customInstructions: compactOptions.customInstructions }
+                : {}),
+              ...(compactOnEvent
+                ? {
+                    onEvent: (event: EngineEvent) => {
+                      const safeEvent = sanitizeEngineEvent(
+                        event,
+                        redactorConfig,
+                        scrubValuesByCallId,
+                        revokedTools,
+                        knownSensitiveValues
+                      );
+                      notifyHostObserver(compactOnEvent, safeEvent);
+                    },
+                  }
+                : {}),
+            });
+
+            return sanitizeEngineCompactResult(
+              rawResult,
+              redactorConfig,
+              scrubValuesByCallId,
+              revokedTools,
+              knownSensitiveValues
+            );
+          } finally {
+            externalSignal?.removeEventListener('abort', onExternalAbort);
+            disposeController.signal.removeEventListener('abort', onDisposeAbort);
+            if (activeCompactAbortController === compactAbortController) {
+              activeCompactAbortController = undefined;
+            }
+            if (activeCompactPromise === compactPromise) {
+              activeCompactPromise = undefined;
+            }
+          }
+        })();
+
+        activeCompactPromise = compactPromise;
+        return compactPromise;
+      },
       async abort(): Promise<void> {
         if (disposed) {
           return;
         }
         activeRunAbortController?.abort();
+        activeCompactAbortController?.abort();
         await engineSession.abort();
+      },
+      getContextUsage(): EngineContextUsage {
+        return engineSession.getContextUsage();
       },
       getMessages(): readonly AgentMessage[] {
         return sanitizeEngineMessages(
           engineSession.getMessages(),
           redactorConfig,
           scrubValuesByCallId,
-          revokedTools
+          revokedTools,
+          knownSensitiveValues
         );
       },
       dispose(): Promise<HostDisposeResult> {
@@ -602,13 +758,18 @@ export async function createExecutionHostSession(
         grantedTools.clear();
         engineSession.deactivateAllTools();
         activeRunAbortController?.abort();
+        activeCompactAbortController?.abort();
         disposeController.abort();
         engineSession.dispose();
 
         const pendingRun = activeRunPromise;
+        const pendingCompact = activeCompactPromise;
         disposePromise = (async (): Promise<HostDisposeResult> => {
           if (pendingRun) {
             await waitWithGracePeriod(pendingRun, disposeGracePeriodMs);
+          }
+          if (pendingCompact) {
+            await waitWithGracePeriod(pendingCompact, disposeGracePeriodMs);
           }
           if (inFlightToolExecutions.size > 0) {
             await waitWithGracePeriod(
@@ -618,6 +779,7 @@ export async function createExecutionHostSession(
           }
           const cleanupErrors = await runOwnedCleanupHooks(cleanupHooks);
           scrubValuesByCallId.clear();
+          knownSensitiveValues.clear();
           return { cleanupErrors };
         })();
 

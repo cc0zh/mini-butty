@@ -11,11 +11,13 @@ import {
   type ProviderStreamEvent,
   type ResourceDiagnostic,
   type ResourceLoader,
+  type SessionBeforeCompactEvent,
+  type SessionBeforeCompactResult,
   type Skill,
 } from '@earendil-works/pi-coding-agent';
 
 /**
- * Strictly controlled pure in-memory request/stream callbacks for HeadlessResourceLoader.
+ * Strictly controlled pure in-memory request/stream/compaction callbacks for HeadlessResourceLoader.
  * Never loads extensions from disk, never registers tools/commands/flags/shortcuts, and
  * never performs filesystem or host-environment discovery.
  */
@@ -32,6 +34,10 @@ export interface HeadlessInMemoryHooks {
     event: ProviderStreamEvent,
     ctx: ExtensionContext
   ) => Promise<void> | void;
+  readonly onSessionBeforeCompact?: (
+    event: SessionBeforeCompactEvent,
+    ctx: ExtensionContext
+  ) => Promise<SessionBeforeCompactResult | undefined> | SessionBeforeCompactResult | undefined;
 }
 
 export interface HeadlessResourceLoaderOptions {
@@ -78,6 +84,12 @@ function buildHeadlessInMemoryExtension(hooks: HeadlessInMemoryHooks | undefined
       async (event, ctx) => {
         await fn(event as ProviderStreamEvent, ctx as ExtensionContext);
       },
+    ]);
+  }
+  if (hooks.onSessionBeforeCompact) {
+    const fn = hooks.onSessionBeforeCompact;
+    handlers.set('session_before_compact', [
+      async (event, ctx) => fn(event as SessionBeforeCompactEvent, ctx as ExtensionContext),
     ]);
   }
 

@@ -72,6 +72,74 @@ export interface CatalogEntry {
 
 export type EngineRunOutcome = 'completed' | 'aborted' | 'failed';
 
+export type CompactionReason = 'manual' | 'threshold' | 'overflow';
+
+export type CompactionOutcome = 'completed' | 'aborted' | 'failed';
+
+export interface EngineCompactionConfig {
+  /**
+   * Enable Pi SDK's automatic threshold compaction and bounded single-attempt overflow recovery.
+   * Default: `false` (preserves Stage 2.2 behavior when omitted).
+   */
+  readonly enabled?: boolean;
+  /**
+   * Reserve tokens below `contextWindow` before automatic threshold compaction triggers.
+   * Default: Pi's 16384, automatically adapted for small context windows.
+   */
+  readonly reserveTokens?: number;
+  /**
+   * Approximate recent tokens kept uncompacted after the cut point.
+   * Default: Pi's 20000, automatically adapted for small context windows.
+   */
+  readonly keepRecentTokens?: number;
+}
+
+export interface ResolvedCompactionConfig {
+  readonly enabled: boolean;
+  readonly reserveTokens: number;
+  readonly keepRecentTokens: number;
+  readonly thresholdTokens: number;
+}
+
+export interface CompactionSummaryRecord {
+  readonly reason: CompactionReason;
+  readonly outcome: CompactionOutcome;
+  readonly aborted: boolean;
+  readonly willRetry: boolean;
+  readonly tokensBefore?: number;
+  readonly estimatedTokensAfter?: number;
+  /** Independent summary model usage reported for this compaction (never merged into main turn usage or inputCache). */
+  readonly usage?: Usage;
+  readonly errorMessage?: string;
+}
+
+export interface EngineCompactOptions {
+  /** Optional explicit correlation ID for this manual compaction run. */
+  readonly runId?: string;
+  /** Optional custom instructions forwarded to Pi's summarization prompt. */
+  readonly customInstructions?: string;
+  /** Optional AbortSignal to cancel the in-progress compaction. */
+  readonly signal?: AbortSignal;
+  /** Optional observer invoked with isolated compaction lifecycle events (`compaction_start`, `compaction_end`). */
+  readonly onEvent?: (event: EngineEvent) => void;
+}
+
+export interface EngineCompactResult extends TraceIds {
+  readonly reason: 'manual';
+  readonly outcome: CompactionOutcome;
+  readonly settled: boolean;
+  readonly compacted: boolean;
+  readonly summary?: string;
+  readonly firstKeptEntryId?: string;
+  readonly tokensBefore?: number;
+  readonly estimatedTokensAfter?: number;
+  /** Independent summary model usage reported by provider, if available. */
+  readonly usage?: Usage;
+  readonly errorMessage?: string;
+  readonly events: readonly EngineEvent[];
+  readonly durationMs: number;
+}
+
 export interface EngineEventBase extends TraceIds {
   readonly seq: number;
   readonly timestampMs: number;
@@ -119,6 +187,22 @@ export type EngineEvent =
       readonly type: 'agent_end';
       readonly willRetry: boolean;
       readonly messageCount: number;
+    })
+  | (EngineEventBase & {
+      readonly type: 'compaction_start';
+      readonly reason: CompactionReason;
+    })
+  | (EngineEventBase & {
+      readonly type: 'compaction_end';
+      readonly reason: CompactionReason;
+      readonly outcome: CompactionOutcome;
+      readonly aborted: boolean;
+      readonly willRetry: boolean;
+      readonly tokensBefore?: number;
+      readonly estimatedTokensAfter?: number;
+      /** Independent summary model usage (never merged into main prompt `usage` or `inputCache`). */
+      readonly usage?: Usage;
+      readonly errorMessage?: string;
     })
   | (EngineEventBase & {
       /** Session stability marker emitted once Pi SDK finishes settling and returns to idle. */
@@ -181,6 +265,10 @@ export interface EngineRunResult extends TraceIds {
   readonly usage?: Usage;
   /** Lightweight total-weighted input token cache hit rate observation across turns in this run. */
   readonly inputCache?: RunInputCacheStats;
+  /** Compaction lifecycle records observed during this prompt run (omitted when no compaction ran). */
+  readonly compactions?: readonly CompactionSummaryRecord[];
+  /** Aggregated usage across compaction summarization calls in this run alone (strictly separate from `usage` and `inputCache`). */
+  readonly compactionUsage?: Usage;
   readonly durationMs: number;
 }
 
@@ -196,6 +284,50 @@ export interface CreateEngineSessionOptions {
   readonly customTools?: Readonly<NonNullable<CreateAgentSessionOptions['customTools']>>;
   /** Virtual working directory metadata stored in memory only (never scanned). */
   readonly cwd?: string;
+  /** Optional Pi native compaction configuration (default disabled to preserve Stage 2.2 behavior). */
+  readonly compaction?: EngineCompactionConfig;
+}
+
+export type ContextUsageSource = 'unknown' | 'reported' | 'estimated';
+
+export interface SessionCumulativeUsage {
+  /** Cumulative billed tokens across all turns and compaction summaries (NOT current context occupancy). */
+  readonly totalTokens: number;
+  readonly input: number;
+  readonly output: number;
+  readonly cacheRead: number;
+  readonly cacheWrite: number;
+  readonly costTotal: number;
+  /** Subset of cumulative tokens billed specifically by compaction summarization calls. */
+  readonly compactionTotalTokens: number;
+  readonly compactionInput: number;
+  readonly compactionOutput: number;
+}
+
+export interface EngineContextUsage {
+  /**
+   * Provenance of current context window occupancy:
+   * - `'reported'`: directly from the latest valid post-compaction provider usage
+   * - `'estimated'`: uses Pi SDK's native `estimateTokens` (chars/4) heuristic
+   * - `'unknown'`: cannot be determined yet (fresh empty session, right after compaction, or invalid window)
+   */
+  readonly source: ContextUsageSource;
+  /** Current context window occupancy in tokens (strictly separate from cumulative billing), or `null` when unknown. */
+  readonly tokens: number | null;
+  /** Configured model context window size in tokens. */
+  readonly contextWindow: number;
+  /** Remaining tokens in the context window (`max(0, contextWindow - tokens)`), or `null` when unknown. */
+  readonly remainingTokens: number | null;
+  /** Occupancy percentage (`(tokens / contextWindow) * 100`, matching Pi `ContextUsage.percent`), or `null` when unknown. */
+  readonly percent: number | null;
+  /** Occupancy ratio (`tokens / contextWindow`), or `null` when unknown. */
+  readonly ratio: number | null;
+  /** Effective automatic compaction trigger threshold when auto-compaction is enabled, else `null`. */
+  readonly compactionThresholdTokens: number | null;
+  /** Remaining tokens before automatic compaction triggers, or `null` when unknown or disabled. */
+  readonly remainingBeforeCompactionTokens: number | null;
+  /** Cumulative session billing totals (main turns + compaction summaries), distinct from occupancy and input cache rate. */
+  readonly cumulativeUsage: SessionCumulativeUsage;
 }
 
 export interface EngineSession {
@@ -212,7 +344,12 @@ export interface EngineSession {
   /** Deactivates all active custom tool declarations for subsequent model requests. */
   deactivateAllTools(): void;
   prompt(input: string, options?: EnginePromptOptions): Promise<EngineRunResult>;
+  /** Triggers manual Pi native compaction when idle; never commits partial/broken summaries on failure or abort. */
+  compact(options?: EngineCompactOptions): Promise<EngineCompactResult>;
   abort(): Promise<void>;
+  /** Queries current context window occupancy, remaining budget, ratio/percent, and cumulative billing via Pi SDK. */
+  getContextUsage(): EngineContextUsage;
+  /** Returns cloned snapshot of the current active session view (projected after any compaction). */
   getMessages(): readonly AgentMessage[];
   dispose(): void;
 }

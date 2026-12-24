@@ -16,6 +16,16 @@ export {
   REDACTED_ERROR_FALLBACK,
   REDACTED_VALUE,
 } from './redaction.js';
+export {
+  DEFAULT_TOOL_OUTPUT_MAX_BYTES,
+  limitToolResultOutput,
+  type ResolvedToolOutputLimits,
+  resolveToolOutputLimits,
+  sliceHeadUtf8,
+  sliceTailUtf8,
+  type ToolTextTruncationResult,
+  truncateToolOutputText,
+} from './toolOutput.js';
 export type {
   CreateExecutionHostSessionOptions,
   ExecutionHostSession,
@@ -26,6 +36,7 @@ export type {
   HostRedactionOptions,
   HostToolDefinition,
   HostToolInput,
+  HostToolOutputOptions,
   HostToolPolicy,
   HostToolRegistration,
   ToolArgRedactionMode,

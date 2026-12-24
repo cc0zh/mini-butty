@@ -81,6 +81,8 @@ export interface TextStreamOptions {
   readonly lineEnding?: '\n' | '\r\n';
   readonly includeKeepAliveComments?: boolean;
   readonly usage?: MockGatewayUsage;
+  /** Optional terminal finish reason (`'stop'` default, or `'length'` to simulate truncation). */
+  readonly finishReason?: 'stop' | 'length';
 }
 
 export interface ToolCallStreamOptions {
@@ -394,7 +396,7 @@ export async function startMockMagpieServer(
             object: 'chat.completion.chunk',
             created,
             model,
-            choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+            choices: [{ index: 0, delta: {}, finish_reason: options?.finishReason ?? 'stop' }],
             ...(options?.usage ? { usage: formatCompletionsUsage(options.usage) } : {}),
           },
           { lineEnding: eol }
@@ -557,17 +559,19 @@ export async function startMockMagpieServer(
           return;
         }
 
+        const isLength = options?.finishReason === 'length';
         await ctx.sendSseJson(
           {
-            type: 'response.completed',
+            type: isLength ? 'response.incomplete' : 'response.completed',
             response: {
               id: responseId,
-              status: 'completed',
+              status: isLength ? 'incomplete' : 'completed',
+              ...(isLength ? { incomplete_details: { reason: 'max_output_tokens' } } : {}),
               output,
               ...(options?.usage ? { usage: formatResponsesUsage(options.usage) } : {}),
             },
           },
-          { event: 'response.completed', lineEnding: eol }
+          { event: isLength ? 'response.incomplete' : 'response.completed', lineEnding: eol }
         );
         recorded.finishedNormally = true;
         res.end();

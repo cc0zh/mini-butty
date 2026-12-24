@@ -1,6 +1,10 @@
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
 import type {
+  EngineCompactionConfig,
+  EngineCompactOptions,
+  EngineCompactResult,
+  EngineContextUsage,
   EnginePromptOptions,
   EngineRunResult,
   EngineStartupMetrics,
@@ -122,6 +126,19 @@ export interface HostPromptConfig {
   readonly memory?: readonly string[];
 }
 
+export interface HostToolOutputOptions {
+  /**
+   * Maximum UTF-8 byte budget for the combined text content of a single custom tool result
+   * before entering session history and model context. Default: 32768 (32 KiB).
+   */
+  readonly maxBytes?: number;
+  /**
+   * Automatically caps the effective byte budget on small context windows so a single tool output
+   * does not immediately overwhelm the model window. Default: `true`.
+   */
+  readonly adaptToContextWindow?: boolean;
+}
+
 export interface CreateExecutionHostSessionOptions {
   readonly magpie: MagpieConfig;
   readonly sessionId?: string;
@@ -139,6 +156,14 @@ export interface CreateExecutionHostSessionOptions {
   readonly policy?: HostToolPolicy;
   /** Outward tool-argument and error redaction settings (default: fail-closed `'redact-all'`). */
   readonly redaction?: HostRedactionOptions;
+  /** Single-result UTF-8 byte limit for Host custom tool text outputs (default: 32 KiB, small-window aware). */
+  readonly toolOutput?: HostToolOutputOptions;
+  /**
+   * Optional Pi native compaction configuration (default disabled to preserve Stage 2.2 behavior).
+   * When enabled or when `compact()` is invoked manually, Host enforces fail-closed summary
+   * redaction via Pi's `session_before_compact` hook and official `compact()` function.
+   */
+  readonly compaction?: EngineCompactionConfig;
   /**
    * Maximum milliseconds `dispose()` waits for an aborted active run / in-flight tool execution
    * to settle before releasing host-owned tool resources. Default: `5000`.
@@ -172,9 +197,16 @@ export interface ExecutionHostSession {
   revokeAllTools(): void;
   /** Executes a prompt through the host with policy enforcement and fail-closed redaction. */
   prompt(input: string, options?: EnginePromptOptions): Promise<EngineRunResult>;
-  /** Aborts the active run (including pending async policy checks). Session remains reusable. */
+  /**
+   * Manually compacts the host session using Pi's native summarization with fail-closed
+   * argument/error redaction and sensitive-value protection.
+   */
+  compact(options?: EngineCompactOptions): Promise<EngineCompactResult>;
+  /** Aborts the active run or compaction (including pending async policy checks). Session remains reusable. */
   abort(): Promise<void>;
-  /** Returns deep-cloned, argument-redacted session messages (never raw engine history). */
+  /** Queries current context window occupancy, remaining budget, ratio/percent, and cumulative billing. */
+  getContextUsage(): EngineContextUsage;
+  /** Returns deep-cloned, argument-redacted snapshot of the current active session view (never raw engine history). */
   getMessages(): readonly AgentMessage[];
   /**
    * Idempotently stops accepting new calls, aborts active execution, disposes the owned

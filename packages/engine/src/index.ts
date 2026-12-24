@@ -3,6 +3,7 @@ export {
   assembleHostSystemPrompt,
   type CreateExecutionHostSessionOptions,
   createExecutionHostSession,
+  DEFAULT_TOOL_OUTPUT_MAX_BYTES,
   type ExecutionHostSession,
   formatTransientContext,
   HOST_TOOL_NAME_PATTERN,
@@ -14,17 +15,25 @@ export {
   type HostRedactionOptions,
   type HostToolDefinition,
   type HostToolInput,
+  type HostToolOutputOptions,
   type HostToolPolicy,
   type HostToolRegistration,
   isDefaultSensitiveArgKey,
   isValidHostToolName,
+  limitToolResultOutput,
   REDACTED_ERROR_FALLBACK,
   REDACTED_VALUE,
+  type ResolvedToolOutputLimits,
+  resolveToolOutputLimits,
+  sliceHeadUtf8,
+  sliceTailUtf8,
   type ToolArgRedactionMode,
   type ToolExecutionPolicyContext,
   type ToolPolicyDecision,
   type ToolPolicyDenyCode,
+  type ToolTextTruncationResult,
   TRANSIENT_CONTEXT_HEADER,
+  truncateToolOutputText,
   validateHostToolName,
 } from './host/index.js';
 export {
@@ -57,7 +66,10 @@ export {
   HeadlessResourceLoader,
   type HeadlessResourceLoaderOptions,
 } from './resourceLoader.js';
-export { createEngineSession } from './session.js';
+export {
+  createEngineSession,
+  resolveEffectiveCompactionSettings,
+} from './session.js';
 export {
   CATALOG_LOOKUP_TOOL_NAME,
   type CatalogLookupDetails,
@@ -75,7 +87,15 @@ export {
 } from './tools/glossaryLookup.js';
 export type {
   CatalogEntry,
+  CompactionOutcome,
+  CompactionReason,
+  CompactionSummaryRecord,
+  ContextUsageSource,
   CreateEngineSessionOptions,
+  EngineCompactionConfig,
+  EngineCompactOptions,
+  EngineCompactResult,
+  EngineContextUsage,
   EngineEvent,
   EngineEventBase,
   EnginePromptOptions,
@@ -87,6 +107,8 @@ export type {
   MagpieConfig,
   MagpieEnvConfigResult,
   ObservedToolCall,
+  ResolvedCompactionConfig,
+  SessionCumulativeUsage,
   TraceIds,
   TransientContextInput,
   TransientContextItem,

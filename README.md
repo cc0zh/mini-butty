@@ -132,9 +132,17 @@ pnpm verify:live
 - **快照隔离**：`tool_call_start.args`、`turn_end.usage`、`EngineRunResult.usage`、`EngineRunResult.toolCalls` 与 `session.getMessages()` 均返回独立快照，修改观察到的事件或返回值不会篡改真实工具执行参数或内部消息历史。
 - **多轮用量聚合 (`usage`)**：`EngineRunResult.usage` 聚合**单次 `prompt()` 运行内**所有实际报告了用量的轮次（不跨 `prompt()` 累计，保留合法 SDK 字段），每轮独立快照随 `turn_end.usage`（可选）输出；若上游网关未报告用量（或未完成有效轮次），`usage` 为 `undefined`。
 
-## 阶段 2.1 & 2.2 Execution Host（工具装配、提示词与临时上下文、撤权同步、缓存率观测）
+## 阶段 2.1 / 2.2 / 2.3 Execution Host（工具装配、提示词与临时上下文、上下文预算与安全原生压缩）
 
-在 `packages/engine/src/host/` 提供 `createExecutionHostSession`，在 `createEngineSession` 之上组合工具校验、实例级权限与动态撤权（含通过 Pi 公开 `setActiveToolsByName` 同步移除后续请求顶层 `tools` 声明）、失败关闭脱敏、幂等回收，以及阶段 2.2 的稳定提示词拼装、Windows 虚拟路径保护、单次请求级临时上下文（纯内存 `context` 钩子，不修改历史）与轻量输入 Token 缓存命中率观测（只读统计，支持 `verify:live` 输出）。详细职责、公开用法、统计口径与限制见 [packages/engine/src/host/README.md](packages/engine/src/host/README.md)。
+在 `packages/engine/src/host/` 提供 `createExecutionHostSession`，在 `createEngineSession` 之上组合：
+
+- **阶段 2.1**：工具校验与选择性装配、按实例隔离的权限与动态撤权、失败关闭脱敏、幂等回收。
+- **阶段 2.2**：稳定提示词拼装与 Windows 虚拟路径保护、单次请求级临时上下文（纯内存 `context` 钩子，不改历史）、撤权顶层 `tools` 声明同步与轻量输入 Token 缓存命中率观测。
+- **阶段 2.3**：Host 自定义工具单次输出 UTF-8 字节上限（默认 32 KiB，兼顾小窗口，头尾保留且不落盘）、复用 Pi `getContextUsage()`/`getSessionStats()` 的当前占用与预算查询（区分 `unknown`/`reported`/`estimated`/累积账单/`inputCache`），以及基于 Pi 官方 `session_before_compact` 与 `compact()` 的安全原生压缩（阈值自动压缩、手动 `compact()`、受限单次溢出恢复、摘要前后脱敏保护与 `transientContext`/撤权隔离）。
+
+详细职责、默认值、统计口径与局限见 [packages/engine/src/host/README.md](packages/engine/src/host/README.md)。
+
+> `getMessages()` 返回的是**当前活跃会话视图**（压缩后由 Pi 会话投影生成，包含 `compactionSummary` 与保留片段，不含已被摘要替换的更早原始消息）。
 
 ## 范围与已知限制
 
