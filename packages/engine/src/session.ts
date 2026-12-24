@@ -213,221 +213,255 @@ export async function createEngineSession(
         timestampMs: Date.now(),
       });
 
-      emit({
-        ...nextBase(),
-        type: 'run_start',
-        inputLength: input.length,
-      });
+      let unsubscribe: (() => void) | undefined;
+      let onAbortSignal: (() => void) | undefined;
+      let sessionRunStarted = false;
 
-      if (promptOptions?.signal?.aborted) {
+      try {
         emit({
           ...nextBase(),
-          type: 'session_settled',
-          aborted: true,
+          type: 'run_start',
+          inputLength: input.length,
         });
+
+        if (promptOptions?.signal?.aborted) {
+          emit({
+            ...nextBase(),
+            type: 'session_settled',
+            aborted: true,
+          });
+          const durationMs = performance.now() - startedAt;
+          emit({
+            ...nextBase(),
+            type: 'run_end',
+            outcome: 'aborted',
+            settled: true,
+            durationMs,
+          });
+          return {
+            sessionId: session.sessionId,
+            runId,
+            outcome: 'aborted',
+            settled: true,
+            text: '',
+            streamedText: '',
+            toolCalls: [],
+            events,
+            durationMs,
+          };
+        }
+
+        let turnIndex = 0;
+        let streamedText = '';
+        let currentTurnStreamedText = '';
+        let lastAssistantMessage: AssistantMessage | undefined;
+        let settled = false;
+        let settledAborted = false;
+        let externalAborted = false;
+        let promptThrownError: string | undefined;
+
+        const pendingTools = new Map<string, { toolName: string; args: unknown }>();
+        const toolCalls: ObservedToolCall[] = [];
+
+        unsubscribe = session.subscribe((event: AgentSessionEvent) => {
+          switch (event.type) {
+            case 'turn_start': {
+              turnIndex += 1;
+              currentTurnStreamedText = '';
+              lastAssistantMessage = undefined;
+              emit({
+                ...nextBase(),
+                type: 'turn_start',
+                turnIndex,
+              });
+              break;
+            }
+            case 'message_update': {
+              if (event.assistantMessageEvent.type === 'text_delta') {
+                const delta = event.assistantMessageEvent.delta;
+                streamedText += delta;
+                currentTurnStreamedText += delta;
+                emit({
+                  ...nextBase(),
+                  type: 'text_delta',
+                  delta,
+                });
+              }
+              break;
+            }
+            case 'tool_execution_start': {
+              pendingTools.set(event.toolCallId, {
+                toolName: event.toolName,
+                args: event.args,
+              });
+              emit({
+                ...nextBase(),
+                type: 'tool_call_start',
+                toolCallId: event.toolCallId,
+                toolName: event.toolName,
+                args: event.args,
+              });
+              break;
+            }
+            case 'tool_execution_end': {
+              const started = pendingTools.get(event.toolCallId);
+              pendingTools.delete(event.toolCallId);
+              const resultText = extractToolResultText(event.result);
+              const observed: ObservedToolCall = {
+                toolCallId: event.toolCallId,
+                toolName: event.toolName,
+                args: started?.args,
+                isError: event.isError,
+                resultText,
+                ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
+              };
+              toolCalls.push(observed);
+              emit({
+                ...nextBase(),
+                type: 'tool_call_end',
+                toolCallId: event.toolCallId,
+                toolName: event.toolName,
+                isError: event.isError,
+                resultText,
+                ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
+              });
+              break;
+            }
+            case 'turn_end': {
+              let stopReason: StopReason | undefined;
+              if (isAssistantMessage(event.message)) {
+                lastAssistantMessage = event.message;
+                stopReason = event.message.stopReason;
+              }
+              emit({
+                ...nextBase(),
+                type: 'turn_end',
+                turnIndex,
+                toolResultCount: event.toolResults.length,
+                ...(stopReason !== undefined ? { stopReason } : {}),
+              });
+              break;
+            }
+            case 'agent_end': {
+              emit({
+                ...nextBase(),
+                type: 'agent_end',
+                willRetry: event.willRetry,
+                messageCount: event.messages.length,
+              });
+              break;
+            }
+            case 'agent_settled': {
+              settled = true;
+              settledAborted = event.aborted;
+              emit({
+                ...nextBase(),
+                type: 'session_settled',
+                aborted: event.aborted,
+              });
+              break;
+            }
+            default:
+              break;
+          }
+        });
+
+        onAbortSignal = () => {
+          externalAborted = true;
+          void session.abort();
+        };
+        promptOptions?.signal?.addEventListener('abort', onAbortSignal, { once: true });
+
+        sessionRunStarted = true;
+        try {
+          await session.prompt(input, { expandPromptTemplates: false });
+        } catch (error) {
+          promptThrownError = formatErrorMessage(error);
+        } finally {
+          await session.waitForIdle();
+          if (onAbortSignal) {
+            promptOptions?.signal?.removeEventListener('abort', onAbortSignal);
+            onAbortSignal = undefined;
+          }
+          if (unsubscribe) {
+            unsubscribe();
+            unsubscribe = undefined;
+          }
+        }
+
+        if (!settled && session.isIdle) {
+          settled = true;
+          emit({
+            ...nextBase(),
+            type: 'session_settled',
+            aborted: externalAborted,
+          });
+        }
+
+        const stopReason = lastAssistantMessage?.stopReason;
+        const assistantError = lastAssistantMessage?.errorMessage;
+        const isAborted = externalAborted || settledAborted || stopReason === 'aborted';
+        const errorMessage = promptThrownError ?? assistantError;
+
+        let outcome: EngineRunOutcome;
+        if (isAborted) {
+          outcome = 'aborted';
+        } else if (promptThrownError !== undefined || stopReason === 'error') {
+          outcome = 'failed';
+        } else {
+          outcome = 'completed';
+        }
+
+        // Only reflect the final turn's output; never fall back to earlier turns' preamble text
+        // when the final turn returned empty text or failed.
+        const finalText =
+          outcome === 'failed'
+            ? ''
+            : lastAssistantMessage !== undefined
+              ? extractTextFromAssistantMessage(lastAssistantMessage)
+              : currentTurnStreamedText;
         const durationMs = performance.now() - startedAt;
+        const usage: Usage | undefined = lastAssistantMessage?.usage;
+
         emit({
           ...nextBase(),
           type: 'run_end',
-          outcome: 'aborted',
-          settled: true,
+          outcome,
+          settled: settled && session.isIdle,
           durationMs,
+          ...(errorMessage !== undefined ? { errorMessage } : {}),
         });
-        activeRun = false;
+
         return {
           sessionId: session.sessionId,
           runId,
-          outcome: 'aborted',
-          settled: true,
-          text: '',
-          streamedText: '',
-          toolCalls: [],
+          outcome,
+          settled: settled && session.isIdle,
+          text: finalText,
+          streamedText,
+          toolCalls,
           events,
           durationMs,
+          ...(stopReason !== undefined ? { stopReason } : {}),
+          ...(errorMessage !== undefined ? { errorMessage } : {}),
+          ...(usage !== undefined ? { usage } : {}),
         };
-      }
-
-      let turnIndex = 0;
-      let streamedText = '';
-      let lastAssistantMessage: AssistantMessage | undefined;
-      let settled = false;
-      let settledAborted = false;
-      let externalAborted = false;
-      let promptThrownError: string | undefined;
-
-      const pendingTools = new Map<string, { toolName: string; args: unknown }>();
-      const toolCalls: ObservedToolCall[] = [];
-
-      const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
-        switch (event.type) {
-          case 'turn_start': {
-            turnIndex += 1;
-            emit({
-              ...nextBase(),
-              type: 'turn_start',
-              turnIndex,
-            });
-            break;
-          }
-          case 'message_update': {
-            if (event.assistantMessageEvent.type === 'text_delta') {
-              const delta = event.assistantMessageEvent.delta;
-              streamedText += delta;
-              emit({
-                ...nextBase(),
-                type: 'text_delta',
-                delta,
-              });
-            }
-            break;
-          }
-          case 'tool_execution_start': {
-            pendingTools.set(event.toolCallId, {
-              toolName: event.toolName,
-              args: event.args,
-            });
-            emit({
-              ...nextBase(),
-              type: 'tool_call_start',
-              toolCallId: event.toolCallId,
-              toolName: event.toolName,
-              args: event.args,
-            });
-            break;
-          }
-          case 'tool_execution_end': {
-            const started = pendingTools.get(event.toolCallId);
-            pendingTools.delete(event.toolCallId);
-            const resultText = extractToolResultText(event.result);
-            const observed: ObservedToolCall = {
-              toolCallId: event.toolCallId,
-              toolName: event.toolName,
-              args: started?.args,
-              isError: event.isError,
-              resultText,
-              ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
-            };
-            toolCalls.push(observed);
-            emit({
-              ...nextBase(),
-              type: 'tool_call_end',
-              toolCallId: event.toolCallId,
-              toolName: event.toolName,
-              isError: event.isError,
-              resultText,
-              ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
-            });
-            break;
-          }
-          case 'turn_end': {
-            let stopReason: StopReason | undefined;
-            if (isAssistantMessage(event.message)) {
-              lastAssistantMessage = event.message;
-              stopReason = event.message.stopReason;
-            }
-            emit({
-              ...nextBase(),
-              type: 'turn_end',
-              turnIndex,
-              toolResultCount: event.toolResults.length,
-              ...(stopReason !== undefined ? { stopReason } : {}),
-            });
-            break;
-          }
-          case 'agent_end': {
-            emit({
-              ...nextBase(),
-              type: 'agent_end',
-              willRetry: event.willRetry,
-              messageCount: event.messages.length,
-            });
-            break;
-          }
-          case 'agent_settled': {
-            settled = true;
-            settledAborted = event.aborted;
-            emit({
-              ...nextBase(),
-              type: 'session_settled',
-              aborted: event.aborted,
-            });
-            break;
-          }
-          default:
-            break;
-        }
-      });
-
-      const onAbortSignal = () => {
-        externalAborted = true;
-        void session.abort();
-      };
-      promptOptions?.signal?.addEventListener('abort', onAbortSignal, { once: true });
-
-      try {
-        await session.prompt(input, { expandPromptTemplates: false });
-      } catch (error) {
-        promptThrownError = formatErrorMessage(error);
       } finally {
-        try {
-          await session.waitForIdle();
-        } finally {
-          promptOptions?.signal?.removeEventListener('abort', onAbortSignal);
-          unsubscribe();
-          activeRun = false;
+        if (sessionRunStarted && !session.isIdle) {
+          try {
+            await session.waitForIdle();
+          } catch {
+            // Ensure activeRun is always released even if waitForIdle rejects during cleanup.
+          }
         }
+        if (onAbortSignal) {
+          promptOptions?.signal?.removeEventListener('abort', onAbortSignal);
+        }
+        if (unsubscribe) {
+          unsubscribe();
+        }
+        activeRun = false;
       }
-
-      if (!settled && session.isIdle) {
-        settled = true;
-        emit({
-          ...nextBase(),
-          type: 'session_settled',
-          aborted: externalAborted,
-        });
-      }
-
-      const stopReason = lastAssistantMessage?.stopReason;
-      const assistantError = lastAssistantMessage?.errorMessage;
-      const isAborted = externalAborted || settledAborted || stopReason === 'aborted';
-      const errorMessage = promptThrownError ?? assistantError;
-
-      let outcome: EngineRunOutcome;
-      if (isAborted) {
-        outcome = 'aborted';
-      } else if (promptThrownError !== undefined || stopReason === 'error') {
-        outcome = 'failed';
-      } else {
-        outcome = 'completed';
-      }
-
-      const finalText = extractTextFromAssistantMessage(lastAssistantMessage) || streamedText;
-      const durationMs = performance.now() - startedAt;
-      const usage: Usage | undefined = lastAssistantMessage?.usage;
-
-      emit({
-        ...nextBase(),
-        type: 'run_end',
-        outcome,
-        settled: settled && session.isIdle,
-        durationMs,
-        ...(errorMessage !== undefined ? { errorMessage } : {}),
-      });
-
-      return {
-        sessionId: session.sessionId,
-        runId,
-        outcome,
-        settled: settled && session.isIdle,
-        text: finalText,
-        streamedText,
-        toolCalls,
-        events,
-        durationMs,
-        ...(stopReason !== undefined ? { stopReason } : {}),
-        ...(errorMessage !== undefined ? { errorMessage } : {}),
-        ...(usage !== undefined ? { usage } : {}),
-      };
     },
     async abort(): Promise<void> {
       if (disposed) {

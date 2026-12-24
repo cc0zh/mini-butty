@@ -1,7 +1,13 @@
-import type { Model, OpenAICompletionsCompat } from '@earendil-works/pi-ai';
+import { validateHeaderName, validateHeaderValue } from 'node:http';
+import type { Model, OpenAICompletionsCompat, OpenAIResponsesCompat } from '@earendil-works/pi-ai';
 import type { ProviderConfig } from '@earendil-works/pi-coding-agent';
-import type { MagpieConfig, MagpieEnvConfigResult } from './types.js';
+import type { MagpieApi, MagpieConfig, MagpieEnvConfigResult } from './types.js';
 
+export const DEFAULT_MAGPIE_API: MagpieApi = 'openai-completions';
+export const SUPPORTED_MAGPIE_APIS: readonly MagpieApi[] = Object.freeze([
+  'openai-completions',
+  'openai-responses',
+]);
 export const DEFAULT_MAGPIE_PROVIDER_ID = 'magpie';
 export const DEFAULT_MAGPIE_CONTEXT_WINDOW = 128_000;
 export const DEFAULT_MAGPIE_MAX_TOKENS = 4_096;
@@ -11,6 +17,7 @@ export const MAGPIE_ENV_VARS = {
   baseUrl: 'MAGPIE_BASE_URL',
   model: 'MAGPIE_MODEL',
   apiKey: 'MAGPIE_API_KEY',
+  api: 'MAGPIE_API',
   providerId: 'MAGPIE_PROVIDER_ID',
   timeoutMs: 'MAGPIE_TIMEOUT_MS',
   maxTokens: 'MAGPIE_MAX_TOKENS',
@@ -19,13 +26,27 @@ export const MAGPIE_ENV_VARS = {
 } as const;
 
 export interface ResolvedMagpieRegistration {
+  readonly api: MagpieApi;
   readonly providerId: string;
   readonly modelId: string;
   readonly baseUrl: string;
   readonly apiKey: string;
   readonly timeoutMs: number;
   readonly providerConfig: ProviderConfig;
-  readonly fallbackModel: Model<'openai-completions'>;
+  readonly fallbackModel: Model<'openai-completions'> | Model<'openai-responses'>;
+}
+
+function normalizeMagpieApi(raw: string | undefined): MagpieApi {
+  if (raw === undefined) {
+    return DEFAULT_MAGPIE_API;
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'openai-completions' || normalized === 'openai-responses') {
+    return normalized;
+  }
+  throw new Error(
+    `Magpie api must be one of: ${SUPPORTED_MAGPIE_APIS.join(', ')}, got "${raw.trim()}"`
+  );
 }
 
 function normalizeHttpUrl(raw: string): string {
@@ -65,6 +86,16 @@ function escapePiConfigLiteral(value: string): string {
   return escapedDollar.startsWith('!') ? `$${escapedDollar}` : escapedDollar;
 }
 
+function validateHttpHeader(name: string, value: string): void {
+  try {
+    validateHeaderName(name);
+    validateHeaderValue(name, value);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`Invalid Magpie HTTP header "${name}": ${detail}`);
+  }
+}
+
 function normalizeHeaders(
   headers: Readonly<Record<string, string>> | undefined
 ): Record<string, string> | undefined {
@@ -74,12 +105,7 @@ function normalizeHeaders(
   const normalized: Record<string, string> = {};
   for (const [rawKey, value] of Object.entries(headers)) {
     const key = rawKey.trim();
-    if (!key) {
-      throw new Error('Magpie header names must be non-empty strings.');
-    }
-    if (/[\r\n]/u.test(key) || /[\r\n]/u.test(value)) {
-      throw new Error(`Magpie header "${key}" must not contain CR/LF characters.`);
-    }
+    validateHttpHeader(key, value);
     normalized[key] = value;
   }
   return Object.keys(normalized).length > 0 ? normalized : undefined;
@@ -99,6 +125,7 @@ function escapeHeadersForProviderConfig(
 }
 
 export function createMagpieRegistration(config: MagpieConfig): ResolvedMagpieRegistration {
+  const api = normalizeMagpieApi(config.api);
   const baseUrl = normalizeHttpUrl(config.baseUrl);
   const modelId = config.modelId.trim();
   if (!modelId) {
@@ -122,6 +149,67 @@ export function createMagpieRegistration(config: MagpieConfig): ResolvedMagpieRe
   const maxTokens = assertPositiveInteger('maxTokens', config.maxTokens, DEFAULT_MAGPIE_MAX_TOKENS);
   const timeoutMs = assertPositiveInteger('timeoutMs', config.timeoutMs, DEFAULT_MAGPIE_TIMEOUT_MS);
 
+  const modelName = config.modelName?.trim() || modelId;
+  const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  const headers = normalizeHeaders(config.headers);
+  const providerHeaders = escapeHeadersForProviderConfig(headers);
+
+  if (api === 'openai-responses') {
+    const compat: OpenAIResponsesCompat = {
+      supportsDeveloperRole: false,
+      sessionAffinityFormat: 'openai',
+      promptCacheKeyMode: 'enabled',
+      supportsMaxOutputTokens: true,
+      ...(config.compat as Partial<OpenAIResponsesCompat> | undefined),
+    };
+
+    const providerConfig: ProviderConfig = {
+      baseUrl,
+      api: 'openai-responses',
+      authHeader: true,
+      ...(providerHeaders ? { headers: providerHeaders } : {}),
+      models: [
+        {
+          id: modelId,
+          name: modelName,
+          api: 'openai-responses',
+          reasoning: false,
+          input: ['text'],
+          cost,
+          contextWindow,
+          maxTokens,
+          compat,
+        },
+      ],
+    };
+
+    const fallbackModel: Model<'openai-responses'> = {
+      id: modelId,
+      name: modelName,
+      api: 'openai-responses',
+      provider: providerId,
+      baseUrl,
+      reasoning: false,
+      input: ['text'],
+      cost,
+      contextWindow,
+      maxTokens,
+      compat,
+      ...(headers ? { headers } : {}),
+    };
+
+    return {
+      api,
+      providerId,
+      modelId,
+      baseUrl,
+      apiKey,
+      timeoutMs,
+      providerConfig,
+      fallbackModel,
+    };
+  }
+
   // Standard Pi SDK OpenAI-compatible session/cache hints (overridable via `config.compat`).
   // Do NOT assume `x-session-affinity` or `prompt_cache_key` equals Magpie-proprietary routing;
   // pass any gateway-specific session routing headers explicitly via `config.headers` / `MAGPIE_HEADERS_JSON`.
@@ -133,13 +221,8 @@ export function createMagpieRegistration(config: MagpieConfig): ResolvedMagpieRe
     sendSessionAffinityHeaders: true,
     sessionAffinityFormat: 'openai',
     promptCacheKeyMode: 'enabled',
-    ...config.compat,
+    ...(config.compat as Partial<OpenAICompletionsCompat> | undefined),
   };
-
-  const modelName = config.modelName?.trim() || modelId;
-  const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-  const headers = normalizeHeaders(config.headers);
-  const providerHeaders = escapeHeadersForProviderConfig(headers);
 
   const providerConfig: ProviderConfig = {
     baseUrl,
@@ -177,6 +260,7 @@ export function createMagpieRegistration(config: MagpieConfig): ResolvedMagpieRe
   };
 
   return {
+    api,
     providerId,
     modelId,
     baseUrl,
@@ -231,7 +315,26 @@ export function loadMagpieConfigFromEnv(
     }
   }
 
-  const providerId = env[MAGPIE_ENV_VARS.providerId]?.trim() || undefined;
+  let api: MagpieApi | undefined;
+  const rawApi = env[MAGPIE_ENV_VARS.api];
+  if (rawApi !== undefined) {
+    try {
+      api = normalizeMagpieApi(rawApi);
+    } catch {
+      invalid.push(`${MAGPIE_ENV_VARS.api} must be one of: ${SUPPORTED_MAGPIE_APIS.join(', ')}`);
+    }
+  }
+
+  let providerId: string | undefined;
+  const rawProviderId = env[MAGPIE_ENV_VARS.providerId];
+  if (rawProviderId !== undefined) {
+    const trimmedProviderId = rawProviderId.trim();
+    if (!trimmedProviderId) {
+      invalid.push(`${MAGPIE_ENV_VARS.providerId} must be a non-empty string`);
+    } else {
+      providerId = trimmedProviderId;
+    }
+  }
   const timeoutMs = parseOptionalPositiveIntEnv(env, MAGPIE_ENV_VARS.timeoutMs, invalid);
   const maxTokens = parseOptionalPositiveIntEnv(env, MAGPIE_ENV_VARS.maxTokens, invalid);
   const contextWindow = parseOptionalPositiveIntEnv(env, MAGPIE_ENV_VARS.contextWindow, invalid);
@@ -247,17 +350,15 @@ export function loadMagpieConfigFromEnv(
         const record: Record<string, string> = {};
         for (const [rawKey, value] of Object.entries(parsed)) {
           const key = rawKey.trim();
-          if (!key) {
-            invalid.push(`${MAGPIE_ENV_VARS.headersJson} header names must be non-empty strings`);
-            break;
-          }
           if (typeof value !== 'string') {
             invalid.push(`${MAGPIE_ENV_VARS.headersJson} values must all be strings`);
             break;
           }
-          if (/[\r\n]/u.test(key) || /[\r\n]/u.test(value)) {
+          try {
+            validateHttpHeader(key, value);
+          } catch {
             invalid.push(
-              `${MAGPIE_ENV_VARS.headersJson} headers must not contain CR/LF characters`
+              `${MAGPIE_ENV_VARS.headersJson} contains an invalid HTTP header name or value`
             );
             break;
           }
@@ -280,6 +381,7 @@ export function loadMagpieConfigFromEnv(
     baseUrl: normalizedBaseUrl,
     modelId: rawModel,
     apiKey: rawApiKey,
+    ...(api ? { api } : {}),
     ...(providerId ? { providerId } : {}),
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     ...(maxTokens !== undefined ? { maxTokens } : {}),

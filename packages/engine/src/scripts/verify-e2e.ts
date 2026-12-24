@@ -56,6 +56,77 @@ async function main(): Promise<void> {
   const server = await startMockMagpieServer(async (ctx) => {
     const sid =
       ctx.request.sessionHeader ?? ctx.request.headers['x-explicit-session-route'] ?? 'missing';
+
+    if (ctx.request.url === '/v1/responses') {
+      const items = ctx.request.body.input ?? [];
+      let lastUserIdx = -1;
+      for (let i = items.length - 1; i >= 0; i -= 1) {
+        if (items[i]?.role === 'user') {
+          lastUserIdx = i;
+          break;
+        }
+      }
+      const lastUser = lastUserIdx >= 0 ? items[lastUserIdx] : undefined;
+      const userText =
+        typeof lastUser?.content === 'string'
+          ? lastUser.content
+          : Array.isArray(lastUser?.content)
+            ? lastUser.content
+                .map((p) => (typeof p === 'object' && p && 'text' in p ? String(p.text) : ''))
+                .join('')
+            : '';
+      const fnOutput = items
+        .slice(lastUserIdx + 1)
+        .find((item) => item.type === 'function_call_output');
+
+      if (userText.startsWith('__SLOW_CANCEL__')) {
+        await ctx.sendResponsesTextChunks(['响应慢片1|', '响应慢片2|', '响应慢片3'], {
+          delayMs: 120,
+        });
+        return;
+      }
+
+      if (userText.startsWith('__TOOL__:')) {
+        const targetId = userText.slice('__TOOL__:'.length).trim();
+        if (!fnOutput) {
+          await ctx.sendResponsesToolCall({
+            callId: `call_resp_${sid}_${targetId}`,
+            itemId: `fc_resp_${ctx.request.id}`,
+            name: CATALOG_LOOKUP_TOOL_NAME,
+            argumentsJson: JSON.stringify({ id: targetId }),
+            splitArguments: true,
+          });
+          return;
+        }
+        const parsed = JSON.parse(String(fnOutput.output)) as {
+          found: boolean;
+          normalizedId: string;
+          entry?: { title: string };
+        };
+        await ctx.sendResponsesTextChunks(
+          [
+            `响应回填(${fnOutput.call_id}):`,
+            parsed.found
+              ? `${parsed.normalizedId}=${parsed.entry?.title}`
+              : `${parsed.normalizedId}=NOT_FOUND`,
+          ],
+          { splitUtf8Bytes: true, lineEnding: '\r\n', includeKeepAliveComments: true }
+        );
+        return;
+      }
+
+      await ctx.sendResponsesTextChunks(
+        [`响应回显[${sid}]`, ` len=${userText.length} `, '中文✅'],
+        {
+          splitUtf8Bytes: true,
+          lineEnding: '\r\n',
+          includeKeepAliveComments: true,
+          usage: { prompt_tokens: 8, completion_tokens: 9, total_tokens: 17 },
+        }
+      );
+      return;
+    }
+
     const messages = ctx.request.body.messages ?? [];
     let lastUserIndex = -1;
     for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -328,6 +399,58 @@ async function main(): Promise<void> {
       });
     } finally {
       headerSession.dispose();
+    }
+
+    // Scenario F: Explicit openai-responses protocol (streaming Chinese + call_id tool round-trip + abort + reuse)
+    const beforeRespIdx = server.requests.length;
+    const respSession = await createEngineSession({
+      sessionId: 'e2e-resp-06',
+      cwd: VIRTUAL_E2E_CWD,
+      customTools: [createCatalogLookupTool()],
+      magpie: {
+        api: 'openai-responses',
+        baseUrl: server.baseUrl,
+        modelId: 'magpie-e2e-resp',
+        apiKey: 'e2e-key-resp',
+        headers: { 'x-explicit-session-route': 'resp-route-06' },
+      },
+    });
+    try {
+      const respTool = await respSession.prompt('__TOOL__:MB-001', { runId: 'e2e-resp-tool' });
+      assert.equal(respTool.outcome, 'completed');
+      assert.equal(respTool.settled, true);
+      assert.equal(respTool.text, '响应回填(call_resp_e2e-resp-06_MB-001):MB-001=无界面执行内核');
+
+      const respAbortCtrl = new AbortController();
+      const respAborted = await respSession.prompt('__SLOW_CANCEL__', {
+        runId: 'e2e-resp-abort',
+        signal: respAbortCtrl.signal,
+        onEvent: (ev) => {
+          if (ev.type === 'text_delta' && !respAbortCtrl.signal.aborted) {
+            respAbortCtrl.abort();
+          }
+        },
+      });
+      assert.equal(respAborted.outcome, 'aborted');
+      assert.equal(respAborted.settled, true);
+
+      const respReuse = await respSession.prompt('复测', { runId: 'e2e-resp-reuse' });
+      assert.equal(respReuse.outcome, 'completed');
+      assert.equal(respReuse.text, '响应回显[e2e-resp-06] len=2 中文✅');
+
+      const respReqs = server.requests.slice(beforeRespIdx);
+      assert.equal(respReqs.length, 4);
+      assert.ok(respReqs.every((r) => r.url === '/v1/responses'));
+      assert.ok(respReqs.every((r) => r.headers['x-explicit-session-route'] === 'resp-route-06'));
+
+      results.push({
+        name: 'openai_responses_stream_tool_abort_reuse',
+        passed: true,
+        detail:
+          '/v1/responses streaming Chinese + call_id function_call_output + abort + reuse passed',
+      });
+    } finally {
+      respSession.dispose();
     }
 
     const summary = {

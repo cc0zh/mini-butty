@@ -72,33 +72,35 @@ pnpm verify:live                # 有条件的最小真实 Magpie 网关验证�
 
 ## Magpie 环境变量与安全本机配置
 
-`loadMagpieConfigFromEnv` **仅读取显式 `MAGPIE_*` 环境变量**，不读取 `~/.pi` / `PI_CODING_AGENT_DIR` / 其他 provider 环境变量，也不回退到隐式凭据。
+`loadMagpieConfigFromEnv` **仅读取显式 `MAGPIE_*` 环境变量**，不读取 `~/.pi` / `PI_CODING_AGENT_DIR` / 其他 provider 环境变量，也不回退到隐式凭据。引擎按所选 `MAGPIE_API` 直接走官方 Pi SDK 对应协议，**不做自动试探或协议回退**，避免双请求。
 
-> **安全提示**：密钥请**仅在用户本机终端会话中通过环境变量临时注入**（或使用受控本机密钥管理工具注入进程环境），**禁止在对话中发送密钥**，也不要把密钥写入仓库文件。
+> **安全提示**：密钥请**仅在用户本机终端会话中通过环境变量临时注入**（或使用受控本机密钥管理工具注入进程环境），**禁止在对话中发送密钥**，也不要把密钥、账户或凭据写入仓库文件。
 
-| 变量名                  | 必填 | 说明                                                                             |
-| ----------------------- | ---- | -------------------------------------------------------------------------------- |
-| `MAGPIE_BASE_URL`       | 是   | OpenAI-compatible 网关根地址（`http://` 或 `https://`，如 `https://<host>/v1`）  |
-| `MAGPIE_MODEL`          | 是   | 网关上的显式模型 ID                                                              |
-| `MAGPIE_API_KEY`        | 是   | Bearer 鉴权密钥（仅存入内存 `InMemoryCredentialStore`，不落盘、不输出）          |
-| `MAGPIE_PROVIDER_ID`    | 否   | 隔离运行时的 provider 标识，默认 `magpie`                                        |
-| `MAGPIE_TIMEOUT_MS`     | 否   | 单次请求 HTTP 空闲超时（毫秒正整数），默认 `60000`                               |
-| `MAGPIE_MAX_TOKENS`     | 否   | 输出 token 上限（正整数），默认 `4096`（`verify:live` 上限封顶为 `128`）         |
-| `MAGPIE_CONTEXT_WINDOW` | 否   | 上下文窗口大小（正整数），默认 `128000`                                          |
-| `MAGPIE_HEADERS_JSON`   | 否   | 附加静态请求头 JSON 对象（值须为字符串，按字面量透传，不做壳命令或环境变量展开） |
+| 变量名                  | 必填 | 说明                                                                                                                                   |
+| ----------------------- | ---- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `MAGPIE_BASE_URL`       | 是   | 网关根地址（`http://` 或 `https://`，本机回环如 `http://127.0.0.1:<port>/v1`）                                                         |
+| `MAGPIE_MODEL`          | 是   | 网关上的显式模型 ID（例如已配置的低用量模型 `deepseek/deepseek-flash`）                                                                |
+| `MAGPIE_API_KEY`        | 是   | Bearer 鉴权密钥（仅存入内存 `InMemoryCredentialStore`，不落盘、不输出）                                                                |
+| `MAGPIE_API`            | 否   | 显式协议：`openai-completions`（默认，`/v1/chat/completions`）或 `openai-responses`（`/v1/responses`）；未知值直接报错，不自动探测回退 |
+| `MAGPIE_PROVIDER_ID`    | 否   | 隔离运行时的 provider 标识，默认 `magpie`（显式传入全空白将被拒绝）                                                                    |
+| `MAGPIE_TIMEOUT_MS`     | 否   | 单次请求 HTTP 空闲超时（毫秒正整数），默认 `60000`                                                                                     |
+| `MAGPIE_MAX_TOKENS`     | 否   | 输出 token 上限（正整数），默认 `4096`（`verify:live` 上限封顶为 `128`）                                                               |
+| `MAGPIE_CONTEXT_WINDOW` | 否   | 上下文窗口大小（正整数），默认 `128000`                                                                                                |
+| `MAGPIE_HEADERS_JSON`   | 否   | 附加静态请求头 JSON 对象（使用 Node 标准库校验合法头名/头值，按字面量透传，不做壳命令或环境变量展开）                                  |
 
 ### 显式会话路由头说明
 
 - 需向网关传递显式会话路由头时，请通过 `magpie.headers` 或 `MAGPIE_HEADERS_JSON` 显式配置；引擎会对值做字面量转义，确保包含 `!` / `$` 等字符时原样透传而不触发 Pi SDK 的命令/环境变量求值。
-- Pi SDK 默认在 `compat` 中发送的 `session_id`、`x-client-request-id`、`x-session-affinity` 及请求体 `prompt_cache_key` 属于**标准 OpenAI-compatible 亲和/缓存提示字段，不得推断为 Magpie 专用路由协议**；如需关闭，可在 `magpie.compat` 中显式设置 `sendSessionAffinityHeaders: false`、`promptCacheKeyMode: 'disabled'`，此时显式 `magpie.headers` 仍独立透传。
+- Pi SDK 默认在 `compat` 中发送的 `session_id` / `session-id`、`x-client-request-id`、`x-session-affinity` 及请求体 `prompt_cache_key` 属于**标准 OpenAI-compatible 亲和/缓存提示字段，不得推断为 Magpie 专用路由协议**；显式 `magpie.headers` 在 `openai-completions` 与 `openai-responses` 两种协议下均独立透传。
 
 ### 本机安全联调命令示例
 
 ```powershell
-# PowerShell（仅作用于当前终端会话，勿提交或粘贴密钥到对话）
-$env:MAGPIE_BASE_URL="https://<magpie-host>/v1"
-$env:MAGPIE_MODEL="<model-id>"
-$env:MAGPIE_API_KEY="<your-key>"
+# PowerShell（本机回环 Magpie 网关 + openai-responses 示例；仅作用于当前终端会话，勿提交或粘贴密钥）
+$env:MAGPIE_BASE_URL="http://127.0.0.1:<port>/v1"
+$env:MAGPIE_API="openai-responses"        # 或省略 / 设为 openai-completions
+$env:MAGPIE_MODEL="<configured-model-id>" # 如 deepseek/deepseek-flash
+$env:MAGPIE_API_KEY="<your-local-key>"
 # 如网关需要显式会话路由头，可附加：
 # $env:MAGPIE_HEADERS_JSON='{"x-magpie-session":"live-check-01"}'
 pnpm verify:live

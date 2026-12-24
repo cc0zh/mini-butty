@@ -10,13 +10,50 @@ describe('magpie configuration', () => {
       apiKey: 'test-key-literal-$ENV-!cmd',
     });
 
+    expect(reg.api).toBe('openai-completions');
     expect(reg.baseUrl).toBe('https://magpie.example.invalid/v1');
     expect(reg.providerId).toBe('magpie');
     expect(reg.providerConfig.api).toBe('openai-completions');
     expect(reg.providerConfig.authHeader).toBe(true);
-    expect(reg.fallbackModel.compat?.sendSessionAffinityHeaders).toBe(true);
+    expect(reg.fallbackModel.api).toBe('openai-completions');
+    if (reg.fallbackModel.api === 'openai-completions') {
+      expect(reg.fallbackModel.compat?.sendSessionAffinityHeaders).toBe(true);
+      expect(reg.fallbackModel.compat?.sessionAffinityFormat).toBe('openai');
+      expect(reg.fallbackModel.compat?.promptCacheKeyMode).toBe('enabled');
+    }
+  });
+
+  it('registers explicit openai-responses protocol without auto-fallback and rejects unknown api', () => {
+    const reg = createMagpieRegistration({
+      api: 'openai-responses',
+      baseUrl: 'http://127.0.0.1:3425/v1/',
+      modelId: 'deepseek/deepseek-flash',
+      apiKey: 'local-test-key',
+    });
+
+    expect(reg.api).toBe('openai-responses');
+    expect(reg.providerConfig.api).toBe('openai-responses');
+    expect(reg.fallbackModel.api).toBe('openai-responses');
     expect(reg.fallbackModel.compat?.sessionAffinityFormat).toBe('openai');
     expect(reg.fallbackModel.compat?.promptCacheKeyMode).toBe('enabled');
+
+    expect(() =>
+      createMagpieRegistration({
+        api: 'anthropic-messages' as never,
+        baseUrl: 'http://127.0.0.1:3425/v1',
+        modelId: 'm',
+        apiKey: 'k',
+      })
+    ).toThrow(/openai-completions, openai-responses/);
+
+    expect(() =>
+      createMagpieRegistration({
+        api: '   ' as never,
+        baseUrl: 'http://127.0.0.1:3425/v1',
+        modelId: 'm',
+        apiKey: 'k',
+      })
+    ).toThrow(/openai-completions, openai-responses/);
   });
 
   it('rejects missing or invalid explicit configuration values', () => {
@@ -94,11 +131,37 @@ describe('magpie configuration', () => {
     expect(crlfHeaders.ok).toBe(false);
     if (!crlfHeaders.ok) {
       expect(JSON.stringify(crlfHeaders)).not.toContain('secret-never-appear-crlf');
-      expect(crlfHeaders.invalid[0]).toContain('CR/LF');
+      expect(crlfHeaders.invalid[0]).toContain('invalid HTTP header');
+    }
+
+    const responsesEnv = loadMagpieConfigFromEnv({
+      MAGPIE_BASE_URL: 'http://127.0.0.1:3425/v1',
+      MAGPIE_API: '  OPENAI-RESPONSES  ',
+      MAGPIE_MODEL: 'deepseek/deepseek-flash',
+      MAGPIE_API_KEY: 'k-resp',
+    });
+    expect(responsesEnv.ok).toBe(true);
+    if (responsesEnv.ok) {
+      expect(responsesEnv.config.api).toBe('openai-responses');
+    }
+
+    const badApiAndProvider = loadMagpieConfigFromEnv({
+      MAGPIE_BASE_URL: 'http://127.0.0.1:3425/v1',
+      MAGPIE_API: 'unknown-proto',
+      MAGPIE_PROVIDER_ID: '   ',
+      MAGPIE_MODEL: 'm1',
+      MAGPIE_API_KEY: 'secret-must-not-leak-api',
+      MAGPIE_HEADERS_JSON: '{"bad header":"ok"}',
+    });
+    expect(badApiAndProvider.ok).toBe(false);
+    if (!badApiAndProvider.ok) {
+      const serialized = JSON.stringify(badApiAndProvider);
+      expect(serialized).not.toContain('secret-must-not-leak-api');
+      expect(badApiAndProvider.invalid).toHaveLength(3);
     }
   });
 
-  it('escapes literal $ and ! header values for Pi SDK providerConfig while rejecting invalid headers', () => {
+  it('escapes literal $ and ! header values for Pi SDK providerConfig while rejecting invalid HTTP headers', () => {
     const reg = createMagpieRegistration({
       baseUrl: 'https://magpie.example.invalid/v1',
       modelId: 'magpie-chat-1',
@@ -131,7 +194,16 @@ describe('magpie configuration', () => {
         apiKey: 'k',
         headers: { '   ': 'val' },
       })
-    ).toThrow(/non-empty/);
+    ).toThrow(/Invalid Magpie HTTP header/);
+
+    expect(() =>
+      createMagpieRegistration({
+        baseUrl: 'https://magpie.example.invalid/v1',
+        modelId: 'magpie-chat-1',
+        apiKey: 'k',
+        headers: { 'bad name:': 'val' },
+      })
+    ).toThrow(/Invalid Magpie HTTP header/);
 
     expect(() =>
       createMagpieRegistration({
@@ -140,7 +212,16 @@ describe('magpie configuration', () => {
         apiKey: 'k',
         headers: { 'x-route': 'a\nb' },
       })
-    ).toThrow(/CR\/LF/);
+    ).toThrow(/Invalid Magpie HTTP header/);
+
+    expect(() =>
+      createMagpieRegistration({
+        baseUrl: 'https://magpie.example.invalid/v1',
+        modelId: 'magpie-chat-1',
+        apiKey: 'k',
+        headers: { 'x-route': '中文非法头值' },
+      })
+    ).toThrow(/Invalid Magpie HTTP header/);
   });
 });
 

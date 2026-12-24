@@ -1,5 +1,6 @@
 export {
   createMagpieRegistration,
+  DEFAULT_MAGPIE_API,
   DEFAULT_MAGPIE_CONTEXT_WINDOW,
   DEFAULT_MAGPIE_MAX_TOKENS,
   DEFAULT_MAGPIE_PROVIDER_ID,
@@ -7,6 +8,7 @@ export {
   loadMagpieConfigFromEnv,
   MAGPIE_ENV_VARS,
   type ResolvedMagpieRegistration,
+  SUPPORTED_MAGPIE_APIS,
 } from './magpie.js';
 export {
   DEFAULT_HEADLESS_SYSTEM_PROMPT,
@@ -31,6 +33,7 @@ export type {
   EngineRunResult,
   EngineSession,
   EngineStartupMetrics,
+  MagpieApi,
   MagpieConfig,
   MagpieEnvConfigResult,
   ObservedToolCall,

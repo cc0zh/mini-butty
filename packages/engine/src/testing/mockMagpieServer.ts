@@ -13,16 +13,31 @@ export interface OpenAiChatMessage {
   }>;
 }
 
+export interface OpenAiResponsesInputItem {
+  readonly type?: string;
+  readonly role?: string;
+  readonly content?: unknown;
+  readonly id?: string;
+  readonly call_id?: string;
+  readonly name?: string;
+  readonly arguments?: string;
+  readonly output?: unknown;
+}
+
 export interface OpenAiChatCompletionBody {
   readonly model?: string;
   readonly stream?: boolean;
   readonly messages?: readonly OpenAiChatMessage[];
+  readonly input?: readonly OpenAiResponsesInputItem[];
   readonly tools?: ReadonlyArray<{
     readonly type: string;
-    readonly function: { readonly name: string };
+    readonly name?: string;
+    readonly function?: { readonly name: string };
   }>;
   readonly prompt_cache_key?: string;
   readonly max_tokens?: number;
+  readonly max_output_tokens?: number;
+  readonly store?: boolean;
   readonly [key: string]: unknown;
 }
 
@@ -63,6 +78,15 @@ export interface ToolCallStreamOptions {
   readonly delayMs?: number;
 }
 
+export interface ResponsesToolCallStreamOptions {
+  readonly callId: string;
+  readonly itemId?: string;
+  readonly name: string;
+  readonly argumentsJson: string;
+  readonly splitArguments?: boolean;
+  readonly delayMs?: number;
+}
+
 export interface MockGatewayContext {
   readonly request: RecordedGatewayRequest;
   readonly rawRequest: IncomingMessage;
@@ -74,6 +98,7 @@ export interface MockGatewayContext {
   sendSseJson(
     payload: unknown,
     options?: {
+      readonly event?: string;
       readonly lineEnding?: '\n' | '\r\n';
       readonly prefixComment?: string;
       readonly splitUtf8Bytes?: boolean;
@@ -82,6 +107,9 @@ export interface MockGatewayContext {
   sendDone(lineEnding?: '\n' | '\r\n'): Promise<void>;
   sendTextChunks(chunks: readonly string[], options?: TextStreamOptions): Promise<void>;
   sendToolCall(options: ToolCallStreamOptions): Promise<void>;
+  sendResponsesTextChunks(chunks: readonly string[], options?: TextStreamOptions): Promise<void>;
+  sendResponsesToolCall(options: ResponsesToolCallStreamOptions): Promise<void>;
+  sendResponsesFailedEvent(code: string, message: string): Promise<void>;
   sendJsonError(statusCode: number, message: string): void;
 }
 
@@ -170,7 +198,7 @@ export async function startMockMagpieServer(
       headers,
       body,
       authorization: headers.authorization,
-      sessionHeader: headers.session_id,
+      sessionHeader: headers.session_id ?? headers['session-id'],
       clientRequestId: headers['x-client-request-id'],
       sessionAffinity: headers['x-session-affinity'],
       promptCacheKey: typeof body.prompt_cache_key === 'string' ? body.prompt_cache_key : undefined,
@@ -234,7 +262,8 @@ export async function startMockMagpieServer(
       async sendSseJson(payload, options): Promise<void> {
         const eol = options?.lineEnding ?? '\n';
         const prefix = options?.prefixComment ? `: ${options.prefixComment}${eol}` : '';
-        const frame = `${prefix}data: ${JSON.stringify(payload)}${eol}${eol}`;
+        const eventLine = options?.event ? `event: ${options.event}${eol}` : '';
+        const frame = `${prefix}${eventLine}data: ${JSON.stringify(payload)}${eol}${eol}`;
         if (options?.splitUtf8Bytes) {
           const raw = Buffer.from(frame, 'utf8');
           // Split across odd byte lengths (2 bytes) so 3-byte Chinese UTF-8 codepoints span chunks.
@@ -376,6 +405,230 @@ export async function startMockMagpieServer(
           choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
         });
         await ctx.sendDone();
+        recorded.finishedNormally = true;
+        res.end();
+      },
+      async sendResponsesTextChunks(chunks, options): Promise<void> {
+        ctx.sendSseHeaders();
+        const responseId = `resp_mock_${requestId}`;
+        const messageId = `msg_mock_${requestId}`;
+        const eol = options?.lineEnding ?? '\n';
+
+        await ctx.sendSseJson(
+          { type: 'response.created', response: { id: responseId, status: 'in_progress' } },
+          { event: 'response.created', lineEnding: eol }
+        );
+
+        const fullText = chunks.join('');
+        const output: unknown[] = [];
+
+        if (chunks.length > 0) {
+          await ctx.sendSseJson(
+            {
+              type: 'response.output_item.added',
+              output_index: 0,
+              item: {
+                id: messageId,
+                type: 'message',
+                role: 'assistant',
+                status: 'in_progress',
+                content: [],
+              },
+            },
+            { event: 'response.output_item.added', lineEnding: eol }
+          );
+
+          for (let index = 0; index < chunks.length; index += 1) {
+            if (ctx.isAborted()) {
+              return;
+            }
+            if (options?.delayMs && options.delayMs > 0) {
+              const ok = await ctx.wait(options.delayMs);
+              if (!ok) {
+                return;
+              }
+            }
+            await ctx.sendSseJson(
+              {
+                type: 'response.output_text.delta',
+                item_id: messageId,
+                output_index: 0,
+                content_index: 0,
+                delta: chunks[index],
+              },
+              {
+                event: 'response.output_text.delta',
+                lineEnding: eol,
+                ...(options?.includeKeepAliveComments
+                  ? { prefixComment: `keep-alive-${index}` }
+                  : {}),
+                ...(options?.splitUtf8Bytes ? { splitUtf8Bytes: true } : {}),
+              }
+            );
+          }
+
+          if (ctx.isAborted()) {
+            return;
+          }
+
+          const doneItem = {
+            id: messageId,
+            type: 'message',
+            role: 'assistant',
+            status: 'completed',
+            content: [{ type: 'output_text', text: fullText, annotations: [] }],
+          };
+          output.push(doneItem);
+          await ctx.sendSseJson(
+            {
+              type: 'response.output_item.done',
+              output_index: 0,
+              item: doneItem,
+            },
+            { event: 'response.output_item.done', lineEnding: eol }
+          );
+        }
+
+        if (ctx.isAborted()) {
+          return;
+        }
+
+        await ctx.sendSseJson(
+          {
+            type: 'response.completed',
+            response: {
+              id: responseId,
+              status: 'completed',
+              output,
+              ...(options?.usage
+                ? {
+                    usage: {
+                      input_tokens: options.usage.prompt_tokens,
+                      output_tokens: options.usage.completion_tokens,
+                      total_tokens: options.usage.total_tokens,
+                    },
+                  }
+                : {}),
+            },
+          },
+          { event: 'response.completed', lineEnding: eol }
+        );
+        recorded.finishedNormally = true;
+        res.end();
+      },
+      async sendResponsesToolCall(options): Promise<void> {
+        ctx.sendSseHeaders();
+        const responseId = `resp_tool_${requestId}`;
+        const itemId = options.itemId ?? `fc_mock_${requestId}`;
+
+        await ctx.sendSseJson(
+          { type: 'response.created', response: { id: responseId, status: 'in_progress' } },
+          { event: 'response.created' }
+        );
+        await ctx.sendSseJson(
+          {
+            type: 'response.output_item.added',
+            output_index: 0,
+            item: {
+              id: itemId,
+              type: 'function_call',
+              call_id: options.callId,
+              name: options.name,
+              arguments: '',
+              status: 'in_progress',
+            },
+          },
+          { event: 'response.output_item.added' }
+        );
+
+        const argParts = options.splitArguments
+          ? [
+              options.argumentsJson.slice(0, Math.ceil(options.argumentsJson.length / 2)),
+              options.argumentsJson.slice(Math.ceil(options.argumentsJson.length / 2)),
+            ]
+          : [options.argumentsJson];
+
+        for (const part of argParts) {
+          if (ctx.isAborted()) {
+            return;
+          }
+          if (options.delayMs && options.delayMs > 0) {
+            const ok = await ctx.wait(options.delayMs);
+            if (!ok) {
+              return;
+            }
+          }
+          await ctx.sendSseJson(
+            {
+              type: 'response.function_call_arguments.delta',
+              item_id: itemId,
+              output_index: 0,
+              delta: part,
+            },
+            { event: 'response.function_call_arguments.delta' }
+          );
+        }
+
+        if (ctx.isAborted()) {
+          return;
+        }
+        await ctx.sendSseJson(
+          {
+            type: 'response.function_call_arguments.done',
+            item_id: itemId,
+            output_index: 0,
+            arguments: options.argumentsJson,
+          },
+          { event: 'response.function_call_arguments.done' }
+        );
+        const doneItem = {
+          id: itemId,
+          type: 'function_call',
+          call_id: options.callId,
+          name: options.name,
+          arguments: options.argumentsJson,
+          status: 'completed',
+        };
+        await ctx.sendSseJson(
+          {
+            type: 'response.output_item.done',
+            output_index: 0,
+            item: doneItem,
+          },
+          { event: 'response.output_item.done' }
+        );
+        await ctx.sendSseJson(
+          {
+            type: 'response.completed',
+            response: {
+              id: responseId,
+              status: 'completed',
+              output: [doneItem],
+            },
+          },
+          { event: 'response.completed' }
+        );
+        recorded.finishedNormally = true;
+        res.end();
+      },
+      async sendResponsesFailedEvent(code, message): Promise<void> {
+        ctx.sendSseHeaders();
+        const responseId = `resp_fail_${requestId}`;
+        await ctx.sendSseJson(
+          { type: 'response.created', response: { id: responseId, status: 'in_progress' } },
+          { event: 'response.created' }
+        );
+        await ctx.sendSseJson(
+          {
+            type: 'response.failed',
+            response: {
+              id: responseId,
+              status: 'failed',
+              error: { code, message },
+            },
+          },
+          { event: 'response.failed' }
+        );
         recorded.finishedNormally = true;
         res.end();
       },

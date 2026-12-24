@@ -5,10 +5,12 @@ import {
   CATALOG_LOOKUP_TOOL_NAME,
   createCatalogLookupTool,
   createEngineSession,
+  DEFAULT_MAGPIE_API,
   type EngineRunOutcome,
   type EngineRunResult,
   loadMagpieConfigFromEnv,
   MAGPIE_ENV_VARS,
+  type MagpieApi,
 } from '../index.js';
 
 export type LiveVerificationStatus =
@@ -39,6 +41,7 @@ export interface LiveVerificationReport {
     readonly bash: string;
   };
   readonly target?: {
+    readonly api: MagpieApi;
     readonly baseUrl: string;
     readonly modelId: string;
     readonly apiKey: '[REDACTED]';
@@ -319,8 +322,8 @@ export async function runLiveVerification(
         invalidEnvVars: loaded.invalid,
         note: 'Offline mock verification is separate; live Magpie gateway verification did NOT run because required MAGPIE_* environment variables are absent or invalid. Configure secrets only in your local shell environment—never paste keys into chat.',
         reproduce: {
-          powershell: `$env:${MAGPIE_ENV_VARS.baseUrl}="https://<magpie-host>/v1"; $env:${MAGPIE_ENV_VARS.model}="<model-id>"; $env:${MAGPIE_ENV_VARS.apiKey}="<your-key>"; pnpm verify:live`,
-          bash: `${MAGPIE_ENV_VARS.baseUrl}="https://<magpie-host>/v1" ${MAGPIE_ENV_VARS.model}="<model-id>" ${MAGPIE_ENV_VARS.apiKey}="<your-key>" pnpm verify:live`,
+          powershell: `$env:${MAGPIE_ENV_VARS.baseUrl}="http://127.0.0.1:<port>/v1"; $env:${MAGPIE_ENV_VARS.api}="openai-responses"; $env:${MAGPIE_ENV_VARS.model}="<model-id>"; $env:${MAGPIE_ENV_VARS.apiKey}="<your-key>"; pnpm verify:live`,
+          bash: `${MAGPIE_ENV_VARS.baseUrl}="http://127.0.0.1:<port>/v1" ${MAGPIE_ENV_VARS.api}="openai-responses" ${MAGPIE_ENV_VARS.model}="<model-id>" ${MAGPIE_ENV_VARS.apiKey}="<your-key>" pnpm verify:live`,
         },
       },
     };
@@ -344,6 +347,7 @@ export async function runLiveVerification(
   try {
     const activeTools = [...session.activeTools];
     const target = {
+      api: config.api ?? DEFAULT_MAGPIE_API,
       baseUrl: sanitizeBaseUrlForDisplay(config.baseUrl),
       modelId: config.modelId,
       apiKey: '[REDACTED]' as const,

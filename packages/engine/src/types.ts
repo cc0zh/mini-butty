@@ -1,6 +1,13 @@
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
-import type { OpenAICompletionsCompat, StopReason, Usage } from '@earendil-works/pi-ai';
+import type {
+  OpenAICompletionsCompat,
+  OpenAIResponsesCompat,
+  StopReason,
+  Usage,
+} from '@earendil-works/pi-ai';
 import type { CreateAgentSessionOptions } from '@earendil-works/pi-coding-agent';
+
+export type MagpieApi = 'openai-completions' | 'openai-responses';
 
 export interface TraceIds {
   readonly sessionId: string;
@@ -14,6 +21,8 @@ export interface MagpieConfig {
   readonly modelId: string;
   /** Explicit bearer API key (never read implicitly from user config files) */
   readonly apiKey: string;
+  /** Explicit protocol API ("openai-completions" or "openai-responses"). Default: "openai-completions". Never auto-probed. */
+  readonly api?: MagpieApi;
   /** Provider identifier inside the isolated ModelRuntime. Default: "magpie" */
   readonly providerId?: string;
   /** Optional display name for the model */
@@ -24,8 +33,8 @@ export interface MagpieConfig {
   readonly maxTokens?: number;
   /** Optional static HTTP headers merged into gateway requests */
   readonly headers?: Readonly<Record<string, string>>;
-  /** Optional OpenAI-compatible compat overrides */
-  readonly compat?: Partial<OpenAICompletionsCompat>;
+  /** Optional OpenAI-compatible protocol compat overrides matching the selected `api` */
+  readonly compat?: Partial<OpenAICompletionsCompat> | Partial<OpenAIResponsesCompat>;
   /** Per-request HTTP idle timeout in milliseconds. Default: 60000 */
   readonly timeoutMs?: number;
 }

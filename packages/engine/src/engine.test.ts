@@ -221,7 +221,7 @@ describe('mini-butty headless engine (real Pi SDK + local HTTP SSE)', () => {
 
       // Verify exact tool_call_id round-trip on the second wire request.
       expect(server.requests).toHaveLength(2);
-      const firstReqTools = server.requests[0]?.body.tools?.map((t) => t.function.name);
+      const firstReqTools = server.requests[0]?.body.tools?.map((t) => t.function?.name);
       expect(firstReqTools).toEqual([CATALOG_LOOKUP_TOOL_NAME]);
 
       const secondMessages = server.requests[1]?.body.messages ?? [];
@@ -807,5 +807,639 @@ describe('verify:live judgment (local request-level verification)', () => {
     expect(
       fullServer.requests[2]?.body.messages?.find((m) => m.role === 'tool')?.tool_call_id
     ).toBe('call_live_paired_mb001');
+  });
+});
+
+function getLastResponsesUserText(
+  input: readonly { readonly role?: string; readonly content?: unknown }[] | undefined
+): string {
+  if (!input) return '';
+  for (let i = input.length - 1; i >= 0; i -= 1) {
+    const item = input[i];
+    if (item?.role === 'user') {
+      if (typeof item.content === 'string') return item.content;
+      if (Array.isArray(item.content)) {
+        return item.content
+          .map((part) =>
+            typeof part === 'object' && part && 'text' in part ? String(part.text) : ''
+          )
+          .join('');
+      }
+    }
+  }
+  return '';
+}
+
+describe('openai-responses protocol (real Pi SDK + local HTTP SSE)', () => {
+  const servers: MockMagpieServer[] = [];
+
+  afterEach(async () => {
+    while (servers.length > 0) {
+      const server = servers.pop();
+      if (server) {
+        await server.close();
+      }
+    }
+  });
+
+  it('streams Chinese SSE, pairs tool call_id via function_call_output, handles abort/failure/reuse without double requests', async () => {
+    const server = await startMockMagpieServer(async (ctx) => {
+      const items = ctx.request.body.input ?? [];
+      const userText = getLastResponsesUserText(items);
+      let lastUserIdx = -1;
+      for (let i = items.length - 1; i >= 0; i -= 1) {
+        if (items[i]?.role === 'user') {
+          lastUserIdx = i;
+          break;
+        }
+      }
+      const fnOutput = items
+        .slice(lastUserIdx + 1)
+        .find((item) => item.type === 'function_call_output');
+
+      if (userText === 'trigger-http-502') {
+        ctx.sendJsonError(502, 'synthetic responses 502');
+        return;
+      }
+      if (userText === 'trigger-sse-failed') {
+        await ctx.sendResponsesFailedEvent('server_error', 'synthetic responses failed event');
+        return;
+      }
+      if (userText === 'slow-abort') {
+        await ctx.sendResponsesTextChunks(['片1-', '片2-', '片3'], { delayMs: 120 });
+        return;
+      }
+      if (userText === 'run-tool') {
+        if (!fnOutput) {
+          await ctx.sendResponsesToolCall({
+            callId: 'call_resp_exact_mb001',
+            itemId: 'fc_resp_item_1',
+            name: CATALOG_LOOKUP_TOOL_NAME,
+            argumentsJson: '{"id":"mb-001"}',
+            splitArguments: true,
+          });
+          return;
+        }
+        const parsed = JSON.parse(String(fnOutput.output)) as { entry?: { title: string } };
+        await ctx.sendResponsesTextChunks(
+          [`已回填(${fnOutput.call_id})：`, parsed.entry?.title ?? '未知'],
+          { splitUtf8Bytes: true, lineEnding: '\r\n', includeKeepAliveComments: true }
+        );
+        return;
+      }
+
+      await ctx.sendResponsesTextChunks(['你好，', 'Responses', '中文🚀流式验证'], {
+        splitUtf8Bytes: true,
+        lineEnding: '\r\n',
+        includeKeepAliveComments: true,
+        usage: { prompt_tokens: 11, completion_tokens: 14, total_tokens: 25 },
+      });
+    });
+    servers.push(server);
+
+    const session = await createEngineSession({
+      sessionId: 'sess-resp-main-01',
+      customTools: [createCatalogLookupTool()],
+      magpie: {
+        api: 'openai-responses',
+        baseUrl: server.baseUrl,
+        modelId: 'deepseek/deepseek-flash',
+        apiKey: 'resp-key-literal-$ENV-!cmd',
+        headers: {
+          'x-magpie-route': 'resp-explicit-route',
+          'x-literal-guard': '!not-cmd-$NOT_ENV',
+        },
+      },
+    });
+
+    try {
+      // 1. Streaming Chinese text + wire verification (single request, no auto-fallback)
+      const streamRes = await session.prompt('你好');
+      expect(streamRes.outcome).toBe('completed');
+      expect(streamRes.settled).toBe(true);
+      expect(streamRes.text).toBe('你好，Responses中文🚀流式验证');
+      expect(server.requests).toHaveLength(1);
+      const firstReq = server.requests[0];
+      expect(firstReq?.method).toBe('POST');
+      expect(firstReq?.url).toBe('/v1/responses');
+      expect(firstReq?.authorization).toBe('Bearer resp-key-literal-$ENV-!cmd');
+      expect(firstReq?.headers['session-id']).toBe('sess-resp-main-01');
+      expect(firstReq?.headers['x-magpie-route']).toBe('resp-explicit-route');
+      expect(firstReq?.headers['x-literal-guard']).toBe('!not-cmd-$NOT_ENV');
+      expect(firstReq?.body.store).toBe(false);
+      expect(firstReq?.promptCacheKey).toBe('sess-resp-main-01');
+
+      // 2. Tool call + exact call_id paired in function_call_output on follow-up request
+      const toolRes = await session.prompt('run-tool');
+      expect(toolRes.outcome).toBe('completed');
+      expect(toolRes.settled).toBe(true);
+      expect(toolRes.text).toBe('已回填(call_resp_exact_mb001)：无界面执行内核');
+      expect(toolRes.toolCalls).toHaveLength(1);
+      expect(toolRes.toolCalls[0]?.toolCallId).toBe('call_resp_exact_mb001|fc_resp_item_1');
+      const followUpInput = server.requests[2]?.body.input ?? [];
+      const fnOutputItem = followUpInput.find((item) => item.type === 'function_call_output');
+      expect(fnOutputItem?.call_id).toBe('call_resp_exact_mb001');
+      expect(String(fnOutputItem?.output)).toContain('无界面执行内核');
+
+      // 3. Mid-flight abort reaches HTTP socket + reuse succeeds
+      const beforeAbortIdx = server.requests.length;
+      const ac = new AbortController();
+      const abortRes = await session.prompt('slow-abort', {
+        signal: ac.signal,
+        onEvent: (ev) => {
+          if (ev.type === 'text_delta' && !ac.signal.aborted) {
+            ac.abort();
+          }
+        },
+      });
+      expect(abortRes.outcome).toBe('aborted');
+      expect(abortRes.settled).toBe(true);
+      expect((await server.requests[beforeAbortIdx]?.closed)?.aborted).toBe(true);
+
+      // 4. HTTP 502 + SSE response.failed classified as failed + recovery succeeds
+      const err502 = await session.prompt('trigger-http-502');
+      expect(err502.outcome).toBe('failed');
+      expect(err502.settled).toBe(true);
+      expect(err502.text).toBe('');
+
+      const errSse = await session.prompt('trigger-sse-failed');
+      expect(errSse.outcome).toBe('failed');
+      expect(errSse.settled).toBe(true);
+      expect(errSse.text).toBe('');
+      expect(errSse.errorMessage).toContain('synthetic responses failed event');
+
+      const recovered = await session.prompt('恢复');
+      expect(recovered.outcome).toBe('completed');
+      expect(recovered.text).toBe('你好，Responses中文🚀流式验证');
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it('isolates two concurrent openai-responses sessions (session-id, keys, routing headers, tool call_id, independent abort)', async () => {
+    const server = await startMockMagpieServer(async (ctx) => {
+      const sid = ctx.request.headers['session-id'] ?? 'missing';
+      const items = ctx.request.body.input ?? [];
+      const userText = getLastResponsesUserText(items);
+      const fnOutput = items.find((item) => item.type === 'function_call_output');
+
+      if (userText === 'cancel-a' && sid === 'resp-conc-A') {
+        await ctx.sendResponsesTextChunks(['A1', 'A2', 'A3'], { delayMs: 120 });
+        return;
+      }
+      if (userText === 'keep-b' && sid === 'resp-conc-B') {
+        await ctx.sendResponsesTextChunks(['B稳1-', 'B稳2'], { delayMs: 55 });
+        return;
+      }
+      if (!fnOutput) {
+        const targetId = sid === 'resp-conc-A' ? 'MB-001' : 'MB-002';
+        await ctx.sendResponsesToolCall({
+          callId: `call_${sid}_${targetId}`,
+          itemId: `fc_${sid}`,
+          name: CATALOG_LOOKUP_TOOL_NAME,
+          argumentsJson: JSON.stringify({ id: targetId }),
+          delayMs: sid === 'resp-conc-A' ? 35 : 15,
+        });
+        return;
+      }
+      const parsed = JSON.parse(String(fnOutput.output)) as {
+        entry?: { id: string; title: string };
+      };
+      await ctx.sendResponsesTextChunks([`[${sid}]:${fnOutput.call_id}:${parsed.entry?.title}`]);
+    });
+    servers.push(server);
+
+    const [sA, sB] = await Promise.all([
+      createEngineSession({
+        sessionId: 'resp-conc-A',
+        customTools: [createCatalogLookupTool()],
+        magpie: {
+          api: 'openai-responses',
+          baseUrl: server.baseUrl,
+          modelId: 'm-resp',
+          apiKey: 'resp-key-A',
+          headers: { 'x-route': 'route-A' },
+        },
+      }),
+      createEngineSession({
+        sessionId: 'resp-conc-B',
+        customTools: [createCatalogLookupTool()],
+        magpie: {
+          api: 'openai-responses',
+          baseUrl: server.baseUrl,
+          modelId: 'm-resp',
+          apiKey: 'resp-key-B',
+          headers: { 'x-route': 'route-B' },
+        },
+      }),
+    ]);
+
+    try {
+      const [resA, resB] = await Promise.all([sA.prompt('查A'), sB.prompt('查B')]);
+      expect(resA.text).toBe('[resp-conc-A]:call_resp-conc-A_MB-001:无界面执行内核');
+      expect(resB.text).toBe('[resp-conc-B]:call_resp-conc-B_MB-002:受控只读工具示例');
+
+      const acA = new AbortController();
+      const [abortA, keepB] = await Promise.all([
+        sA.prompt('cancel-a', {
+          signal: acA.signal,
+          onEvent: (ev) => {
+            if (ev.type === 'text_delta' && !acA.signal.aborted) {
+              acA.abort();
+            }
+          },
+        }),
+        sB.prompt('keep-b'),
+      ]);
+      expect(abortA.outcome).toBe('aborted');
+      expect(keepB.outcome).toBe('completed');
+      expect(keepB.text).toBe('B稳1-B稳2');
+
+      const reqsA = server.requests.filter((r) => r.headers['session-id'] === 'resp-conc-A');
+      const reqsB = server.requests.filter((r) => r.headers['session-id'] === 'resp-conc-B');
+      expect(
+        reqsA.every(
+          (r) => r.authorization === 'Bearer resp-key-A' && r.headers['x-route'] === 'route-A'
+        )
+      ).toBe(true);
+      expect(
+        reqsB.every(
+          (r) => r.authorization === 'Bearer resp-key-B' && r.headers['x-route'] === 'route-B'
+        )
+      ).toBe(true);
+    } finally {
+      sA.dispose();
+      sB.dispose();
+    }
+  });
+
+  it('runs verify:live under MAGPIE_API=openai-responses (PASS, empty FAIL, failed SSE, unknown api exit 2)', async () => {
+    const unknownApi = await runLiveVerification({
+      env: {
+        MAGPIE_BASE_URL: 'http://127.0.0.1:3425/v1',
+        MAGPIE_API: 'unknown-api',
+        MAGPIE_MODEL: 'm1',
+        MAGPIE_API_KEY: 'secret-unknown-api',
+      },
+    });
+    expect(unknownApi.exitCode).toBe(2);
+    expect(unknownApi.report.status).toBe('NOT_RUN_UNCONFIGURED');
+    expect(JSON.stringify(unknownApi)).not.toContain('secret-unknown-api');
+
+    const okServer = await startMockMagpieServer(async (ctx) => {
+      const items = ctx.request.body.input ?? [];
+      const userText = getLastResponsesUserText(items);
+      const fnOutput = items.find((item) => item.type === 'function_call_output');
+      if (userText.includes('联调正常')) {
+        await ctx.sendResponsesTextChunks(['联调', '正常']);
+        return;
+      }
+      if (!fnOutput) {
+        await ctx.sendResponsesToolCall({
+          callId: 'call_live_resp_mb001',
+          itemId: 'fc_live_resp_1',
+          name: CATALOG_LOOKUP_TOOL_NAME,
+          argumentsJson: '{"id":"MB-001"}',
+          splitArguments: true,
+        });
+        return;
+      }
+      const parsed = JSON.parse(String(fnOutput.output)) as { entry?: { title: string } };
+      await ctx.sendResponsesTextChunks([`标题：${parsed.entry?.title ?? '未知'}`]);
+    });
+    servers.push(okServer);
+
+    const passRes = await runLiveVerification({
+      env: {
+        MAGPIE_BASE_URL: okServer.baseUrl,
+        MAGPIE_API: 'openai-responses',
+        MAGPIE_MODEL: 'deepseek/deepseek-flash',
+        MAGPIE_API_KEY: 'live-resp-secret',
+      },
+    });
+    expect(passRes.exitCode).toBe(0);
+    expect(passRes.report.status).toBe('PASS');
+    expect(passRes.report.liveGatewayVerified).toBe(true);
+    expect(passRes.report.target?.api).toBe('openai-responses');
+    expect(okServer.requests).toHaveLength(3);
+    expect(okServer.requests.every((r) => r.url === '/v1/responses')).toBe(true);
+    expect(
+      okServer.requests[2]?.body.input?.find((item) => item.type === 'function_call_output')
+        ?.call_id
+    ).toBe('call_live_resp_mb001');
+
+    const emptyServer = await startMockMagpieServer(async (ctx) => {
+      await ctx.sendResponsesTextChunks([]);
+    });
+    servers.push(emptyServer);
+    const emptyRes = await runLiveVerification({
+      env: {
+        MAGPIE_BASE_URL: emptyServer.baseUrl,
+        MAGPIE_API: 'openai-responses',
+        MAGPIE_MODEL: 'm',
+        MAGPIE_API_KEY: 'k',
+      },
+    });
+    expect(emptyRes.exitCode).toBe(1);
+    expect(emptyRes.report.status).toBe('FAIL');
+    expect(emptyRes.report.liveGatewayVerified).toBe(false);
+  });
+});
+
+describe('session resilience and controlled error edges', () => {
+  const servers: MockMagpieServer[] = [];
+
+  afterEach(async () => {
+    while (servers.length > 0) {
+      const server = servers.pop();
+      if (server) {
+        await server.close();
+      }
+    }
+  });
+
+  it('releases activeRun cleanly when onEvent throws on run_start or pre-aborted events, while still blocking real in-flight reentry', async () => {
+    const server = await startMockMagpieServer(async (ctx) => {
+      const promptText = getLastUserText(ctx.request.body.messages ?? []);
+      if (promptText === 'slow') {
+        await ctx.sendTextChunks(['慢1', '慢2'], { delayMs: 70 });
+        return;
+      }
+      await ctx.sendTextChunks(['恢复可用']);
+    });
+    servers.push(server);
+
+    const session = await createEngineSession({
+      sessionId: 'sess-on-event-throw',
+      magpie: { baseUrl: server.baseUrl, modelId: 'm', apiKey: 'k' },
+    });
+
+    try {
+      await expect(
+        session.prompt('first', {
+          onEvent: (ev) => {
+            if (ev.type === 'run_start') {
+              throw new Error('boom-run-start');
+            }
+          },
+        })
+      ).rejects.toThrow('boom-run-start');
+
+      const preAborted = new AbortController();
+      preAborted.abort();
+      await expect(
+        session.prompt('aborted-1', {
+          signal: preAborted.signal,
+          onEvent: (ev) => {
+            if (ev.type === 'session_settled') {
+              throw new Error('boom-pre-settled');
+            }
+          },
+        })
+      ).rejects.toThrow('boom-pre-settled');
+
+      await expect(
+        session.prompt('aborted-2', {
+          signal: preAborted.signal,
+          onEvent: (ev) => {
+            if (ev.type === 'run_end') {
+              throw new Error('boom-pre-end');
+            }
+          },
+        })
+      ).rejects.toThrow('boom-pre-end');
+
+      const ok = await session.prompt('ok');
+      expect(ok.outcome).toBe('completed');
+      expect(ok.text).toBe('恢复可用');
+
+      const inFlight = session.prompt('slow');
+      await expect(session.prompt('reenter')).rejects.toThrow(/active run/i);
+      const finished = await inFlight;
+      expect(finished.outcome).toBe('completed');
+      expect(finished.text).toBe('慢1慢2');
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it('never falls back to pre-tool preamble text when final post-tool turn is empty or errors', async () => {
+    const server = await startMockMagpieServer(async (ctx) => {
+      const messages = ctx.request.body.messages ?? [];
+      let lastUserIdx = -1;
+      for (let i = messages.length - 1; i >= 0; i -= 1) {
+        if (messages[i]?.role === 'user') {
+          lastUserIdx = i;
+          break;
+        }
+      }
+      const promptText = getLastUserText(messages);
+      const toolMsg = messages.slice(lastUserIdx + 1).find((m) => m.role === 'tool');
+
+      if (!toolMsg) {
+        ctx.sendSseHeaders();
+        await ctx.sendSseJson({
+          id: `chatcmpl-pre-${ctx.request.id}`,
+          object: 'chat.completion.chunk',
+          created: Math.floor(Date.now() / 1000),
+          model: 'm',
+          choices: [
+            {
+              index: 0,
+              delta: { role: 'assistant', content: '前言：正在调用工具...' },
+              finish_reason: null,
+            },
+          ],
+        });
+        await ctx.sendSseJson({
+          id: `chatcmpl-pre-${ctx.request.id}`,
+          object: 'chat.completion.chunk',
+          created: Math.floor(Date.now() / 1000),
+          model: 'm',
+          choices: [
+            {
+              index: 0,
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: `call_pre_${ctx.request.id}`,
+                    type: 'function',
+                    function: { name: CATALOG_LOOKUP_TOOL_NAME, arguments: '{"id":"MB-001"}' },
+                  },
+                ],
+              },
+              finish_reason: null,
+            },
+          ],
+        });
+        await ctx.sendSseJson({
+          id: `chatcmpl-pre-${ctx.request.id}`,
+          object: 'chat.completion.chunk',
+          created: Math.floor(Date.now() / 1000),
+          model: 'm',
+          choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+        });
+        await ctx.sendDone();
+        ctx.request.finishedNormally = true;
+        ctx.rawResponse.end();
+        return;
+      }
+
+      if (promptText === 'tool-then-error') {
+        ctx.sendJsonError(502, 'post-tool upstream 502');
+        return;
+      }
+      await ctx.sendTextChunks([]);
+    });
+    servers.push(server);
+
+    const session = await createEngineSession({
+      sessionId: 'sess-no-preamble-fallback',
+      customTools: [createCatalogLookupTool()],
+      magpie: { baseUrl: server.baseUrl, modelId: 'm', apiKey: 'k' },
+    });
+
+    try {
+      const emptyFinal = await session.prompt('tool-then-empty');
+      expect(emptyFinal.outcome).toBe('completed');
+      expect(emptyFinal.toolCalls).toHaveLength(1);
+      expect(emptyFinal.streamedText).toBe('前言：正在调用工具...');
+      expect(emptyFinal.text).toBe('');
+
+      const errorFinal = await session.prompt('tool-then-error');
+      expect(errorFinal.outcome).toBe('failed');
+      expect(errorFinal.toolCalls).toHaveLength(1);
+      expect(errorFinal.text).toBe('');
+      expect(errorFinal.errorMessage).toContain('502');
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it('handles truncated SSE, timeout, HTTP 401/429/502, and unknown/invalid tool calls safely without side effects', async () => {
+    const server = await startMockMagpieServer(async (ctx) => {
+      if (ctx.request.url === '/v1/responses') {
+        ctx.sendSseHeaders();
+        await ctx.sendSseJson(
+          { type: 'response.created', response: { id: 'resp_trunc', status: 'in_progress' } },
+          { event: 'response.created' }
+        );
+        ctx.rawResponse.destroy();
+        return;
+      }
+
+      const messages = ctx.request.body.messages ?? [];
+      let lastUserIdx = -1;
+      for (let i = messages.length - 1; i >= 0; i -= 1) {
+        if (messages[i]?.role === 'user') {
+          lastUserIdx = i;
+          break;
+        }
+      }
+      const promptText = getLastUserText(messages);
+      const toolMsg = messages.slice(lastUserIdx + 1).find((m) => m.role === 'tool');
+
+      if (promptText === 'err-401') {
+        ctx.sendJsonError(401, 'unauthorized');
+        return;
+      }
+      if (promptText === 'err-429') {
+        ctx.sendJsonError(429, 'rate limited');
+        return;
+      }
+      if (promptText === 'err-502') {
+        ctx.sendJsonError(502, 'bad gateway');
+        return;
+      }
+      if (promptText === 'truncate-sse') {
+        ctx.sendSseHeaders();
+        await ctx.writeRaw('data: {"id":"trunc","choices":[{"index":0,"delta":{"content":"半截"');
+        ctx.rawResponse.destroy();
+        return;
+      }
+      if (promptText === 'timeout-stall') {
+        ctx.sendSseHeaders();
+        await ctx.wait(400);
+        return;
+      }
+      if (promptText === 'unknown-tool') {
+        if (!toolMsg) {
+          await ctx.sendToolCall({
+            id: 'call_disabled_bash',
+            name: 'bash',
+            argumentsJson: '{"command":"echo should-never-run"}',
+          });
+          return;
+        }
+        await ctx.sendTextChunks([`受控拒绝:${String(toolMsg.content).slice(0, 40)}`]);
+        return;
+      }
+      if (promptText === 'bad-tool-args') {
+        if (!toolMsg) {
+          await ctx.sendToolCall({
+            id: 'call_bad_args',
+            name: CATALOG_LOOKUP_TOOL_NAME,
+            argumentsJson: '{"wrong":123}',
+          });
+          return;
+        }
+        await ctx.sendTextChunks([`参数错误已捕获:${String(toolMsg.content).slice(0, 40)}`]);
+        return;
+      }
+
+      await ctx.sendTextChunks(['仍可复用']);
+    });
+    servers.push(server);
+
+    const chatSession = await createEngineSession({
+      sessionId: 'sess-edges-chat',
+      customTools: [createCatalogLookupTool()],
+      magpie: { baseUrl: server.baseUrl, modelId: 'm', apiKey: 'k', timeoutMs: 120 },
+    });
+    const respSession = await createEngineSession({
+      sessionId: 'sess-edges-resp',
+      magpie: { api: 'openai-responses', baseUrl: server.baseUrl, modelId: 'm', apiKey: 'k' },
+    });
+
+    try {
+      for (const code of ['401', '429', '502']) {
+        const res = await chatSession.prompt(`err-${code}`);
+        expect(res.outcome).toBe('failed');
+        expect(res.settled).toBe(true);
+        expect(res.errorMessage).toContain(code);
+      }
+
+      const truncChat = await chatSession.prompt('truncate-sse');
+      expect(truncChat.outcome).toBe('failed');
+      expect(truncChat.settled).toBe(true);
+
+      const truncResp = await respSession.prompt('truncate-resp');
+      expect(truncResp.outcome).toBe('failed');
+      expect(truncResp.settled).toBe(true);
+
+      const timedOut = await chatSession.prompt('timeout-stall');
+      expect(timedOut.outcome).toBe('failed');
+      expect(timedOut.settled).toBe(true);
+
+      const unknownTool = await chatSession.prompt('unknown-tool');
+      expect(unknownTool.outcome).toBe('completed');
+      expect(unknownTool.toolCalls[0]?.toolName).toBe('bash');
+      expect(unknownTool.toolCalls[0]?.isError).toBe(true);
+      expect(unknownTool.text).toContain('受控拒绝:');
+
+      const badArgs = await chatSession.prompt('bad-tool-args');
+      expect(badArgs.outcome).toBe('completed');
+      expect(badArgs.toolCalls[0]?.toolName).toBe(CATALOG_LOOKUP_TOOL_NAME);
+      expect(badArgs.toolCalls[0]?.isError).toBe(true);
+      expect(badArgs.text).toContain('参数错误已捕获:');
+
+      const reused = await chatSession.prompt('ok');
+      expect(reused.outcome).toBe('completed');
+      expect(reused.text).toBe('仍可复用');
+    } finally {
+      chatSession.dispose();
+      respSession.dispose();
+    }
   });
 });
