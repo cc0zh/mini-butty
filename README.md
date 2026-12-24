@@ -22,7 +22,9 @@ packages/engine/src/
   magpie.ts                  Magpie 显式 OpenAI-compatible 注册与 MAGPIE_* 环境变量解析
   resourceLoader.ts          纯内存 HeadlessResourceLoader（禁用目录扫描与资源发现）
   session.ts                 基于 createAgentSession 的无界面内存会话封装
+  host/                      阶段 2.1 Execution Host（工具校验装配、实例级权限与撤权、失败关闭脱敏、幂等回收）
   tools/catalogLookup.ts     无副作用、确定性的内存只读目录查询工具
+  tools/glossaryLookup.ts    第二个无副作用合成只读工具（验证无需改动 session.ts 即可接入）
   testing/mockMagpieServer.ts 本地 HTTP/1.1 SSE 模拟网关（离线全链路验证，不 mock SDK）
   scripts/verify-e2e.ts      独立端到端验证与 SDK 导入/发现成本观测入口
   scripts/verify-live.ts     有条件的最小真实 Magpie 网关验证入口
@@ -129,6 +131,10 @@ pnpm verify:live
 - **观察者故障隔离 (`onEvent`)**：`onEvent` 回调中的同步抛出与异步拒绝均与引擎执行隔离——不会污染会话历史、不会阻塞执行、不会导致 `abort()`/`waitForIdle()` 挂起、不会泄漏运行锁，也不会触发 `unhandledRejection`；引擎自身错误（如已销毁调用、并发重入、模型未注册）保持显式抛出。
 - **快照隔离**：`tool_call_start.args`、`turn_end.usage`、`EngineRunResult.usage`、`EngineRunResult.toolCalls` 与 `session.getMessages()` 均返回独立快照，修改观察到的事件或返回值不会篡改真实工具执行参数或内部消息历史。
 - **多轮用量聚合 (`usage`)**：`EngineRunResult.usage` 聚合**单次 `prompt()` 运行内**所有实际报告了用量的轮次（不跨 `prompt()` 累计，保留合法 SDK 字段），每轮独立快照随 `turn_end.usage`（可选）输出；若上游网关未报告用量（或未完成有效轮次），`usage` 为 `undefined`。
+
+## 阶段 2.1 Execution Host（工具装配与权限）
+
+在 `packages/engine/src/host/` 提供 `createExecutionHostSession`，在现有 `createEngineSession` 外层组合工具校验、按实例隔离的权限与动态撤权、失败关闭脱敏以及幂等资源回收（不修改 `session.ts`，不暴露原始 `EngineSession`）。详细用法、脱敏范围与资源所有权见 [packages/engine/src/host/README.md](packages/engine/src/host/README.md)。
 
 ## 范围与已知限制
 

@@ -1,4 +1,27 @@
 export {
+  type CreateExecutionHostSessionOptions,
+  createExecutionHostSession,
+  type ExecutionHostSession,
+  HOST_TOOL_NAME_PATTERN,
+  type HostCleanupError,
+  type HostDisposeResult,
+  type HostRedactionContext,
+  type HostRedactionOptions,
+  type HostToolDefinition,
+  type HostToolInput,
+  type HostToolPolicy,
+  type HostToolRegistration,
+  isDefaultSensitiveArgKey,
+  isValidHostToolName,
+  REDACTED_ERROR_FALLBACK,
+  REDACTED_VALUE,
+  type ToolArgRedactionMode,
+  type ToolExecutionPolicyContext,
+  type ToolPolicyDecision,
+  type ToolPolicyDenyCode,
+  validateHostToolName,
+} from './host/index.js';
+export {
   createMagpieRegistration,
   DEFAULT_MAGPIE_API,
   DEFAULT_MAGPIE_CONTEXT_WINDOW,
@@ -23,6 +46,14 @@ export {
   createCatalogLookupTool,
   DEFAULT_CATALOG_ENTRIES,
 } from './tools/catalogLookup.js';
+export {
+  createGlossaryLookupTool,
+  DEFAULT_GLOSSARY_ENTRIES,
+  GLOSSARY_LOOKUP_TOOL_NAME,
+  type GlossaryEntry,
+  type GlossaryLookupDetails,
+  type GlossaryLookupParams,
+} from './tools/glossaryLookup.js';
 export type {
   CatalogEntry,
   CreateEngineSessionOptions,

@@ -1,0 +1,606 @@
+import { randomUUID } from 'node:crypto';
+import type { AgentMessage } from '@earendil-works/pi-agent-core';
+import { createEngineSession } from '../session.js';
+import type {
+  EngineEvent,
+  EnginePromptOptions,
+  EngineRunResult,
+  EngineSession,
+  EngineStartupMetrics,
+} from '../types.js';
+import {
+  buildRedactorConfig,
+  extractScrubValues,
+  type SessionRedactorConfig,
+  sanitizeEngineEvent,
+  sanitizeEngineMessages,
+  sanitizeEngineRunResult,
+  sanitizeToolErrorText,
+  type ToolRedactionRule,
+} from './redaction.js';
+import type {
+  CreateExecutionHostSessionOptions,
+  ExecutionHostSession,
+  HostCleanupError,
+  HostDisposeResult,
+  HostToolDefinition,
+  HostToolInput,
+  HostToolRegistration,
+  ToolPolicyDecision,
+  ToolPolicyDenyCode,
+} from './types.js';
+
+/**
+ * Valid host tool name format:
+ * - Starts with ASCII letter, digit, or underscore (rejects Pi SDK `+name`/`-name` modifiers and whitespace)
+ * - Contains only `[A-Za-z0-9_-]` (rejects Pi SDK `*` glob wildcards and invalid OpenAI function chars)
+ * - Length 1..64
+ */
+export const HOST_TOOL_NAME_PATTERN = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$/u;
+
+const SAFE_DENY_CODE_PATTERN = /^[A-Za-z0-9_-]{1,48}$/u;
+const DEFAULT_DISPOSE_GRACE_PERIOD_MS = 5_000;
+
+export function isValidHostToolName(name: unknown): name is string {
+  return typeof name === 'string' && HOST_TOOL_NAME_PATTERN.test(name);
+}
+
+export function validateHostToolName(name: unknown): string {
+  if (!isValidHostToolName(name)) {
+    throw new Error(
+      `Invalid host tool name "${String(name)}": must match ${HOST_TOOL_NAME_PATTERN.source} (no whitespace, wildcards, or leading +/- modifiers).`
+    );
+  }
+  return name;
+}
+
+function isToolRegistration(entry: HostToolInput): entry is HostToolRegistration {
+  return (
+    typeof entry === 'object' &&
+    entry !== null &&
+    'tool' in entry &&
+    typeof entry.tool === 'object' &&
+    entry.tool !== null
+  );
+}
+
+function formatSafeError(error: unknown): string {
+  if (error instanceof Error) {
+    return error.message;
+  }
+  return String(error);
+}
+
+function normalizeSafeDenyCode(code: unknown, fallback: ToolPolicyDenyCode): string {
+  if (typeof code === 'string' && SAFE_DENY_CODE_PATTERN.test(code)) {
+    return code;
+  }
+  return fallback;
+}
+
+function createSafeDenialError(toolName: string, code: string): Error {
+  if (code === 'SESSION_DISPOSED' || code === 'EXECUTION_ABORTED') {
+    return new Error(`Tool "${toolName}" execution aborted [${code}].`);
+  }
+  return new Error(`Tool "${toolName}" execution denied by host policy [${code}].`);
+}
+
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (
+    (typeof value === 'object' || typeof value === 'function') &&
+    value !== null &&
+    'then' in value &&
+    typeof (value as { then?: unknown }).then === 'function'
+  );
+}
+
+function notifyHostObserver(onEvent: (event: EngineEvent) => void, event: EngineEvent): void {
+  try {
+    const result: unknown = onEvent(event);
+    if (isPromiseLike(result)) {
+      result.then(undefined, () => {
+        // Isolate observer async rejections from host execution and settlement.
+      });
+    }
+  } catch {
+    // Isolate observer synchronous throws from host execution and settlement.
+  }
+}
+
+function cloneSnapshot<T>(value: T): T {
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  try {
+    return structuredClone(value);
+  } catch {
+    return value;
+  }
+}
+
+interface NormalizedToolEntry {
+  readonly name: string;
+  readonly tool: HostToolDefinition;
+  readonly rule: ToolRedactionRule;
+  readonly dispose?: () => void | Promise<void>;
+}
+
+interface OwnedCleanupHook {
+  readonly toolName: string;
+  readonly dispose: () => void | Promise<void>;
+  invoked: boolean;
+}
+
+async function runOwnedCleanupHooks(
+  hooks: readonly OwnedCleanupHook[]
+): Promise<readonly HostCleanupError[]> {
+  const errors: HostCleanupError[] = [];
+  for (let i = hooks.length - 1; i >= 0; i -= 1) {
+    const hook = hooks[i];
+    if (!hook || hook.invoked) {
+      continue;
+    }
+    hook.invoked = true;
+    try {
+      await hook.dispose();
+    } catch (error) {
+      errors.push({
+        toolName: hook.toolName,
+        message: formatSafeError(error),
+      });
+    }
+  }
+  return errors;
+}
+
+function awaitWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(new Error('Aborted'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(new Error('Aborted'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      }
+    );
+  });
+}
+
+async function waitWithGracePeriod(promise: Promise<unknown>, graceMs: number): Promise<void> {
+  if (graceMs <= 0) {
+    await promise.catch(() => undefined);
+    return;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      promise.catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, graceMs);
+        timer.unref();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+/**
+ * Creates a minimal, isolated Execution Host session wrapping `createEngineSession`:
+ * - Validates tool name format and uniqueness across ALL supplied tools (including ungranted ones)
+ * - Assembles only explicitly granted tools into `customTools` without mutating shared definitions
+ * - Re-checks policy, revocation, disposal, and cancellation at execution entry (and after async auth)
+ * - Redacts outward tool arguments fail-closed across `onEvent`, results, and sanitized `getMessages()`
+ * - Does not expose the raw `EngineSession`
+ * - Enforces idempotent disposal and safe reverse-order single-invocation resource cleanup
+ */
+export async function createExecutionHostSession(
+  options: CreateExecutionHostSessionOptions
+): Promise<ExecutionHostSession> {
+  const cleanupHooks: OwnedCleanupHook[] = [];
+  const rawTools = options.tools ?? [];
+
+  // Collect any host-owned tool cleanup hooks first so validation or creation failures never leak them.
+  for (let i = 0; i < rawTools.length; i += 1) {
+    const raw = rawTools[i];
+    if (raw && isToolRegistration(raw) && typeof raw.dispose === 'function') {
+      const label =
+        typeof raw.tool?.name === 'string' && raw.tool.name.trim().length > 0
+          ? raw.tool.name
+          : `tool#${i}`;
+      cleanupHooks.push({
+        toolName: label,
+        dispose: raw.dispose,
+        invoked: false,
+      });
+    }
+  }
+
+  try {
+    const disposeGracePeriodMs = options.disposeGracePeriodMs ?? DEFAULT_DISPOSE_GRACE_PERIOD_MS;
+    if (!Number.isInteger(disposeGracePeriodMs) || disposeGracePeriodMs < 0) {
+      throw new Error('disposeGracePeriodMs must be a non-negative integer.');
+    }
+    const normalizedEntries: NormalizedToolEntry[] = [];
+    const seenToolNames = new Set<string>();
+    const toolRules = new Map<string, ToolRedactionRule>();
+
+    for (let i = 0; i < rawTools.length; i += 1) {
+      const raw = rawTools[i];
+      if (!raw || typeof raw !== 'object') {
+        throw new Error(`Invalid tool registration at index ${i}: expected a tool definition.`);
+      }
+
+      const isReg = isToolRegistration(raw);
+      const toolDef = isReg ? raw.tool : raw;
+      if (!toolDef || typeof toolDef !== 'object' || typeof toolDef.execute !== 'function') {
+        throw new Error(
+          `Invalid tool definition at index ${i}: missing executable tool definition.`
+        );
+      }
+
+      const name = validateHostToolName(toolDef.name);
+      if (seenToolNames.has(name)) {
+        throw new Error(`Duplicate host tool name "${name}" is not allowed.`);
+      }
+      seenToolNames.add(name);
+
+      const sensitiveParams = new Set<string>();
+      const observableArgs = new Set<string>();
+      if (isReg) {
+        for (const key of raw.sensitiveParams ?? []) {
+          const normalized = key.trim().toLowerCase();
+          if (normalized) {
+            sensitiveParams.add(normalized);
+          }
+        }
+        for (const key of raw.observableArgs ?? []) {
+          const normalized = key.trim().toLowerCase();
+          if (normalized) {
+            observableArgs.add(normalized);
+          }
+        }
+      }
+
+      const rule: ToolRedactionRule = { sensitiveParams, observableArgs };
+      toolRules.set(name, rule);
+      normalizedEntries.push({
+        name,
+        tool: toolDef,
+        rule,
+        ...(isReg && typeof raw.dispose === 'function' ? { dispose: raw.dispose } : {}),
+      });
+    }
+
+    // Default-deny allowlist: only explicitly named valid tools are granted at assembly time.
+    const requestedAllowlist = new Set<string>();
+    for (const allowedName of options.policy?.allowedTools ?? []) {
+      requestedAllowlist.add(validateHostToolName(allowedName));
+    }
+
+    const redactorConfig: SessionRedactorConfig = buildRedactorConfig(options.redaction, toolRules);
+
+    const grantedTools = new Set<string>();
+    const revokedTools = new Set<string>();
+    const assembledEntries: NormalizedToolEntry[] = [];
+    for (const entry of normalizedEntries) {
+      if (requestedAllowlist.has(entry.name)) {
+        grantedTools.add(entry.name);
+        assembledEntries.push(entry);
+      }
+    }
+
+    const disposeController = new AbortController();
+    let disposed = false;
+    let disposePromise: Promise<HostDisposeResult> | undefined;
+    let activeRunPromise: Promise<EngineRunResult> | undefined;
+    let activeRunAbortController: AbortController | undefined;
+    let currentRunId = '';
+    let resolvedSessionId = (options.sessionId ?? randomUUID()).trim();
+    if (!resolvedSessionId) {
+      throw new Error('sessionId must be a non-empty string when provided.');
+    }
+
+    const inFlightToolExecutions = new Set<Promise<unknown>>();
+    const scrubValuesByCallId = new Map<string, readonly string[]>();
+
+    const wrappedCustomTools: HostToolDefinition[] = assembledEntries.map((entry) => {
+      const originalTool = entry.tool;
+      const toolName = entry.name;
+
+      return {
+        ...originalTool,
+        async execute(toolCallId, params, piSignal, onUpdate, ctx) {
+          // 1. Pre-check lifecycle, cancellation, and current grant status (fail-closed).
+          if (disposed) {
+            throw createSafeDenialError(toolName, 'SESSION_DISPOSED');
+          }
+          const runSignal = activeRunAbortController?.signal;
+          if (piSignal?.aborted || runSignal?.aborted || disposeController.signal.aborted) {
+            throw createSafeDenialError(toolName, 'EXECUTION_ABORTED');
+          }
+          if (!grantedTools.has(toolName)) {
+            throw createSafeDenialError(
+              toolName,
+              revokedTools.has(toolName) ? 'TOOL_REVOKED' : 'TOOL_NOT_GRANTED'
+            );
+          }
+
+          const signals: AbortSignal[] = [disposeController.signal];
+          if (piSignal) {
+            signals.push(piSignal);
+          }
+          if (runSignal) {
+            signals.push(runSignal);
+          }
+          const combinedSignal = AbortSignal.any(signals);
+
+          // 2. Execution-time policy evaluation (sync or async, fail-closed).
+          const authorize = options.policy?.authorize;
+          if (authorize) {
+            let decision: ToolPolicyDecision;
+            try {
+              const rawDecision = authorize({
+                sessionId: resolvedSessionId,
+                runId: currentRunId,
+                toolCallId,
+                toolName,
+                args: cloneSnapshot(params),
+                signal: combinedSignal,
+              });
+              decision = isPromiseLike(rawDecision)
+                ? await awaitWithAbort(Promise.resolve(rawDecision), combinedSignal)
+                : rawDecision;
+            } catch {
+              if (disposed) {
+                throw createSafeDenialError(toolName, 'SESSION_DISPOSED');
+              }
+              if (combinedSignal.aborted) {
+                throw createSafeDenialError(toolName, 'EXECUTION_ABORTED');
+              }
+              throw createSafeDenialError(toolName, 'POLICY_ERROR');
+            }
+
+            if (typeof decision !== 'object' || decision === null || decision.allowed !== true) {
+              const code = normalizeSafeDenyCode(
+                typeof decision === 'object' && decision !== null ? decision.code : undefined,
+                'POLICY_DENIED'
+              );
+              throw createSafeDenialError(toolName, code);
+            }
+          }
+
+          // 3. Re-check disposal, cancellation, and revocation right before entering real execute
+          // (critical when policy.authorize awaited asynchronously).
+          if (disposed) {
+            throw createSafeDenialError(toolName, 'SESSION_DISPOSED');
+          }
+          if (combinedSignal.aborted) {
+            throw createSafeDenialError(toolName, 'EXECUTION_ABORTED');
+          }
+          if (!grantedTools.has(toolName)) {
+            throw createSafeDenialError(
+              toolName,
+              revokedTools.has(toolName) ? 'TOOL_REVOKED' : 'TOOL_NOT_GRANTED'
+            );
+          }
+
+          // 4. Execute underlying tool with untouched original validated params.
+          const execPromise = (async () => {
+            try {
+              return await originalTool.execute(toolCallId, params, combinedSignal, onUpdate, ctx);
+            } catch (error) {
+              if (disposed) {
+                throw createSafeDenialError(toolName, 'SESSION_DISPOSED');
+              }
+              if (combinedSignal.aborted) {
+                throw createSafeDenialError(toolName, 'EXECUTION_ABORTED');
+              }
+              const scrubValues =
+                scrubValuesByCallId.get(toolCallId) ??
+                extractScrubValues(toolName, params, redactorConfig);
+              const safeMessage = sanitizeToolErrorText(formatSafeError(error), scrubValues);
+              throw new Error(safeMessage);
+            }
+          })();
+
+          inFlightToolExecutions.add(execPromise);
+          try {
+            return await execPromise;
+          } finally {
+            inFlightToolExecutions.delete(execPromise);
+          }
+        },
+      };
+    });
+
+    const engineSession: EngineSession = await createEngineSession({
+      magpie: options.magpie,
+      sessionId: resolvedSessionId,
+      ...(options.systemPrompt !== undefined ? { systemPrompt: options.systemPrompt } : {}),
+      ...(options.appendSystemPrompt !== undefined
+        ? { appendSystemPrompt: options.appendSystemPrompt }
+        : {}),
+      ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+      ...(wrappedCustomTools.length > 0 ? { customTools: wrappedCustomTools } : {}),
+    });
+    resolvedSessionId = engineSession.sessionId;
+
+    const assembledTools = Object.freeze([...engineSession.activeTools]);
+
+    return {
+      get sessionId(): string {
+        return resolvedSessionId;
+      },
+      get assembledTools(): readonly string[] {
+        return assembledTools;
+      },
+      get startupMetrics(): EngineStartupMetrics {
+        return engineSession.startupMetrics;
+      },
+      get isIdle(): boolean {
+        return engineSession.isIdle;
+      },
+      get isDisposed(): boolean {
+        return disposed;
+      },
+      getGrantedTools(): readonly string[] {
+        if (disposed) {
+          return [];
+        }
+        return [...grantedTools];
+      },
+      isToolGranted(toolName: string): boolean {
+        return !disposed && grantedTools.has(toolName);
+      },
+      revokeTool(toolName: string): boolean {
+        if (!grantedTools.has(toolName)) {
+          return false;
+        }
+        grantedTools.delete(toolName);
+        revokedTools.add(toolName);
+        return true;
+      },
+      revokeAllTools(): void {
+        for (const name of grantedTools) {
+          revokedTools.add(name);
+        }
+        grantedTools.clear();
+      },
+      async prompt(input: string, promptOptions?: EnginePromptOptions): Promise<EngineRunResult> {
+        if (disposed) {
+          throw new Error(`ExecutionHostSession "${resolvedSessionId}" has already been disposed.`);
+        }
+        if (activeRunPromise) {
+          throw new Error(
+            `ExecutionHostSession "${resolvedSessionId}" already has an active run in progress.`
+          );
+        }
+
+        const runId = (promptOptions?.runId ?? randomUUID()).trim() || randomUUID();
+        const runAbortController = new AbortController();
+        activeRunAbortController = runAbortController;
+        currentRunId = runId;
+
+        const externalSignal = promptOptions?.signal;
+        const onExternalAbort = (): void => {
+          runAbortController.abort();
+        };
+        if (externalSignal) {
+          if (externalSignal.aborted) {
+            runAbortController.abort();
+          } else {
+            externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+          }
+        }
+
+        const onDisposeAbort = (): void => {
+          runAbortController.abort();
+        };
+        if (disposeController.signal.aborted) {
+          runAbortController.abort();
+        } else {
+          disposeController.signal.addEventListener('abort', onDisposeAbort, { once: true });
+        }
+
+        let runPromise: Promise<EngineRunResult> | undefined;
+        runPromise = (async () => {
+          try {
+            const rawResult = await engineSession.prompt(input, {
+              runId,
+              signal: runAbortController.signal,
+              onEvent: (event: EngineEvent) => {
+                if (event.type === 'tool_call_start') {
+                  scrubValuesByCallId.set(
+                    event.toolCallId,
+                    extractScrubValues(event.toolName, event.args, redactorConfig)
+                  );
+                }
+                if (promptOptions?.onEvent) {
+                  const safeEvent = sanitizeEngineEvent(event, redactorConfig, scrubValuesByCallId);
+                  notifyHostObserver(promptOptions.onEvent, safeEvent);
+                }
+              },
+            });
+
+            return sanitizeEngineRunResult(rawResult, redactorConfig, scrubValuesByCallId);
+          } finally {
+            externalSignal?.removeEventListener('abort', onExternalAbort);
+            disposeController.signal.removeEventListener('abort', onDisposeAbort);
+            if (activeRunAbortController === runAbortController) {
+              activeRunAbortController = undefined;
+            }
+            if (activeRunPromise === runPromise) {
+              activeRunPromise = undefined;
+            }
+            currentRunId = '';
+          }
+        })();
+
+        activeRunPromise = runPromise;
+        return runPromise;
+      },
+      async abort(): Promise<void> {
+        if (disposed) {
+          return;
+        }
+        activeRunAbortController?.abort();
+        await engineSession.abort();
+      },
+      getMessages(): readonly AgentMessage[] {
+        return sanitizeEngineMessages(
+          engineSession.getMessages(),
+          redactorConfig,
+          scrubValuesByCallId
+        );
+      },
+      dispose(): Promise<HostDisposeResult> {
+        if (disposePromise) {
+          return disposePromise;
+        }
+        // Synchronously stop accepting new calls and cancel active work before awaiting anything.
+        disposed = true;
+        for (const name of grantedTools) {
+          revokedTools.add(name);
+        }
+        grantedTools.clear();
+        activeRunAbortController?.abort();
+        disposeController.abort();
+        engineSession.dispose();
+
+        const pendingRun = activeRunPromise;
+        disposePromise = (async (): Promise<HostDisposeResult> => {
+          if (pendingRun) {
+            await waitWithGracePeriod(pendingRun, disposeGracePeriodMs);
+          }
+          if (inFlightToolExecutions.size > 0) {
+            await waitWithGracePeriod(
+              Promise.allSettled([...inFlightToolExecutions]),
+              disposeGracePeriodMs
+            );
+          }
+          const cleanupErrors = await runOwnedCleanupHooks(cleanupHooks);
+          scrubValuesByCallId.clear();
+          return { cleanupErrors };
+        })();
+
+        return disposePromise;
+      },
+    };
+  } catch (error) {
+    // Prevent resource leaks when validation or EngineSession creation fails.
+    await runOwnedCleanupHooks(cleanupHooks);
+    throw error;
+  }
+}

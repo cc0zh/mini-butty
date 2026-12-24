@@ -1,0 +1,156 @@
+import type { AgentMessage } from '@earendil-works/pi-agent-core';
+import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
+import type {
+  EnginePromptOptions,
+  EngineRunResult,
+  EngineStartupMetrics,
+  MagpieConfig,
+} from '../types.js';
+
+// biome-ignore lint/suspicious/noExplicitAny: Pi SDK ToolDefinition uses erased generics in heterogeneous arrays.
+export type HostToolDefinition = ToolDefinition<any, any, any>;
+
+export type ToolArgRedactionMode = 'redact-all' | 'sensitive-only';
+
+export type ToolPolicyDenyCode =
+  | 'TOOL_NOT_GRANTED'
+  | 'TOOL_REVOKED'
+  | 'POLICY_DENIED'
+  | 'POLICY_ERROR'
+  | 'SESSION_DISPOSED'
+  | 'EXECUTION_ABORTED';
+
+export interface ToolPolicyDecision {
+  /** Must be strictly `true` to allow execution; any other value denies (fail-closed). */
+  readonly allowed: boolean;
+  /** Optional safe machine-readable denial code (`/^[A-Za-z0-9_-]{1,48}$/`). Never include raw args. */
+  readonly code?: string;
+}
+
+export interface ToolExecutionPolicyContext {
+  readonly sessionId: string;
+  readonly runId: string;
+  readonly toolCallId: string;
+  readonly toolName: string;
+  /** Isolated snapshot of validated arguments for policy inspection. */
+  readonly args: unknown;
+  /** Aborted when the active run is cancelled or the host session is disposed. */
+  readonly signal: AbortSignal;
+}
+
+export interface HostToolPolicy {
+  /**
+   * Explicit allowlist of tool names initially granted for this host session.
+   * Default-deny: omitting `allowedTools` (or passing an empty array) grants zero tools.
+   */
+  readonly allowedTools?: readonly string[];
+  /**
+   * Optional per-call authorization guard executed at tool invocation entry (sync or async).
+   * Must explicitly return `{ allowed: true }`. Throwing/rejecting or returning any other value denies.
+   */
+  readonly authorize?: (
+    context: ToolExecutionPolicyContext
+  ) => ToolPolicyDecision | Promise<ToolPolicyDecision>;
+}
+
+export interface HostToolRegistration {
+  /** Shared or local Pi SDK tool definition (never mutated by the host). */
+  readonly tool: HostToolDefinition;
+  /**
+   * Parameter names explicitly marked sensitive for this tool.
+   * Always redacted in outward events, run results, and sanitized history.
+   */
+  readonly sensitiveParams?: readonly string[];
+  /**
+   * Parameter names explicitly allowed in outward redacted observations when not sensitive.
+   * Sensitive parameter markers and built-in sensitive key patterns always take precedence.
+   */
+  readonly observableArgs?: readonly string[];
+  /**
+   * Optional host-session-owned cleanup callback.
+   * Once passed to `createExecutionHostSession`, the host guarantees invoking it at most once
+   * (on `dispose()` or on session creation failure), isolated from sibling cleanup failures.
+   */
+  readonly dispose?: () => void | Promise<void>;
+}
+
+export type HostToolInput = HostToolDefinition | HostToolRegistration;
+
+export interface HostRedactionContext {
+  readonly toolName: string;
+  readonly toolCallId: string;
+  readonly args: unknown;
+}
+
+export interface HostRedactionOptions {
+  /**
+   * Controls default outward tool-argument redaction:
+   * - `'redact-all'` (default): redacts every parameter value unless explicitly allowlisted in
+   *   `observableArgs` (and never exposes sensitive keys). Undeclared/hallucinated tools always use `'redact-all'`.
+   * - `'sensitive-only'`: redacts built-in sensitive key patterns plus declared `sensitiveParams` for registered tools.
+   */
+  readonly mode?: ToolArgRedactionMode;
+  /** Additional parameter names treated as sensitive across all tools in this session. */
+  readonly sensitiveParams?: readonly string[];
+  /**
+   * Optional custom argument redactor. Executed fail-closed: throwing or returning an unsafe/unserializable
+   * value falls back to a safe redacted placeholder and never returns raw arguments.
+   */
+  readonly redactArgs?: (context: HostRedactionContext) => unknown;
+}
+
+export interface CreateExecutionHostSessionOptions {
+  readonly magpie: MagpieConfig;
+  readonly sessionId?: string;
+  readonly systemPrompt?: string;
+  readonly appendSystemPrompt?: readonly string[];
+  readonly cwd?: string;
+  /** Candidate tools registered for validation and optional assembly (never mutated). */
+  readonly tools?: readonly HostToolInput[];
+  /** Per-instance tool grant and execution-time authorization policy (default-deny). */
+  readonly policy?: HostToolPolicy;
+  /** Outward tool-argument and error redaction settings (default: fail-closed `'redact-all'`). */
+  readonly redaction?: HostRedactionOptions;
+  /**
+   * Maximum milliseconds `dispose()` waits for an aborted active run / in-flight tool execution
+   * to settle before releasing host-owned tool resources. Default: `5000`.
+   */
+  readonly disposeGracePeriodMs?: number;
+}
+
+export interface HostCleanupError {
+  readonly toolName: string;
+  readonly message: string;
+}
+
+export interface HostDisposeResult {
+  readonly cleanupErrors: readonly HostCleanupError[];
+}
+
+export interface ExecutionHostSession {
+  readonly sessionId: string;
+  /** Tool names initially assembled and declared to the underlying Pi SDK session. */
+  readonly assembledTools: readonly string[];
+  readonly startupMetrics: EngineStartupMetrics;
+  readonly isIdle: boolean;
+  readonly isDisposed: boolean;
+  /** Snapshot of tool names currently granted by host policy (empty once disposed). */
+  getGrantedTools(): readonly string[];
+  /** Returns `true` iff `toolName` is currently granted and the host session is not disposed. */
+  isToolGranted(toolName: string): boolean;
+  /** Revokes a granted tool for future calls on this host session. */
+  revokeTool(toolName: string): boolean;
+  /** Revokes all granted tools for future calls on this host session. */
+  revokeAllTools(): void;
+  /** Executes a prompt through the host with policy enforcement and fail-closed redaction. */
+  prompt(input: string, options?: EnginePromptOptions): Promise<EngineRunResult>;
+  /** Aborts the active run (including pending async policy checks). Session remains reusable. */
+  abort(): Promise<void>;
+  /** Returns deep-cloned, argument-redacted session messages (never raw engine history). */
+  getMessages(): readonly AgentMessage[];
+  /**
+   * Idempotently stops accepting new calls, aborts active execution, disposes the owned
+   * EngineSession, and releases host-owned tool resources in reverse registration order.
+   */
+  dispose(): Promise<HostDisposeResult>;
+}

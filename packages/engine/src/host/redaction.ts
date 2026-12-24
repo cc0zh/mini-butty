@@ -1,0 +1,538 @@
+import type { AgentMessage } from '@earendil-works/pi-agent-core';
+import type { EngineEvent, EngineRunResult, ObservedToolCall } from '../types.js';
+import type { HostRedactionOptions, ToolArgRedactionMode } from './types.js';
+
+export const REDACTED_VALUE = '[REDACTED]';
+export const REDACTED_ERROR_FALLBACK = '[TOOL_ERROR_REDACTED]';
+const MAX_REDACTION_DEPTH = 32;
+const MAX_SCRUB_VALUES = 64;
+const DEFAULT_SENSITIVE_KEY_PATTERN =
+  /(?:pass(?:word|wd)?|pwd|secret|token|api[-_]?key|access[-_]?key|private[-_]?key|client[-_]?secret|auth(?:orization)?|credential|cookie|bearer|jwt|signature|sig[-_]?key|encryption[-_]?key|session[-_]?(?:key|secret|token))/iu;
+
+const PI_VALIDATION_RECEIVED_ARGS_PATTERN = /\r?\n\r?\nReceived arguments:[\s\S]*$/u;
+
+export interface ToolRedactionRule {
+  readonly sensitiveParams: ReadonlySet<string>;
+  readonly observableArgs: ReadonlySet<string>;
+}
+
+export interface SessionRedactorConfig {
+  readonly mode: ToolArgRedactionMode;
+  readonly globalSensitiveParams: ReadonlySet<string>;
+  readonly toolRules: ReadonlyMap<string, ToolRedactionRule>;
+  readonly customRedactArgs?: HostRedactionOptions['redactArgs'];
+}
+
+function normalizeParamKey(key: string): string {
+  return key.trim().toLowerCase();
+}
+
+export function isDefaultSensitiveArgKey(key: string): boolean {
+  return DEFAULT_SENSITIVE_KEY_PATTERN.test(key);
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value) as unknown;
+  return proto === Object.prototype || proto === null;
+}
+
+function isSensitiveKey(
+  key: string,
+  path: string,
+  globalSensitive: ReadonlySet<string>,
+  toolRule: ToolRedactionRule | undefined
+): boolean {
+  const normalizedKey = normalizeParamKey(key);
+  const normalizedPath = normalizeParamKey(path);
+  if (isDefaultSensitiveArgKey(key)) {
+    return true;
+  }
+  if (globalSensitive.has(normalizedKey) || globalSensitive.has(normalizedPath)) {
+    return true;
+  }
+  if (
+    toolRule &&
+    (toolRule.sensitiveParams.has(normalizedKey) || toolRule.sensitiveParams.has(normalizedPath))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function sanitizeValueInternal(
+  value: unknown,
+  config: SessionRedactorConfig,
+  toolRule: ToolRedactionRule | undefined,
+  effectiveMode: ToolArgRedactionMode,
+  parentPath: string,
+  depth: number,
+  seen: WeakSet<object>
+): unknown {
+  if (depth > MAX_REDACTION_DEPTH) {
+    return REDACTED_VALUE;
+  }
+  if (value === undefined) {
+    return undefined;
+  }
+  if (value === null || typeof value === 'boolean' || typeof value === 'number') {
+    return effectiveMode === 'redact-all' ? REDACTED_VALUE : value;
+  }
+  if (typeof value === 'string') {
+    return effectiveMode === 'redact-all' ? REDACTED_VALUE : value;
+  }
+  if (typeof value !== 'object') {
+    return REDACTED_VALUE;
+  }
+  if (seen.has(value)) {
+    return REDACTED_VALUE;
+  }
+
+  if (Array.isArray(value)) {
+    if (effectiveMode === 'redact-all') {
+      return REDACTED_VALUE;
+    }
+    seen.add(value);
+    try {
+      return value.map((item, idx) =>
+        sanitizeValueInternal(
+          item,
+          config,
+          toolRule,
+          effectiveMode,
+          parentPath ? `${parentPath}.${idx}` : String(idx),
+          depth + 1,
+          seen
+        )
+      );
+    } finally {
+      seen.delete(value);
+    }
+  }
+
+  if (!isPlainRecord(value)) {
+    return REDACTED_VALUE;
+  }
+
+  seen.add(value);
+  try {
+    const out: Record<string, unknown> = {};
+    const keys = Object.keys(value);
+    for (const key of keys) {
+      const childPath = parentPath ? `${parentPath}.${key}` : key;
+      const rawChild = value[key];
+      const sensitive = isSensitiveKey(key, childPath, config.globalSensitiveParams, toolRule);
+      if (sensitive) {
+        out[key] = REDACTED_VALUE;
+        continue;
+      }
+
+      if (effectiveMode === 'redact-all') {
+        const normalizedKey = normalizeParamKey(key);
+        const normalizedPath = normalizeParamKey(childPath);
+        const isObservable =
+          toolRule !== undefined &&
+          (toolRule.observableArgs.has(normalizedKey) ||
+            toolRule.observableArgs.has(normalizedPath));
+        if (!isObservable) {
+          out[key] = REDACTED_VALUE;
+          continue;
+        }
+        // Explicitly allowlisted non-sensitive key: recursively inspect nested values
+        // in 'sensitive-only' mode so nested sensitive keys remain redacted.
+        out[key] = sanitizeValueInternal(
+          rawChild,
+          config,
+          toolRule,
+          'sensitive-only',
+          childPath,
+          depth + 1,
+          seen
+        );
+        continue;
+      }
+
+      out[key] = sanitizeValueInternal(
+        rawChild,
+        config,
+        toolRule,
+        'sensitive-only',
+        childPath,
+        depth + 1,
+        seen
+      );
+    }
+    return out;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+function safeCloneUnknown(value: unknown, depth = 0, seen = new WeakSet<object>()): unknown {
+  if (depth > MAX_REDACTION_DEPTH) {
+    throw new Error('Maximum redaction depth exceeded.');
+  }
+  if (
+    value === undefined ||
+    value === null ||
+    typeof value === 'string' ||
+    typeof value === 'number' ||
+    typeof value === 'boolean'
+  ) {
+    return value;
+  }
+  if (typeof value !== 'object') {
+    throw new Error(`Unsupported redacted value type: ${typeof value}`);
+  }
+  if (seen.has(value)) {
+    throw new Error('Circular reference in redacted output.');
+  }
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => safeCloneUnknown(item, depth + 1, seen));
+    }
+    if (!isPlainRecord(value)) {
+      throw new Error('Non-plain object in redacted output.');
+    }
+    const copy: Record<string, unknown> = {};
+    for (const key of Object.keys(value)) {
+      copy[key] = safeCloneUnknown(value[key], depth + 1, seen);
+    }
+    return copy;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+function makeFailClosedRecord(): Record<string, unknown> {
+  return { _redacted: REDACTED_VALUE };
+}
+
+/**
+ * Sanitizes tool arguments fail-closed: any failure in property access, custom redaction,
+ * circular references, or unsupported types returns a safe redacted placeholder and never raw args.
+ */
+export function sanitizeToolArguments(
+  toolName: string,
+  toolCallId: string,
+  rawArgs: unknown,
+  config: SessionRedactorConfig,
+  options?: { readonly requireRecord?: boolean }
+): unknown {
+  const requireRecord = options?.requireRecord === true;
+  if (rawArgs === undefined) {
+    return requireRecord ? {} : undefined;
+  }
+
+  try {
+    const toolRule = config.toolRules.get(toolName);
+    // Undeclared / hallucinated tools are always redacted in strict 'redact-all' mode.
+    const effectiveMode: ToolArgRedactionMode = toolRule === undefined ? 'redact-all' : config.mode;
+
+    if (config.customRedactArgs) {
+      // Pass an isolated clone so a custom redactor cannot mutate Pi SDK's live argument object.
+      const inputClone = safeCloneUnknown(rawArgs);
+      const customOutput = config.customRedactArgs({
+        toolName,
+        toolCallId,
+        args: inputClone,
+      });
+      if (customOutput === undefined) {
+        return requireRecord ? makeFailClosedRecord() : REDACTED_VALUE;
+      }
+      // Enforce sensitive parameter redaction even on custom redactor output, and verify safe structure.
+      const verified = sanitizeValueInternal(
+        safeCloneUnknown(customOutput),
+        config,
+        toolRule,
+        'sensitive-only',
+        '',
+        0,
+        new WeakSet<object>()
+      );
+      if (requireRecord && !isPlainRecord(verified)) {
+        return makeFailClosedRecord();
+      }
+      return verified;
+    }
+
+    const sanitized = sanitizeValueInternal(
+      rawArgs,
+      config,
+      toolRule,
+      effectiveMode,
+      '',
+      0,
+      new WeakSet<object>()
+    );
+    if (requireRecord && !isPlainRecord(sanitized)) {
+      return makeFailClosedRecord();
+    }
+    return sanitized;
+  } catch {
+    return requireRecord ? makeFailClosedRecord() : REDACTED_VALUE;
+  }
+}
+
+/**
+ * Extracts raw argument string values that must be scrubbed from tool error messages
+ * so denied/failed tool calls do not echo sensitive or redacted arguments.
+ */
+export function extractScrubValues(
+  toolName: string,
+  rawArgs: unknown,
+  config: SessionRedactorConfig
+): readonly string[] {
+  const values = new Set<string>();
+  const toolRule = config.toolRules.get(toolName);
+  const effectiveMode: ToolArgRedactionMode = toolRule === undefined ? 'redact-all' : config.mode;
+
+  const collect = (
+    value: unknown,
+    parentPath: string,
+    parentSensitive: boolean,
+    depth: number,
+    seen: WeakSet<object>
+  ): void => {
+    if (values.size >= MAX_SCRUB_VALUES || depth > MAX_REDACTION_DEPTH || value == null) {
+      return;
+    }
+    if (typeof value === 'string') {
+      const minLen = parentSensitive ? 3 : 4;
+      if (value.length >= minLen && (parentSensitive || effectiveMode === 'redact-all')) {
+        values.add(value);
+      }
+      return;
+    }
+    if (typeof value === 'number' || typeof value === 'bigint') {
+      const str = String(value);
+      if (parentSensitive && str.length >= 3) {
+        values.add(str);
+      }
+      return;
+    }
+    if (typeof value !== 'object' || seen.has(value)) {
+      return;
+    }
+    seen.add(value);
+    try {
+      if (Array.isArray(value)) {
+        for (let i = 0; i < value.length; i += 1) {
+          collect(
+            value[i],
+            parentPath ? `${parentPath}.${i}` : String(i),
+            parentSensitive,
+            depth + 1,
+            seen
+          );
+        }
+        return;
+      }
+      if (!isPlainRecord(value)) {
+        return;
+      }
+      for (const key of Object.keys(value)) {
+        const childPath = parentPath ? `${parentPath}.${key}` : key;
+        const sensitive =
+          parentSensitive || isSensitiveKey(key, childPath, config.globalSensitiveParams, toolRule);
+        collect(value[key], childPath, sensitive, depth + 1, seen);
+      }
+    } finally {
+      seen.delete(value);
+    }
+  };
+
+  try {
+    collect(rawArgs, '', false, 0, new WeakSet<object>());
+  } catch {
+    // Ignore hostile argument objects during scrub extraction; error text still fails closed below.
+  }
+
+  return [...values].sort((a, b) => b.length - a.length);
+}
+
+/**
+ * Sanitizes tool error messages to remove Pi SDK's `Received arguments:` echo block
+ * and scrub any tracked raw argument values. Fails closed on error.
+ */
+export function sanitizeToolErrorText(
+  rawText: string,
+  scrubValues: readonly string[] = []
+): string {
+  try {
+    let cleaned = rawText.replace(
+      PI_VALIDATION_RECEIVED_ARGS_PATTERN,
+      '\n\n[Arguments omitted by host redaction]'
+    );
+    for (const secret of scrubValues) {
+      if (secret.length > 0 && cleaned.includes(secret)) {
+        cleaned = cleaned.split(secret).join(REDACTED_VALUE);
+      }
+    }
+    return cleaned;
+  } catch {
+    return REDACTED_ERROR_FALLBACK;
+  }
+}
+
+export function sanitizeEngineEvent(
+  event: EngineEvent,
+  config: SessionRedactorConfig,
+  scrubValuesByCallId: ReadonlyMap<string, readonly string[]>
+): EngineEvent {
+  switch (event.type) {
+    case 'tool_call_start':
+      return {
+        ...event,
+        args: sanitizeToolArguments(event.toolName, event.toolCallId, event.args, config),
+      };
+    case 'tool_call_end':
+      if (!event.isError) {
+        return { ...event };
+      }
+      return {
+        ...event,
+        resultText: sanitizeToolErrorText(
+          event.resultText,
+          scrubValuesByCallId.get(event.toolCallId)
+        ),
+      };
+    default:
+      return { ...event };
+  }
+}
+
+export function sanitizeObservedToolCall(
+  toolCall: ObservedToolCall,
+  config: SessionRedactorConfig,
+  scrubValuesByCallId: ReadonlyMap<string, readonly string[]>
+): ObservedToolCall {
+  return {
+    ...toolCall,
+    args: sanitizeToolArguments(toolCall.toolName, toolCall.toolCallId, toolCall.args, config),
+    ...(toolCall.isError
+      ? {
+          resultText: sanitizeToolErrorText(
+            toolCall.resultText,
+            scrubValuesByCallId.get(toolCall.toolCallId)
+          ),
+        }
+      : {}),
+  };
+}
+
+export function sanitizeEngineRunResult(
+  result: EngineRunResult,
+  config: SessionRedactorConfig,
+  scrubValuesByCallId: ReadonlyMap<string, readonly string[]>
+): EngineRunResult {
+  return {
+    ...result,
+    events: result.events.map((event) => sanitizeEngineEvent(event, config, scrubValuesByCallId)),
+    toolCalls: result.toolCalls.map((call) =>
+      sanitizeObservedToolCall(call, config, scrubValuesByCallId)
+    ),
+  };
+}
+
+/**
+ * Sanitizes a cloned `AgentMessage[]` history snapshot:
+ * - Redacts every assistant `toolCall` content block's `arguments` (fail-closed)
+ * - Scrubs error `toolResult` text content and clears error `details` to avoid echoing arguments
+ * - Preserves message roles, toolCallIds, toolNames, streaming/final text, and protocol pairing
+ */
+export function sanitizeEngineMessages(
+  messages: readonly AgentMessage[],
+  config: SessionRedactorConfig,
+  scrubValuesByCallId: ReadonlyMap<string, readonly string[]>
+): readonly AgentMessage[] {
+  return messages.map((message) => {
+    if (typeof message !== 'object' || message === null || !('role' in message)) {
+      return message;
+    }
+
+    if (message.role === 'assistant' && Array.isArray(message.content)) {
+      const sanitizedContent = message.content.map((block) => {
+        if (
+          typeof block === 'object' &&
+          block !== null &&
+          block.type === 'toolCall' &&
+          'name' in block &&
+          'id' in block
+        ) {
+          const toolName = typeof block.name === 'string' ? block.name : 'unknown';
+          const toolCallId = typeof block.id === 'string' ? block.id : '';
+          const rawArgs = 'arguments' in block ? block.arguments : undefined;
+          return {
+            ...block,
+            arguments: sanitizeToolArguments(toolName, toolCallId, rawArgs, config, {
+              requireRecord: true,
+            }) as Record<string, unknown>,
+          };
+        }
+        return block;
+      });
+      return {
+        ...message,
+        content: sanitizedContent,
+      } as AgentMessage;
+    }
+
+    if (message.role === 'toolResult' && 'isError' in message && message.isError === true) {
+      const toolCallId =
+        'toolCallId' in message && typeof message.toolCallId === 'string' ? message.toolCallId : '';
+      const scrubValues = scrubValuesByCallId.get(toolCallId);
+      const sanitizedContent = Array.isArray(message.content)
+        ? message.content.map((block) => {
+            if (
+              typeof block === 'object' &&
+              block !== null &&
+              block.type === 'text' &&
+              'text' in block &&
+              typeof block.text === 'string'
+            ) {
+              return {
+                ...block,
+                text: sanitizeToolErrorText(block.text, scrubValues),
+              };
+            }
+            return block;
+          })
+        : message.content;
+
+      return {
+        ...message,
+        content: sanitizedContent,
+        details: {},
+      } as AgentMessage;
+    }
+
+    return message;
+  });
+}
+
+export function buildRedactorConfig(
+  options: HostRedactionOptions | undefined,
+  toolRules: ReadonlyMap<string, ToolRedactionRule>
+): SessionRedactorConfig {
+  const mode: ToolArgRedactionMode = options?.mode ?? 'redact-all';
+  if (mode !== 'redact-all' && mode !== 'sensitive-only') {
+    throw new Error(`Invalid host redaction mode: "${String(mode)}".`);
+  }
+  const globalSensitiveParams = new Set<string>();
+  for (const key of options?.sensitiveParams ?? []) {
+    const normalized = normalizeParamKey(key);
+    if (normalized) {
+      globalSensitiveParams.add(normalized);
+    }
+  }
+  return {
+    mode,
+    globalSensitiveParams,
+    toolRules,
+    ...(options?.redactArgs !== undefined ? { customRedactArgs: options.redactArgs } : {}),
+  };
+}
