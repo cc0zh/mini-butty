@@ -62,44 +62,62 @@ try {
 ## 运行与验证命令
 
 ```bash
-pnpm install        # 安装依赖
-pnpm typecheck      # TypeScript strict 类型检查
-pnpm check          # Biome 格式与 lint 检查
-pnpm test           # Vitest 单元测试 + 本地 HTTP SSE 真实 SDK 全链路测试
-pnpm verify:e2e     # 独立端到端样例（边界输入、中文分片、工具回填、取消复用、并发隔离、导入/发现耗时）
-pnpm verify:live    # 有条件的最小真实 Magpie 网关验证（缺少 MAGPIE_* 时退出码为 2）
+pnpm install --frozen-lockfile  # 按锁文件安装依赖
+pnpm typecheck                  # TypeScript strict 类型检查
+pnpm check                      # Biome 格式与 lint 检查
+pnpm test                       # Vitest 单元测试 + 本地 HTTP SSE 真实 SDK 全链路测试（含显式路由头与 verify:live 判定测试）
+pnpm verify:e2e                 # 独立离线端到端样例（纯内存无宿主扫描、边界输入、中文分片、工具回填、取消复用、并发隔离、显式路由头）
+pnpm verify:live                # 有条件的最小真实 Magpie 网关验证（退出码：0=PASS，1=FAIL/FAILED/ABORTED，2=未配置）
 ```
 
-## Magpie 环境变量说明
+## Magpie 环境变量与安全本机配置
 
 `loadMagpieConfigFromEnv` **仅读取显式 `MAGPIE_*` 环境变量**，不读取 `~/.pi` / `PI_CODING_AGENT_DIR` / 其他 provider 环境变量，也不回退到隐式凭据。
 
-| 变量名                  | 必填 | 说明                                                                            |
-| ----------------------- | ---- | ------------------------------------------------------------------------------- |
-| `MAGPIE_BASE_URL`       | 是   | OpenAI-compatible 网关根地址（`http://` 或 `https://`，如 `https://<host>/v1`） |
-| `MAGPIE_MODEL`          | 是   | 网关上的显式模型 ID                                                             |
-| `MAGPIE_API_KEY`        | 是   | Bearer 鉴权密钥（仅存入内存 `InMemoryCredentialStore`，不落盘、不输出）         |
-| `MAGPIE_PROVIDER_ID`    | 否   | 隔离运行时的 provider 标识，默认 `magpie`                                       |
-| `MAGPIE_TIMEOUT_MS`     | 否   | 单次请求 HTTP 空闲超时（毫秒正整数），默认 `60000`                              |
-| `MAGPIE_MAX_TOKENS`     | 否   | 输出 token 上限（正整数），默认 `4096`（`verify:live` 上限封顶为 `128`）        |
-| `MAGPIE_CONTEXT_WINDOW` | 否   | 上下文窗口大小（正整数），默认 `128000`                                         |
-| `MAGPIE_HEADERS_JSON`   | 否   | 附加静态请求头 JSON 对象（值须为字符串）                                        |
+> **安全提示**：密钥请**仅在用户本机终端会话中通过环境变量临时注入**（或使用受控本机密钥管理工具注入进程环境），**禁止在对话中发送密钥**，也不要把密钥写入仓库文件。
 
-真实联调示例：
+| 变量名                  | 必填 | 说明                                                                             |
+| ----------------------- | ---- | -------------------------------------------------------------------------------- |
+| `MAGPIE_BASE_URL`       | 是   | OpenAI-compatible 网关根地址（`http://` 或 `https://`，如 `https://<host>/v1`）  |
+| `MAGPIE_MODEL`          | 是   | 网关上的显式模型 ID                                                              |
+| `MAGPIE_API_KEY`        | 是   | Bearer 鉴权密钥（仅存入内存 `InMemoryCredentialStore`，不落盘、不输出）          |
+| `MAGPIE_PROVIDER_ID`    | 否   | 隔离运行时的 provider 标识，默认 `magpie`                                        |
+| `MAGPIE_TIMEOUT_MS`     | 否   | 单次请求 HTTP 空闲超时（毫秒正整数），默认 `60000`                               |
+| `MAGPIE_MAX_TOKENS`     | 否   | 输出 token 上限（正整数），默认 `4096`（`verify:live` 上限封顶为 `128`）         |
+| `MAGPIE_CONTEXT_WINDOW` | 否   | 上下文窗口大小（正整数），默认 `128000`                                          |
+| `MAGPIE_HEADERS_JSON`   | 否   | 附加静态请求头 JSON 对象（值须为字符串，按字面量透传，不做壳命令或环境变量展开） |
+
+### 显式会话路由头说明
+
+- 需向网关传递显式会话路由头时，请通过 `magpie.headers` 或 `MAGPIE_HEADERS_JSON` 显式配置；引擎会对值做字面量转义，确保包含 `!` / `$` 等字符时原样透传而不触发 Pi SDK 的命令/环境变量求值。
+- Pi SDK 默认在 `compat` 中发送的 `session_id`、`x-client-request-id`、`x-session-affinity` 及请求体 `prompt_cache_key` 属于**标准 OpenAI-compatible 亲和/缓存提示字段，不得推断为 Magpie 专用路由协议**；如需关闭，可在 `magpie.compat` 中显式设置 `sendSessionAffinityHeaders: false`、`promptCacheKeyMode: 'disabled'`，此时显式 `magpie.headers` 仍独立透传。
+
+### 本机安全联调命令示例
 
 ```powershell
+# PowerShell（仅作用于当前终端会话，勿提交或粘贴密钥到对话）
 $env:MAGPIE_BASE_URL="https://<magpie-host>/v1"
 $env:MAGPIE_MODEL="<model-id>"
 $env:MAGPIE_API_KEY="<your-key>"
+# 如网关需要显式会话路由头，可附加：
+# $env:MAGPIE_HEADERS_JSON='{"x-magpie-session":"live-check-01"}'
 pnpm verify:live
 ```
 
+`pnpm verify:live` 判定规则：
+
+- 缺少或非法 `MAGPIE_*`：输出 `NOT_RUN_UNCONFIGURED`（`liveGatewayVerified: false`），退出码 `2`。
+- 传输/网关报错或请求中断：分别输出 `FAILED` / `ABORTED`（`liveGatewayVerified: false`），跳过后续请求，退出码 `1`。
+- 仅在同时满足以下条件时输出 `PASS`（`liveGatewayVerified: true`，退出码 `0`），不用 HTTP 200 冒充通过：
+  1. 流式对话正常完成并结算，收到非空 `text_delta` 分片与非空最终回复；
+  2. 受控只读工具 `lookup_catalog_entry` 被真实调用且针对 `MB-001` 返回 `found: true`，事件与会话消息中存在配对的 `toolCallId`（`assistant toolCall` -> `toolResult` -> 非空最终回复，至少 2 个 turn）。
+
 ## 默认资源发现与 SDK 导入成本说明
 
-`pnpm verify:e2e` 内置轻量观测（实测环境 Node `v24.20.0` / Windows）：
+`pnpm verify:e2e` 内置轻量观测（离线模拟网关模式 `OFFLINE_MOCK_GATEWAY`，`liveGatewayVerified: false`）：
 
 - **SDK 冷导入成本**: `@earendil-works/pi-ai` 约 `~105 ms`，`@earendil-works/pi-coding-agent` 约 `~1.6 s`。原因是 `pi-coding-agent` 公开入口会连带加载交互/TUI、图片处理及内置扩展相关模块；长驻后端进程只需冷导入一次即可复用。
-- **默认资源发现 vs 纯内存加载**: 即使给 `DefaultResourceLoader` 传入空 `agentDir`，`reload()` 仍会扫描用户宿主技能目录（实测发现 `11` 个技能，耗时约 `~19.5 ms`）。本引擎改用纯内存 `HeadlessResourceLoader` + `SettingsManager.inMemory()` + `SessionManager.inMemory()` + `ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null, refreshOnCreate: false, allowModelNetwork: false })`，加载耗时约 `~0.05 ms`，零磁盘读写、零隐式扩展/技能/上下文文件注入。
+- **零宿主资源发现与纯内存隔离**: `verify:e2e` **禁止**实例化 `DefaultResourceLoader`，杜绝扫描宿主 `HOME`/`USERPROFILE` 技能、项目上下文或执行外部扩展。引擎与 `verify:live` 统一使用纯内存 `HeadlessResourceLoader` + 合成虚拟 `cwd`/`agentDir` + `SettingsManager.inMemory()` + `SessionManager.inMemory()` + `ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null, refreshOnCreate: false, allowModelNetwork: false })`，加载耗时 `<1 ms`，零磁盘读写、零隐式扩展/技能/上下文文件注入。
 
 ## 范围与已知限制
 

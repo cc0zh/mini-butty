@@ -94,7 +94,9 @@ export async function createEngineSession(
     throw new Error('sessionId must be a non-empty string when provided.');
   }
 
-  const cwd = options.cwd ?? process.cwd();
+  // Default to synthetic virtual paths so Pi SDK never reads host cwd, HOME, USERPROFILE, or PI_CODING_AGENT_DIR.
+  const cwd = options.cwd ?? '/virtual/mini-butty';
+  const virtualAgentDir = '/virtual/mini-butty-agent';
 
   const runtimeStart = performance.now();
   const credentials = new InMemoryCredentialStore();
@@ -148,6 +150,7 @@ export async function createEngineSession(
   const sessionStart = performance.now();
   const { session } = await createAgentSession({
     cwd,
+    agentDir: virtualAgentDir,
     modelRuntime,
     model: resolvedModel,
     thinkingLevel: 'off',

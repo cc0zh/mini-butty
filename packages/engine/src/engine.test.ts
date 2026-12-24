@@ -1,7 +1,9 @@
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { loadMagpieConfigFromEnv } from './magpie.js';
+import { runLiveVerification } from './scripts/verify-live.js';
 import { createEngineSession } from './session.js';
 import { type MockMagpieServer, startMockMagpieServer } from './testing/mockMagpieServer.js';
 import { CATALOG_LOOKUP_TOOL_NAME, createCatalogLookupTool } from './tools/catalogLookup.js';
@@ -44,18 +46,40 @@ describe('mini-butty headless engine (real Pi SDK + local HTTP SSE)', () => {
     }
   });
 
-  it('AC1+AC2: runs headless with zero built-in tools, ignores PI_CODING_AGENT_DIR, and streams multi-byte Chinese SSE with dynamic session ID', async () => {
-    // Poison PI_CODING_AGENT_DIR with invalid JSON and AGENTS.md to prove headless loader never reads or writes it.
+  it('AC1+AC2: runs headless with zero built-in tools, ignores HOME/USERPROFILE/PI_CODING_AGENT_DIR, and streams multi-byte Chinese SSE with dynamic session ID', async () => {
+    // Poison PI_CODING_AGENT_DIR and synthetic HOME/USERPROFILE with invalid JSON, skills, extensions, and AGENTS.md
+    // to prove headless loader never scans host resources, executes extensions, or writes disk.
     const poisonDir = mkdtempSync(join(tmpdir(), 'mini-butty-poison-'));
-    tempDirs.push(poisonDir);
+    const poisonHome = mkdtempSync(join(tmpdir(), 'mini-butty-poison-home-'));
+    tempDirs.push(poisonDir, poisonHome);
     writeFileSync(join(poisonDir, 'settings.json'), '{broken json!!!', 'utf8');
     writeFileSync(join(poisonDir, 'models.json'), '{broken json!!!', 'utf8');
     writeFileSync(join(poisonDir, 'auth.json'), '{broken json!!!', 'utf8');
     writeFileSync(join(poisonDir, 'AGENTS.md'), 'POISON_AGENT_PROMPT_DO_NOT_LOAD', 'utf8');
+
+    const poisonSkillDir = join(poisonHome, '.agents', 'skills', 'poison-skill');
+    const poisonExtDir = join(poisonHome, '.pi', 'agent', 'extensions');
+    mkdirSync(poisonSkillDir, { recursive: true });
+    mkdirSync(poisonExtDir, { recursive: true });
+    writeFileSync(
+      join(poisonSkillDir, 'SKILL.md'),
+      '---\nname: poison-skill\ndescription: POISON_SKILL_DO_NOT_LOAD\n---\nPOISON_SKILL_BODY',
+      'utf8'
+    );
+    writeFileSync(
+      join(poisonExtDir, 'poison.js'),
+      'throw new Error("POISON_EXTENSION_MUST_NOT_EXECUTE");',
+      'utf8'
+    );
+
     const beforeFiles = readdirSync(poisonDir).sort();
 
     const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const previousHome = process.env.HOME;
+    const previousUserProfile = process.env.USERPROFILE;
     process.env.PI_CODING_AGENT_DIR = poisonDir;
+    process.env.HOME = poisonHome;
+    process.env.USERPROFILE = poisonHome;
 
     try {
       const server = await startMockMagpieServer(async (ctx) => {
@@ -117,6 +141,7 @@ describe('mini-butty headless engine (real Pi SDK + local HTTP SSE)', () => {
         expect(JSON.stringify(wire?.body.messages)).not.toContain(
           'POISON_AGENT_PROMPT_DO_NOT_LOAD'
         );
+        expect(JSON.stringify(wire?.body.messages)).not.toContain('POISON_SKILL_DO_NOT_LOAD');
 
         // Confirm zero files written to poisonDir.
         expect(readdirSync(poisonDir).sort()).toEqual(beforeFiles);
@@ -128,6 +153,16 @@ describe('mini-butty headless engine (real Pi SDK + local HTTP SSE)', () => {
         delete process.env.PI_CODING_AGENT_DIR;
       } else {
         process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+      }
+      if (previousHome === undefined) {
+        delete process.env.HOME;
+      } else {
+        process.env.HOME = previousHome;
+      }
+      if (previousUserProfile === undefined) {
+        delete process.env.USERPROFILE;
+      } else {
+        process.env.USERPROFILE = previousUserProfile;
       }
     }
   });
@@ -462,5 +497,315 @@ describe('mini-butty headless engine (real Pi SDK + local HTTP SSE)', () => {
     }
 
     await expect(session.prompt('disposed')).rejects.toThrow(/disposed/i);
+  });
+
+  it('forwards explicit session routing headers literally across turns and sessions independently of x-session-affinity / prompt_cache_key', async () => {
+    const server = await startMockMagpieServer(async (ctx) => {
+      const messages = ctx.request.body.messages ?? [];
+      const toolResult = messages.find((m) => m.role === 'tool');
+      const routeHeader = ctx.request.headers['x-explicit-session-route'] ?? 'none';
+
+      if (!toolResult && getLastUserText(messages).includes('with-tool')) {
+        await ctx.sendToolCall({
+          id: `call_route_${routeHeader}`,
+          name: CATALOG_LOOKUP_TOOL_NAME,
+          argumentsJson: '{"id":"MB-001"}',
+        });
+        return;
+      }
+      await ctx.sendTextChunks([`route=${routeHeader}`]);
+    });
+    servers.push(server);
+
+    const envLoaded = loadMagpieConfigFromEnv({
+      MAGPIE_BASE_URL: server.baseUrl,
+      MAGPIE_MODEL: 'magpie-route-v1',
+      MAGPIE_API_KEY: 'key-route-env',
+      MAGPIE_HEADERS_JSON: JSON.stringify({
+        'x-explicit-session-route': 'route-from-env-A',
+        'x-literal-guard': '!not-a-cmd-$NOT_ENV_VAR',
+      }),
+    });
+    expect(envLoaded.ok).toBe(true);
+    if (!envLoaded.ok) return;
+
+    const [sessionA, sessionB] = await Promise.all([
+      createEngineSession({
+        sessionId: 'sess-route-A',
+        customTools: [createCatalogLookupTool()],
+        magpie: {
+          ...envLoaded.config,
+          compat: {
+            sendSessionAffinityHeaders: false,
+            promptCacheKeyMode: 'disabled',
+          },
+        },
+      }),
+      createEngineSession({
+        sessionId: 'sess-route-B',
+        magpie: {
+          baseUrl: server.baseUrl,
+          modelId: 'magpie-route-v1',
+          apiKey: 'key-route-B',
+          headers: {
+            'x-explicit-session-route': 'route-explicit-B',
+            'x-literal-guard': '$!kept-literally',
+          },
+          compat: {
+            sendSessionAffinityHeaders: false,
+            promptCacheKeyMode: 'disabled',
+          },
+        },
+      }),
+    ]);
+
+    try {
+      const [resA, resB] = await Promise.all([
+        sessionA.prompt('with-tool'),
+        sessionB.prompt('plain-turn'),
+      ]);
+
+      expect(resA.outcome).toBe('completed');
+      expect(resA.text).toBe('route=route-from-env-A');
+      expect(resB.outcome).toBe('completed');
+      expect(resB.text).toBe('route=route-explicit-B');
+
+      const reqsA = server.requests.filter(
+        (r) => r.headers['x-explicit-session-route'] === 'route-from-env-A'
+      );
+      const reqsB = server.requests.filter(
+        (r) => r.headers['x-explicit-session-route'] === 'route-explicit-B'
+      );
+
+      // Session A had 2 wire turns (initial + tool_result follow-up); both must carry explicit routing headers.
+      expect(reqsA).toHaveLength(2);
+      expect(reqsB).toHaveLength(1);
+
+      for (const req of reqsA) {
+        expect(req.headers['x-literal-guard']).toBe('!not-a-cmd-$NOT_ENV_VAR');
+        expect(req.sessionHeader).toBeUndefined();
+        expect(req.clientRequestId).toBeUndefined();
+        expect(req.sessionAffinity).toBeUndefined();
+        expect(req.promptCacheKey).toBeUndefined();
+      }
+      for (const req of reqsB) {
+        expect(req.headers['x-literal-guard']).toBe('$!kept-literally');
+        expect(req.sessionHeader).toBeUndefined();
+        expect(req.clientRequestId).toBeUndefined();
+        expect(req.sessionAffinity).toBeUndefined();
+        expect(req.promptCacheKey).toBeUndefined();
+      }
+    } finally {
+      sessionA.dispose();
+      sessionB.dispose();
+    }
+  });
+});
+
+describe('verify:live judgment (local request-level verification)', () => {
+  const servers: MockMagpieServer[] = [];
+
+  afterEach(async () => {
+    while (servers.length > 0) {
+      const server = servers.pop();
+      if (server) {
+        await server.close();
+      }
+    }
+  });
+
+  it('returns NOT_RUN_UNCONFIGURED (exitCode 2) when MAGPIE_* env vars are missing or invalid without leaking keys', async () => {
+    const missing = await runLiveVerification({ env: {} });
+    expect(missing.exitCode).toBe(2);
+    expect(missing.report.status).toBe('NOT_RUN_UNCONFIGURED');
+    expect(missing.report.liveGatewayVerified).toBe(false);
+    expect(missing.report.missingEnvVars).toEqual([
+      'MAGPIE_BASE_URL',
+      'MAGPIE_MODEL',
+      'MAGPIE_API_KEY',
+    ]);
+
+    const invalid = await runLiveVerification({
+      env: {
+        MAGPIE_BASE_URL: 'ftp://invalid.host',
+        MAGPIE_MODEL: 'm1',
+        MAGPIE_API_KEY: 'top-secret-must-not-leak',
+      },
+    });
+    expect(invalid.exitCode).toBe(2);
+    expect(invalid.report.status).toBe('NOT_RUN_UNCONFIGURED');
+    expect(invalid.report.liveGatewayVerified).toBe(false);
+    expect(JSON.stringify(invalid)).not.toContain('top-secret-must-not-leak');
+  });
+
+  it('rejects HTTP 200 empty stream, skipped tool call, or empty post-tool answer as FAIL (never PASS)', async () => {
+    // Case 1: HTTP 200 empty stream response on streamCheck
+    const emptyServer = await startMockMagpieServer(async (ctx) => {
+      await ctx.sendTextChunks([]);
+    });
+    servers.push(emptyServer);
+
+    const emptyRes = await runLiveVerification({
+      env: {
+        MAGPIE_BASE_URL: emptyServer.baseUrl,
+        MAGPIE_MODEL: 'mock-live',
+        MAGPIE_API_KEY: 'live-test-key',
+      },
+    });
+    expect(emptyRes.exitCode).toBe(1);
+    expect(emptyRes.report.status).toBe('FAIL');
+    expect(emptyRes.report.liveGatewayVerified).toBe(false);
+    expect(emptyRes.report.streamCheck?.evaluation.passed).toBe(false);
+
+    // Case 2: HTTP 200 text reply on both prompts, but tool is never called
+    const noToolServer = await startMockMagpieServer(async (ctx) => {
+      await ctx.sendTextChunks(['联调正常（未调工具）']);
+    });
+    servers.push(noToolServer);
+
+    const noToolRes = await runLiveVerification({
+      env: {
+        MAGPIE_BASE_URL: noToolServer.baseUrl,
+        MAGPIE_MODEL: 'mock-live',
+        MAGPIE_API_KEY: 'live-test-key',
+      },
+    });
+    expect(noToolRes.exitCode).toBe(1);
+    expect(noToolRes.report.status).toBe('FAIL');
+    expect(noToolRes.report.liveGatewayVerified).toBe(false);
+    expect(noToolRes.report.streamCheck?.evaluation.passed).toBe(true);
+    expect(noToolRes.report.toolCheck?.skipped).toBe(false);
+    if (noToolRes.report.toolCheck && !noToolRes.report.toolCheck.skipped) {
+      expect(noToolRes.report.toolCheck.evaluation.passed).toBe(false);
+    }
+
+    // Case 3: HTTP 200 calls tool properly, then returns empty final reply after tool result
+    const emptyFinalServer = await startMockMagpieServer(async (ctx) => {
+      const messages = ctx.request.body.messages ?? [];
+      const lastUser = getLastUserText(messages);
+      const toolMsg = messages.find((m) => m.role === 'tool');
+      if (lastUser.includes('联调正常')) {
+        await ctx.sendTextChunks(['联调正常']);
+        return;
+      }
+      if (!toolMsg) {
+        await ctx.sendToolCall({
+          id: 'call_live_empty_final',
+          name: CATALOG_LOOKUP_TOOL_NAME,
+          argumentsJson: '{"id":"MB-001"}',
+        });
+        return;
+      }
+      await ctx.sendTextChunks([]);
+    });
+    servers.push(emptyFinalServer);
+
+    const emptyFinalRes = await runLiveVerification({
+      env: {
+        MAGPIE_BASE_URL: emptyFinalServer.baseUrl,
+        MAGPIE_MODEL: 'mock-live',
+        MAGPIE_API_KEY: 'live-test-key',
+      },
+    });
+    expect(emptyFinalRes.exitCode).toBe(1);
+    expect(emptyFinalRes.report.status).toBe('FAIL');
+    expect(emptyFinalRes.report.liveGatewayVerified).toBe(false);
+  });
+
+  it('distinguishes FAILED (gateway error) and ABORTED (cancelled) from PASS', async () => {
+    const errorServer = await startMockMagpieServer((ctx) => {
+      ctx.sendJsonError(503, 'synthetic gateway outage');
+    });
+    servers.push(errorServer);
+
+    const errRes = await runLiveVerification({
+      env: {
+        MAGPIE_BASE_URL: errorServer.baseUrl,
+        MAGPIE_MODEL: 'mock-live',
+        MAGPIE_API_KEY: 'live-test-key',
+      },
+    });
+    expect(errRes.exitCode).toBe(1);
+    expect(errRes.report.status).toBe('FAILED');
+    expect(errRes.report.liveGatewayVerified).toBe(false);
+    expect(errRes.report.toolCheck?.skipped).toBe(true);
+
+    const slowServer = await startMockMagpieServer(async (ctx) => {
+      await ctx.sendTextChunks(['慢', '流', '中'], { delayMs: 120 });
+    });
+    servers.push(slowServer);
+
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 50);
+    const abortRes = await runLiveVerification({
+      env: {
+        MAGPIE_BASE_URL: slowServer.baseUrl,
+        MAGPIE_MODEL: 'mock-live',
+        MAGPIE_API_KEY: 'live-test-key',
+      },
+      signal: ac.signal,
+    });
+    expect(abortRes.exitCode).toBe(1);
+    expect(abortRes.report.status).toBe('ABORTED');
+    expect(abortRes.report.liveGatewayVerified).toBe(false);
+    expect(abortRes.report.toolCheck?.skipped).toBe(true);
+  });
+
+  it('passes only on real streamed text + paired lookup_catalog_entry tool_call_id round-trip + final reply and forwards MAGPIE_HEADERS_JSON', async () => {
+    const fullServer = await startMockMagpieServer(async (ctx) => {
+      const messages = ctx.request.body.messages ?? [];
+      const lastUser = getLastUserText(messages);
+      const toolMsg = messages.find((m) => m.role === 'tool');
+
+      if (lastUser.includes('联调正常')) {
+        await ctx.sendTextChunks(['联调', '正常']);
+        return;
+      }
+      if (!toolMsg) {
+        await ctx.sendToolCall({
+          id: 'call_live_paired_mb001',
+          name: CATALOG_LOOKUP_TOOL_NAME,
+          argumentsJson: '{"id":"MB-001"}',
+          splitArguments: true,
+        });
+        return;
+      }
+      const parsed = JSON.parse(String(toolMsg.content)) as { entry?: { title: string } };
+      await ctx.sendTextChunks([`已查询 ${toolMsg.tool_call_id}：`, parsed.entry?.title ?? '未知']);
+    });
+    servers.push(fullServer);
+
+    const passRes = await runLiveVerification({
+      env: {
+        MAGPIE_BASE_URL: fullServer.baseUrl,
+        MAGPIE_MODEL: 'mock-live-ok',
+        MAGPIE_API_KEY: 'live-secret-should-be-redacted',
+        MAGPIE_HEADERS_JSON: '{"x-magpie-session":"live-route-01"}',
+      },
+    });
+
+    expect(passRes.exitCode).toBe(0);
+    expect(passRes.report.status).toBe('PASS');
+    expect(passRes.report.liveGatewayVerified).toBe(true);
+    expect(passRes.report.activeTools).toEqual([CATALOG_LOOKUP_TOOL_NAME]);
+    expect(passRes.report.target?.apiKey).toBe('[REDACTED]');
+    expect(passRes.report.target?.explicitHeaderNames).toEqual(['x-magpie-session']);
+    expect(JSON.stringify(passRes.report)).not.toContain('live-secret-should-be-redacted');
+
+    expect(passRes.report.toolCheck?.skipped).toBe(false);
+    if (passRes.report.toolCheck && !passRes.report.toolCheck.skipped) {
+      expect(passRes.report.toolCheck.pairedToolCallId).toBe('call_live_paired_mb001');
+      expect(passRes.report.toolCheck.turnCount).toBe(2);
+      expect(passRes.report.toolCheck.evaluation.passed).toBe(true);
+    }
+
+    // 3 wire requests: streamCheck (1) + toolCheck initial (1) + toolCheck post-tool reply (1)
+    expect(fullServer.requests).toHaveLength(3);
+    expect(
+      fullServer.requests.every((req) => req.headers['x-magpie-session'] === 'live-route-01')
+    ).toBe(true);
+    expect(
+      fullServer.requests[2]?.body.messages?.find((m) => m.role === 'tool')?.tool_call_id
+    ).toBe('call_live_paired_mb001');
   });
 });

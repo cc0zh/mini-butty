@@ -1,7 +1,4 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 
 interface ScenarioResult {
@@ -10,6 +7,8 @@ interface ScenarioResult {
   readonly detail: string;
 }
 
+const VIRTUAL_E2E_CWD = '/virtual/mini-butty-e2e';
+
 async function main(): Promise<void> {
   // 1. Measure cold SDK import cost before importing engine modules.
   const piAiImportStart = performance.now();
@@ -17,9 +16,7 @@ async function main(): Promise<void> {
   const piAiImportMs = performance.now() - piAiImportStart;
 
   const piCodingAgentImportStart = performance.now();
-  const { DefaultResourceLoader, SettingsManager } = await import(
-    '@earendil-works/pi-coding-agent'
-  );
+  await import('@earendil-works/pi-coding-agent');
   const piCodingAgentImportMs = performance.now() - piCodingAgentImportStart;
 
   const {
@@ -30,40 +27,35 @@ async function main(): Promise<void> {
   } = await import('../index.js');
   const { startMockMagpieServer } = await import('../testing/mockMagpieServer.js');
 
-  // 2. Measure default resource discovery vs pure in-memory headless loader.
-  const isolatedAgentDir = mkdtempSync(join(tmpdir(), 'mini-butty-discovery-bench-'));
-  let defaultDiscoveryMs = 0;
-  let defaultBuiltinExtensionCount = 0;
-  let defaultSkillCount = 0;
-  let defaultContextFileCount = 0;
-  let headlessDiscoveryMs = 0;
+  // 2. Verify pure in-memory HeadlessResourceLoader performs zero host discovery.
+  // Intentionally never instantiate DefaultResourceLoader here so host skills,
+  // project context files, or user extensions are never scanned or executed.
+  const headlessStart = performance.now();
+  const headlessLoader = new HeadlessResourceLoader({
+    systemPrompt: 'headless synthetic benchmark',
+  });
+  await headlessLoader.reload();
+  const headlessDiscoveryMs = performance.now() - headlessStart;
 
-  try {
-    const defaultStart = performance.now();
-    const defaultLoader = new DefaultResourceLoader({
-      cwd: process.cwd(),
-      agentDir: isolatedAgentDir,
-      settingsManager: SettingsManager.inMemory(),
-    });
-    await defaultLoader.reload();
-    defaultDiscoveryMs = performance.now() - defaultStart;
-    defaultBuiltinExtensionCount = defaultLoader.getExtensions().extensions.length;
-    defaultSkillCount = defaultLoader.getSkills().skills.length;
-    defaultContextFileCount = defaultLoader.getAgentsFiles().agentsFiles.length;
-
-    const headlessStart = performance.now();
-    const headlessLoader = new HeadlessResourceLoader({
-      systemPrompt: 'headless benchmark',
-    });
-    await headlessLoader.reload();
-    headlessDiscoveryMs = performance.now() - headlessStart;
-  } finally {
-    rmSync(isolatedAgentDir, { recursive: true, force: true });
-  }
+  const headlessLoaded = {
+    extensions: headlessLoader.getExtensions().extensions.length,
+    skills: headlessLoader.getSkills().skills.length,
+    prompts: headlessLoader.getPrompts().prompts.length,
+    themes: headlessLoader.getThemes().themes.length,
+    contextFiles: headlessLoader.getAgentsFiles().agentsFiles.length,
+  };
+  assert.deepEqual(headlessLoaded, {
+    extensions: 0,
+    skills: 0,
+    prompts: 0,
+    themes: 0,
+    contextFiles: 0,
+  });
 
   const results: ScenarioResult[] = [];
   const server = await startMockMagpieServer(async (ctx) => {
-    const sid = ctx.request.sessionHeader ?? 'missing';
+    const sid =
+      ctx.request.sessionHeader ?? ctx.request.headers['x-explicit-session-route'] ?? 'missing';
     const messages = ctx.request.body.messages ?? [];
     let lastUserIndex = -1;
     for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -141,6 +133,7 @@ async function main(): Promise<void> {
     // Scenario A: Minimal / empty / whitespace / boundary inputs + Chinese UTF-8 split + CRLF SSE
     const edgeSession = await createEngineSession({
       sessionId: 'e2e-edge-01',
+      cwd: VIRTUAL_E2E_CWD,
       magpie: { baseUrl: server.baseUrl, modelId: 'magpie-e2e', apiKey: 'e2e-key-1' },
     });
     try {
@@ -175,6 +168,7 @@ async function main(): Promise<void> {
     // Scenario B: Read-only custom tool round-trip (found + missing ID) + event ordering
     const toolSession = await createEngineSession({
       sessionId: 'e2e-tool-02',
+      cwd: VIRTUAL_E2E_CWD,
       customTools: [createCatalogLookupTool()],
       magpie: { baseUrl: server.baseUrl, modelId: 'magpie-e2e', apiKey: 'e2e-key-2' },
     });
@@ -206,6 +200,7 @@ async function main(): Promise<void> {
     // Scenario C: Error outcome + Mid-flight cancellation reaching HTTP server + reuse
     const ctrlSession = await createEngineSession({
       sessionId: 'e2e-ctrl-03',
+      cwd: VIRTUAL_E2E_CWD,
       magpie: { baseUrl: server.baseUrl, modelId: 'magpie-e2e', apiKey: 'e2e-key-3' },
     });
     try {
@@ -248,11 +243,13 @@ async function main(): Promise<void> {
     const [sA, sB] = await Promise.all([
       createEngineSession({
         sessionId: 'e2e-conc-A',
+        cwd: VIRTUAL_E2E_CWD,
         customTools: [createCatalogLookupTool()],
         magpie: { baseUrl: server.baseUrl, modelId: 'magpie-e2e', apiKey: 'e2e-key-A' },
       }),
       createEngineSession({
         sessionId: 'e2e-conc-B',
+        cwd: VIRTUAL_E2E_CWD,
         customTools: [createCatalogLookupTool()],
         magpie: { baseUrl: server.baseUrl, modelId: 'magpie-e2e', apiKey: 'e2e-key-B' },
       }),
@@ -292,18 +289,57 @@ async function main(): Promise<void> {
       sB.dispose();
     }
 
+    // Scenario E: Explicit session routing headers independent of x-session-affinity / prompt_cache_key
+    const beforeHeaderIdx = server.requests.length;
+    const headerSession = await createEngineSession({
+      sessionId: 'e2e-route-05',
+      cwd: VIRTUAL_E2E_CWD,
+      magpie: {
+        baseUrl: server.baseUrl,
+        modelId: 'magpie-e2e',
+        apiKey: 'e2e-key-route',
+        headers: {
+          'x-explicit-session-route': 'route-explicit-05',
+          'x-literal-guard': '!not-a-cmd-$NOT_AN_ENV',
+        },
+        compat: {
+          sendSessionAffinityHeaders: false,
+          promptCacheKeyMode: 'disabled',
+        },
+      },
+    });
+    try {
+      const routeRes = await headerSession.prompt('route');
+      assert.equal(routeRes.outcome, 'completed');
+      assert.equal(routeRes.text, '回显[route-explicit-05] len=5 中文✅分片');
+
+      const wire = server.requests[beforeHeaderIdx];
+      assert.ok(wire);
+      assert.equal(wire.headers['x-explicit-session-route'], 'route-explicit-05');
+      assert.equal(wire.headers['x-literal-guard'], '!not-a-cmd-$NOT_AN_ENV');
+      assert.equal(wire.sessionAffinity, undefined);
+      assert.equal(wire.promptCacheKey, undefined);
+
+      results.push({
+        name: 'explicit_session_routing_headers',
+        passed: true,
+        detail:
+          'explicit routing headers transmitted literally even with x-session-affinity & prompt_cache_key disabled',
+      });
+    } finally {
+      headerSession.dispose();
+    }
+
     const summary = {
       status: 'PASS',
+      mode: 'OFFLINE_MOCK_GATEWAY',
+      liveGatewayVerified: false,
       metrics: {
         piAiImportMs: Number(piAiImportMs.toFixed(2)),
         piCodingAgentImportMs: Number(piCodingAgentImportMs.toFixed(2)),
-        defaultResourceDiscoveryMs: Number(defaultDiscoveryMs.toFixed(2)),
-        defaultDiscoveryLoaded: {
-          extensions: defaultBuiltinExtensionCount,
-          skills: defaultSkillCount,
-          contextFiles: defaultContextFileCount,
-        },
+        hostDiscoveryProbed: false,
         headlessResourceLoaderMs: Number(headlessDiscoveryMs.toFixed(2)),
+        headlessDiscoveryLoaded: headlessLoaded,
         totalWireRequests: server.requests.length,
       },
       scenarios: results,

@@ -84,6 +84,63 @@ describe('magpie configuration', () => {
       expect(serialized).not.toContain('secret-never-appear-in-error');
       expect(invalid.invalid.length).toBe(3);
     }
+
+    const crlfHeaders = loadMagpieConfigFromEnv({
+      MAGPIE_BASE_URL: 'https://gateway.example.invalid/v1',
+      MAGPIE_MODEL: 'magpie-mini',
+      MAGPIE_API_KEY: 'secret-never-appear-crlf',
+      MAGPIE_HEADERS_JSON: '{"x-route":"ok\\r\\ninjected"}',
+    });
+    expect(crlfHeaders.ok).toBe(false);
+    if (!crlfHeaders.ok) {
+      expect(JSON.stringify(crlfHeaders)).not.toContain('secret-never-appear-crlf');
+      expect(crlfHeaders.invalid[0]).toContain('CR/LF');
+    }
+  });
+
+  it('escapes literal $ and ! header values for Pi SDK providerConfig while rejecting invalid headers', () => {
+    const reg = createMagpieRegistration({
+      baseUrl: 'https://magpie.example.invalid/v1',
+      modelId: 'magpie-chat-1',
+      apiKey: 'k',
+      headers: {
+        'x-route-cmd': '!echo pwned',
+        'x-route-env': '$HOME/secret',
+        'x-route-both': '!a$B',
+        'x-route-dollar-bang': '$!literal',
+      },
+    });
+
+    expect(reg.providerConfig.headers).toEqual({
+      'x-route-cmd': '$!echo pwned',
+      'x-route-env': '$$HOME/secret',
+      'x-route-both': '$!a$$B',
+      'x-route-dollar-bang': '$$!literal',
+    });
+    expect(reg.fallbackModel.headers).toEqual({
+      'x-route-cmd': '!echo pwned',
+      'x-route-env': '$HOME/secret',
+      'x-route-both': '!a$B',
+      'x-route-dollar-bang': '$!literal',
+    });
+
+    expect(() =>
+      createMagpieRegistration({
+        baseUrl: 'https://magpie.example.invalid/v1',
+        modelId: 'magpie-chat-1',
+        apiKey: 'k',
+        headers: { '   ': 'val' },
+      })
+    ).toThrow(/non-empty/);
+
+    expect(() =>
+      createMagpieRegistration({
+        baseUrl: 'https://magpie.example.invalid/v1',
+        modelId: 'magpie-chat-1',
+        apiKey: 'k',
+        headers: { 'x-route': 'a\nb' },
+      })
+    ).toThrow(/CR\/LF/);
   });
 });
 

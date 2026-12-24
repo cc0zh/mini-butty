@@ -55,6 +55,49 @@ function assertPositiveInteger(name: string, value: number | undefined, fallback
   return value;
 }
 
+/**
+ * Escapes literal header values for Pi SDK's `resolveHeadersOrThrow` syntax:
+ * - `$$` produces literal `$` (prevents `$ENV` / `${ENV}` interpolation)
+ * - leading `$!` produces literal `!` (prevents `!command` shell execution)
+ */
+function escapePiConfigLiteral(value: string): string {
+  const escapedDollar = value.replace(/\$/gu, () => '$$');
+  return escapedDollar.startsWith('!') ? `$${escapedDollar}` : escapedDollar;
+}
+
+function normalizeHeaders(
+  headers: Readonly<Record<string, string>> | undefined
+): Record<string, string> | undefined {
+  if (!headers) {
+    return undefined;
+  }
+  const normalized: Record<string, string> = {};
+  for (const [rawKey, value] of Object.entries(headers)) {
+    const key = rawKey.trim();
+    if (!key) {
+      throw new Error('Magpie header names must be non-empty strings.');
+    }
+    if (/[\r\n]/u.test(key) || /[\r\n]/u.test(value)) {
+      throw new Error(`Magpie header "${key}" must not contain CR/LF characters.`);
+    }
+    normalized[key] = value;
+  }
+  return Object.keys(normalized).length > 0 ? normalized : undefined;
+}
+
+function escapeHeadersForProviderConfig(
+  headers: Readonly<Record<string, string>> | undefined
+): Record<string, string> | undefined {
+  if (!headers) {
+    return undefined;
+  }
+  const escaped: Record<string, string> = {};
+  for (const [key, value] of Object.entries(headers)) {
+    escaped[key] = escapePiConfigLiteral(value);
+  }
+  return escaped;
+}
+
 export function createMagpieRegistration(config: MagpieConfig): ResolvedMagpieRegistration {
   const baseUrl = normalizeHttpUrl(config.baseUrl);
   const modelId = config.modelId.trim();
@@ -79,6 +122,9 @@ export function createMagpieRegistration(config: MagpieConfig): ResolvedMagpieRe
   const maxTokens = assertPositiveInteger('maxTokens', config.maxTokens, DEFAULT_MAGPIE_MAX_TOKENS);
   const timeoutMs = assertPositiveInteger('timeoutMs', config.timeoutMs, DEFAULT_MAGPIE_TIMEOUT_MS);
 
+  // Standard Pi SDK OpenAI-compatible session/cache hints (overridable via `config.compat`).
+  // Do NOT assume `x-session-affinity` or `prompt_cache_key` equals Magpie-proprietary routing;
+  // pass any gateway-specific session routing headers explicitly via `config.headers` / `MAGPIE_HEADERS_JSON`.
   const compat: OpenAICompletionsCompat = {
     supportsStore: false,
     supportsDeveloperRole: false,
@@ -92,13 +138,14 @@ export function createMagpieRegistration(config: MagpieConfig): ResolvedMagpieRe
 
   const modelName = config.modelName?.trim() || modelId;
   const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-  const headers = config.headers ? { ...config.headers } : undefined;
+  const headers = normalizeHeaders(config.headers);
+  const providerHeaders = escapeHeadersForProviderConfig(headers);
 
   const providerConfig: ProviderConfig = {
     baseUrl,
     api: 'openai-completions',
     authHeader: true,
-    ...(headers ? { headers } : {}),
+    ...(providerHeaders ? { headers: providerHeaders } : {}),
     models: [
       {
         id: modelId,
@@ -198,14 +245,25 @@ export function loadMagpieConfigFromEnv(
         invalid.push(`${MAGPIE_ENV_VARS.headersJson} must be a JSON object of string values`);
       } else {
         const record: Record<string, string> = {};
-        for (const [key, value] of Object.entries(parsed)) {
+        for (const [rawKey, value] of Object.entries(parsed)) {
+          const key = rawKey.trim();
+          if (!key) {
+            invalid.push(`${MAGPIE_ENV_VARS.headersJson} header names must be non-empty strings`);
+            break;
+          }
           if (typeof value !== 'string') {
             invalid.push(`${MAGPIE_ENV_VARS.headersJson} values must all be strings`);
             break;
           }
+          if (/[\r\n]/u.test(key) || /[\r\n]/u.test(value)) {
+            invalid.push(
+              `${MAGPIE_ENV_VARS.headersJson} headers must not contain CR/LF characters`
+            );
+            break;
+          }
           record[key] = value;
         }
-        if (invalid.length === 0) {
+        if (invalid.length === 0 && Object.keys(record).length > 0) {
           headers = record;
         }
       }
