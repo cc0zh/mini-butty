@@ -1,6 +1,7 @@
 import type { ExecutionHostSession, HostDisposeResult } from '@mini-butty/engine';
 import { RuntimeError } from './errors.js';
 import type {
+  InterruptionResolutionStrategy,
   PersistedInterruptionInfo,
   QueueCancellationReason,
   RuntimeSendOptions,
@@ -58,11 +59,19 @@ export interface ActiveRunHandle {
   readonly done: DeferredSignal<void>;
 }
 
+export interface ResolvingHandle {
+  readonly strategy: InterruptionResolutionStrategy;
+  readonly previousInfo: PersistedInterruptionInfo;
+  readonly abortController: AbortController;
+  readonly done: DeferredSignal<void>;
+}
+
 export type SessionLifecycleState =
   | { readonly phase: 'idle' }
   | { readonly phase: 'running'; readonly active: ActiveRunHandle }
   | { readonly phase: 'aborting'; readonly active: ActiveRunHandle }
   | { readonly phase: 'interrupted'; readonly info: PersistedInterruptionInfo }
+  | { readonly phase: 'resolving'; readonly resolving: ResolvingHandle }
   | { readonly phase: 'unloading'; readonly promise: Promise<HostDisposeResult> }
   | { readonly phase: 'unloaded' };
 

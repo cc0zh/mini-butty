@@ -1,5 +1,13 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -618,5 +626,387 @@ describe('[Stage 3.1.1 Regression] P0 defect counterexamples & Engine export bou
     expect(summaryAfterLateTool?.interruption?.unpairedToolCalls).toEqual([
       { toolCallId: 'call_hung_1', toolName: 'hung_tool' },
     ]);
+  });
+
+  async function seedInterruptedSessionForResolveRace(params: {
+    readonly root: string;
+    readonly dataDir: string;
+    readonly projectId: string;
+    readonly workspace: string;
+    readonly sessionId: string;
+  }): Promise<void> {
+    const { child, exited } = await spawnCrashWorker({
+      payload: {
+        mode: 'seed-then-crash-during-tool',
+        dataDir: params.dataDir,
+        projectId: params.projectId,
+        workspace: params.workspace,
+        sessionId: params.sessionId,
+      },
+      isolatedHome: join(params.root, 'seed-home'),
+      isolatedPiDir: join(params.root, 'seed-pi'),
+      waitForMarker: 'TOOL_STARTED',
+    });
+    child.kill('SIGKILL');
+    await exited;
+  }
+
+  function createDisposeBarrierTools(options?: {
+    readonly holdFirstDispose?: {
+      arrived: ReturnType<typeof createDeferred<void>>;
+      release: ReturnType<typeof createDeferred<void>>;
+    };
+  }) {
+    let allocatedHosts = 0;
+    let disposedHosts = 0;
+    const makeTools = () => {
+      const idx = ++allocatedHosts;
+      return [
+        {
+          tool: {
+            name: 'side_effect_op',
+            label: 'Side Effect Op',
+            description: 'Synthetic tool with controlled dispose barrier',
+            parameters: Type.Object({ targetRef: Type.String(), secretRef: Type.String() }),
+            async execute() {
+              return { content: [{ type: 'text' as const, text: 'never' }], details: {} };
+            },
+          },
+          async dispose() {
+            if (idx === 1 && options?.holdFirstDispose) {
+              options.holdFirstDispose.arrived.resolve();
+              await options.holdFirstDispose.release.promise;
+            }
+            disposedHosts += 1;
+          },
+        },
+      ];
+    };
+    return {
+      makeTools,
+      getCounts: () => ({ allocatedHosts, disposedHosts }),
+    };
+  }
+
+  it('Case A: concurrent unload() during resolveInterruption() wins cleanly without resurrecting handle, double-opening, or leaking Hosts', async () => {
+    const root = createExactTempRoot('mini-butty-resolve-caseA-');
+    const dataDir = join(root, 'data');
+    const project = { projectId: 'proj-res-a', workspace: '/virtual/proj-res-a' };
+    const sessionId = 'sess-res-a-01';
+    await seedInterruptedSessionForResolveRace({
+      root,
+      dataDir,
+      projectId: project.projectId,
+      workspace: project.workspace,
+      sessionId,
+    });
+
+    let outboundRequests = 0;
+    const server = await startMockMagpieServer(async (ctx) => {
+      outboundRequests += 1;
+      await sendWireText(ctx, 'openai-completions', [`unexpected:${outboundRequests}`]);
+    });
+    servers.push(server);
+    const magpie = {
+      baseUrl: server.baseUrl,
+      api: 'openai-completions' as const,
+      modelId: 'mock-model',
+      apiKey: 'mock-key',
+    };
+
+    const disposeArrived = createDeferred<void>();
+    const releaseDispose = createDeferred<void>();
+    const tracker = createDisposeBarrierTools({
+      holdFirstDispose: { arrived: disposeArrived, release: releaseDispose },
+    });
+
+    const rt = await createSessionRuntime({ dataDir });
+    runtimes.push(rt);
+
+    const s1 = await rt.openSession({
+      sessionId,
+      project,
+      magpie,
+      tools: tracker.makeTools,
+      policy: { allowedTools: ['side_effect_op'] },
+    });
+    expect(s1.status).toBe('interrupted');
+    expect(tracker.getCounts().allocatedHosts).toBe(1);
+
+    const pResolve = s1.resolveInterruption({ strategy: 'close-unpaired-tool-calls' });
+    await withTimeout(disposeArrived.promise, 5000, 'Case A dispose barrier');
+
+    // Concurrent send/compact while resolving must reject without extra HTTP
+    await expect(s1.send('during-resolve')).rejects.toBeInstanceOf(RuntimeError);
+    await expect(s1.compact()).rejects.toBeInstanceOf(RuntimeError);
+
+    const pUnload = s1.unload();
+    releaseDispose.resolve();
+
+    const [resolveSettled] = await Promise.allSettled([pResolve, pUnload]);
+    expect(resolveSettled.status).toBe('rejected');
+    expect((resolveSettled as PromiseRejectedResult).reason).toMatchObject({
+      code: 'SESSION_UNLOADED',
+    });
+
+    expect(s1.isUnloaded).toBe(true);
+    await expect(s1.send('after-unload-old-handle')).rejects.toMatchObject({
+      code: 'SESSION_UNLOADED',
+    });
+    await expect(s1.compact()).rejects.toMatchObject({ code: 'SESSION_UNLOADED' });
+    expect(outboundRequests).toBe(0);
+
+    // Must remain interrupted on disk and only allow single active reopen
+    const summary = await rt.getSession({ projectId: project.projectId, sessionId });
+    expect(summary?.status).toBe('interrupted');
+
+    const reopened = await rt.openSession({
+      sessionId,
+      project,
+      magpie,
+      tools: tracker.makeTools,
+      policy: { allowedTools: ['side_effect_op'] },
+    });
+    await expect(rt.openSession({ sessionId, project, magpie })).rejects.toMatchObject({
+      code: 'SESSION_ALREADY_LOADED',
+    });
+    await reopened.unload();
+    await rt.close();
+
+    const counts = tracker.getCounts();
+    expect(counts.allocatedHosts).toBe(counts.disposedHosts);
+    expect(outboundRequests).toBe(0);
+  });
+
+  it('Case B: concurrent runtime.close() during resolveInterruption() blocks until cleanup converges, preserves interrupted on disk, and recycles all Hosts', async () => {
+    const root = createExactTempRoot('mini-butty-resolve-caseB-');
+    const dataDir = join(root, 'data');
+    const project = { projectId: 'proj-res-b', workspace: '/virtual/proj-res-b' };
+    const sessionId = 'sess-res-b-01';
+    await seedInterruptedSessionForResolveRace({
+      root,
+      dataDir,
+      projectId: project.projectId,
+      workspace: project.workspace,
+      sessionId,
+    });
+
+    let outboundRequests = 0;
+    const server = await startMockMagpieServer(async (ctx) => {
+      outboundRequests += 1;
+      await sendWireText(ctx, 'openai-completions', ['unexpected']);
+    });
+    servers.push(server);
+    const magpie = {
+      baseUrl: server.baseUrl,
+      api: 'openai-completions' as const,
+      modelId: 'mock-model',
+      apiKey: 'mock-key',
+    };
+
+    const disposeArrived = createDeferred<void>();
+    const releaseDispose = createDeferred<void>();
+    const tracker = createDisposeBarrierTools({
+      holdFirstDispose: { arrived: disposeArrived, release: releaseDispose },
+    });
+
+    const rt = await createSessionRuntime({ dataDir });
+    runtimes.push(rt);
+
+    const s1 = await rt.openSession({
+      sessionId,
+      project,
+      magpie,
+      tools: tracker.makeTools,
+      policy: { allowedTools: ['side_effect_op'] },
+    });
+    const pResolve = s1.resolveInterruption({ strategy: 'close-unpaired-tool-calls' });
+    await withTimeout(disposeArrived.promise, 5000, 'Case B dispose barrier');
+
+    let closeFinished = false;
+    const pClose = rt.close().then((res) => {
+      closeFinished = true;
+      return res;
+    });
+    await Promise.resolve();
+    // close() must wait for resolving ownership & host disposal to converge before releasing lock
+    expect(closeFinished).toBe(false);
+
+    releaseDispose.resolve();
+    const [resolveSettled, closeSettled] = await Promise.allSettled([pResolve, pClose]);
+    expect(resolveSettled.status).toBe('rejected');
+    expect((resolveSettled as PromiseRejectedResult).reason).toMatchObject({
+      code: 'RUNTIME_CLOSED',
+    });
+    expect(closeSettled.status).toBe('fulfilled');
+    expect(rt.isClosed).toBe(true);
+    const countsB = tracker.getCounts();
+    expect(countsB.allocatedHosts).toBe(countsB.disposedHosts);
+    expect(outboundRequests).toBe(0);
+
+    // Disk index must NOT be washed back to idle
+    const indexJson = JSON.parse(readFileSync(join(dataDir, 'index.json'), 'utf8')) as {
+      sessions: Record<string, { status: string }>;
+    };
+    expect(indexJson.sessions[sessionId]?.status).toBe('interrupted');
+
+    // Old handle rejects with RUNTIME_CLOSED and fresh runtime acquires lock cleanly
+    await expect(s1.send('after-close')).rejects.toMatchObject({ code: 'RUNTIME_CLOSED' });
+    const rt2 = await createSessionRuntime({ dataDir });
+    runtimes.push(rt2);
+    const summary2 = await rt2.getSession({ projectId: project.projectId, sessionId });
+    expect(summary2?.status).toBe('interrupted');
+  });
+
+  it('Case D + reverse + serial positive controls: concurrent second resolveInterruption rejected, single JSONL edit, and exact Host recycling', async () => {
+    const root = createExactTempRoot('mini-butty-resolve-caseD-');
+    const dataDir = join(root, 'data');
+    const project = { projectId: 'proj-res-d', workspace: '/virtual/proj-res-d' };
+    const sessionId = 'sess-res-d-01';
+    await seedInterruptedSessionForResolveRace({
+      root,
+      dataDir,
+      projectId: project.projectId,
+      workspace: project.workspace,
+      sessionId,
+    });
+
+    let outboundRequests = 0;
+    const outboundBodies: string[] = [];
+    const server = await startMockMagpieServer(async (ctx) => {
+      outboundRequests += 1;
+      outboundBodies.push(JSON.stringify(ctx.request.body));
+      await sendWireText(ctx, 'openai-completions', [
+        `ok:${getLastWireUserText(ctx, 'openai-completions')}`,
+      ]);
+    });
+    servers.push(server);
+    const magpie = {
+      baseUrl: server.baseUrl,
+      api: 'openai-completions' as const,
+      modelId: 'mock-model',
+      apiKey: 'mock-key',
+    };
+
+    const disposeArrived = createDeferred<void>();
+    const releaseDispose = createDeferred<void>();
+    const tracker = createDisposeBarrierTools({
+      holdFirstDispose: { arrived: disposeArrived, release: releaseDispose },
+    });
+
+    const rt = await createSessionRuntime({ dataDir });
+    runtimes.push(rt);
+
+    const s1 = await rt.openSession({
+      sessionId,
+      project,
+      magpie,
+      tools: tracker.makeTools,
+      policy: { allowedTools: ['side_effect_op'] },
+    });
+
+    // Reverse control on a separate handle check after serial test below: first test concurrent resolve #2
+    const pResolve1 = s1.resolveInterruption({ strategy: 'close-unpaired-tool-calls' });
+    await withTimeout(disposeArrived.promise, 5000, 'Case D dispose barrier');
+
+    await expect(
+      s1.resolveInterruption({ strategy: 'discard-unsettled-turn' })
+    ).rejects.toMatchObject({ code: 'SESSION_BUSY' });
+
+    releaseDispose.resolve();
+    const res1 = await pResolve1;
+    expect(res1.status).toBe('idle');
+    expect(outboundRequests).toBe(0);
+
+    // JSONL must contain exactly ONE synthetic toolResult for call_crash_tool_2 and retain Turn 1
+    const sessionsDir = readdirSync(join(dataDir, 'projects'))[0] as string;
+    const jsonlDir = join(dataDir, 'projects', sessionsDir, 'sessions');
+    const jsonlFile = join(jsonlDir, readdirSync(jsonlDir)[0] as string);
+    const jsonlText = readFileSync(jsonlFile, 'utf8');
+    const toolResultMatches = jsonlText.match(/"toolCallId":"call_crash_tool_2"/gu) ?? [];
+    expect(toolResultMatches).toHaveLength(1);
+    expect(jsonlText).toContain('SEED_TURN_1_COMPLETED');
+
+    // Serial continuation works and keeps prior history
+    const cont = await s1.send('恢复后续聊');
+    expect(cont.executed && cont.text).toBe('ok:恢复后续聊');
+    expect(outboundRequests).toBe(1);
+    expect(outboundBodies[0]).toContain('SEED_TURN_1_COMPLETED');
+
+    // Reverse control: unload first -> resolveInterruption rejects
+    await s1.unload();
+    await expect(s1.resolveInterruption({ strategy: 'acknowledge' })).rejects.toMatchObject({
+      code: 'SESSION_UNLOADED',
+    });
+
+    await rt.close();
+    const countsD = tracker.getCounts();
+    expect(countsD.allocatedHosts).toBe(2);
+    expect(countsD.disposedHosts).toBe(2);
+  });
+
+  it('recovers cleanly when resolveInterruption fails on index commit after transcript edit and allows retry without duplicate edits or disposed Host', async () => {
+    const root = createExactTempRoot('mini-butty-resolve-retry-');
+    const dataDir = join(root, 'data');
+    const indexPath = join(dataDir, 'index.json');
+    const backupIndexPath = join(root, 'index.json.bak');
+    const project = { projectId: 'proj-res-retry', workspace: '/virtual/proj-res-retry' };
+    const sessionId = 'sess-res-retry-01';
+    await seedInterruptedSessionForResolveRace({
+      root,
+      dataDir,
+      projectId: project.projectId,
+      workspace: project.workspace,
+      sessionId,
+    });
+
+    const server = await startMockMagpieServer(async (ctx) => {
+      await sendWireText(ctx, 'openai-completions', [
+        `ok:${getLastWireUserText(ctx, 'openai-completions')}`,
+      ]);
+    });
+    servers.push(server);
+    const magpie = {
+      baseUrl: server.baseUrl,
+      api: 'openai-completions' as const,
+      modelId: 'mock-model',
+      apiKey: 'mock-key',
+    };
+
+    const tracker = createDisposeBarrierTools();
+
+    const rt = await createSessionRuntime({ dataDir });
+    runtimes.push(rt);
+    const s1 = await rt.openSession({
+      sessionId,
+      project,
+      magpie,
+      tools: tracker.makeTools,
+      policy: { allowedTools: ['side_effect_op'] },
+    });
+
+    // Block index.json so transcript edit succeeds while index commit fails
+    renameSync(indexPath, backupIndexPath);
+    mkdirSync(indexPath);
+    await expect(
+      s1.resolveInterruption({ strategy: 'close-unpaired-tool-calls' })
+    ).rejects.toMatchObject({ code: 'WRITE_FAILED' });
+
+    rmSync(indexPath, { recursive: true, force: true });
+    renameSync(backupIndexPath, indexPath);
+
+    // Must still be interrupted and reject send()
+    expect(s1.status).toBe('interrupted');
+    await expect(s1.send('still-blocked')).rejects.toMatchObject({ code: 'SESSION_INTERRUPTED' });
+
+    // Retry with acknowledge (since JSONL already closed unpaired toolCall) -> recreates live Host!
+    const retrySummary = await s1.resolveInterruption({ strategy: 'acknowledge' });
+    expect(retrySummary.status).toBe('idle');
+    const afterRetry = await s1.send('重试恢复成功');
+    expect(afterRetry.executed && afterRetry.text).toBe('ok:重试恢复成功');
+
+    await rt.close();
+    const countsRetry = tracker.getCounts();
+    expect(countsRetry.allocatedHosts).toBe(countsRetry.disposedHosts);
   });
 });

@@ -11,6 +11,7 @@ import {
   type MockMagpieServer,
   sendWireText,
   startMockMagpieServer,
+  Type,
   withTimeout,
 } from '@mini-butty/engine/testing';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -38,12 +39,25 @@ type InterleavingStep =
   | { readonly type: 'block_index' }
   | { readonly type: 'unblock_index' }
   | { readonly type: 'resolve_ack' }
+  | { readonly type: 'resolve_held' }
+  | { readonly type: 'resolve_second_expect_rejected' }
+  | {
+      readonly type: 'release_resolve';
+      readonly expectOutcome:
+        | 'idle'
+        | 'rejected_unloaded'
+        | 'rejected_closed'
+        | 'rejected_write_failed';
+    }
+  | { readonly type: 'unload_session_held' }
+  | { readonly type: 'close_runtime_held' }
   | { readonly type: 'close_runtime' }
-  | { readonly type: 'reopen_fresh_runtime' };
+  | { readonly type: 'reopen_fresh_runtime'; readonly expectStatus?: 'idle' | 'interrupted' };
 
 interface InterleavingSpec {
   readonly id: string;
   readonly length: 3 | 4 | 5;
+  readonly seedInterrupted?: boolean;
   readonly keyPaths: readonly string[];
   readonly steps: readonly InterleavingStep[];
 }
@@ -233,6 +247,81 @@ function buildBoundedInterleavingMatrix(): readonly InterleavingSpec[] {
         { type: 'close_runtime' },
       ],
     },
+
+    // --- Interruption resolution + concurrency / release-order sequences ---
+    {
+      id: 'L3-resolveHeld-secondResolve-release',
+      length: 3,
+      seedInterrupted: true,
+      keyPaths: ['resolve_concurrent_second', 'release_order_release_before_next'],
+      steps: [
+        { type: 'resolve_held' },
+        { type: 'resolve_second_expect_rejected' },
+        { type: 'release_resolve', expectOutcome: 'idle' },
+      ],
+    },
+    {
+      id: 'L4-resolveHeld-unloadSessionBeforeRelease-release-open',
+      length: 4,
+      seedInterrupted: true,
+      keyPaths: ['resolve_unload_session_before_release', 'release_order_abort_before_release'],
+      steps: [
+        { type: 'resolve_held' },
+        { type: 'unload_session_held' },
+        { type: 'release_resolve', expectOutcome: 'rejected_unloaded' },
+        { type: 'open_single' },
+      ],
+    },
+    {
+      id: 'L4-resolveHeld-release-unloadSession-open',
+      length: 4,
+      seedInterrupted: true,
+      keyPaths: ['resolve_release_before_unload', 'release_order_release_before_next'],
+      steps: [
+        { type: 'resolve_held' },
+        { type: 'release_resolve', expectOutcome: 'idle' },
+        { type: 'unload_session_held' },
+        { type: 'open_single' },
+      ],
+    },
+    {
+      id: 'L4-resolveHeld-closeBeforeRelease-release-reopenFresh',
+      length: 4,
+      seedInterrupted: true,
+      keyPaths: ['resolve_close_before_release', 'release_order_abort_before_release'],
+      steps: [
+        { type: 'resolve_held' },
+        { type: 'close_runtime_held' },
+        { type: 'release_resolve', expectOutcome: 'rejected_closed' },
+        { type: 'reopen_fresh_runtime', expectStatus: 'interrupted' },
+      ],
+    },
+    {
+      id: 'L5-resolveHeld-blockIndex-releaseFail-unblock-resolveAck',
+      length: 5,
+      seedInterrupted: true,
+      keyPaths: ['resolve_index_fail_retry', 'recovery_after_fault'],
+      steps: [
+        { type: 'resolve_held' },
+        { type: 'block_index' },
+        { type: 'release_resolve', expectOutcome: 'rejected_write_failed' },
+        { type: 'unblock_index' },
+        { type: 'resolve_ack' },
+      ],
+    },
+    {
+      id: 'L5-resolveHeld-resolve2Reject-unloadSession-release-reopenResolve',
+      length: 5,
+      seedInterrupted: true,
+      keyPaths: ['resolve_concurrent_second', 'resolve_unload_session_before_release'],
+      steps: [
+        { type: 'resolve_held' },
+        { type: 'resolve_second_expect_rejected' },
+        { type: 'unload_session_held' },
+        { type: 'release_resolve', expectOutcome: 'rejected_unloaded' },
+        { type: 'open_single' },
+      ],
+    },
   ];
 }
 
@@ -285,10 +374,46 @@ describe('[Bounded Interleaving] Systematic 3-5 step async interleaving over rea
       let compactArrived = createDeferred<void>();
       let releaseCompact = createDeferred<void>();
       let holdCompact = false;
+      let disposeArrived = createDeferred<void>();
+      let releaseDispose = createDeferred<void>();
+      let armDisposeBarrier = false;
+      let allocatedHosts = 0;
+      let disposedHosts = 0;
       let serverRequests = 0;
+      let lastRequestBody = '';
+
+      const makeTrackedTools = () => {
+        allocatedHosts += 1;
+        let hostDisposed = false;
+        return [
+          {
+            tool: {
+              name: 'il_barrier_tool',
+              label: 'IL Barrier Tool',
+              description: 'Synthetic tool for dispose barrier & allocation accounting',
+              parameters: Type.Object({ ref: Type.String() }),
+              async execute() {
+                return { content: [{ type: 'text' as const, text: 'ok' }], details: {} };
+              },
+            },
+            async dispose() {
+              if (armDisposeBarrier) {
+                armDisposeBarrier = false;
+                disposeArrived.resolve();
+                await releaseDispose.promise;
+              }
+              if (!hostDisposed) {
+                hostDisposed = true;
+                disposedHosts += 1;
+              }
+            },
+          },
+        ];
+      };
 
       const server = await startMockMagpieServer(async (ctx) => {
         serverRequests += 1;
+        lastRequestBody = JSON.stringify(ctx.request.body);
         if (isPiSummarizationRequest(ctx.request)) {
           recorder.record('server', 'compact_req');
           compactArrived.resolve();
@@ -332,6 +457,8 @@ describe('[Bounded Interleaving] Systematic 3-5 step async interleaving over rea
         sessionId,
         project,
         magpie,
+        tools: makeTrackedTools,
+        policy: { allowedTools: ['il_barrier_tool'] },
         compaction: { enabled: false, keepRecentTokens: 1, reserveTokens: 1 },
       });
 
@@ -343,6 +470,26 @@ describe('[Bounded Interleaving] Systematic 3-5 step async interleaving over rea
         expect(s1.executed).toBe(true);
         const s2 = await currentSession.send('seed-turn-2-for-il');
         expect(s2.executed).toBe(true);
+      }
+
+      if (spec.seedInterrupted) {
+        const prior = await currentSession.send('SEED_PRIOR_HISTORY_TURN_1');
+        expect(prior.executed).toBe(true);
+        const seedArrived = createDeferred<void>();
+        const seedRelease = createDeferred<void>();
+        arrivedByTag.set('seed_fault', seedArrived);
+        releaseByTag.set('seed_fault', seedRelease);
+        const pFail = currentSession.send('HELD:seed_fault');
+        await withTimeout(seedArrived.promise, 5000, `seed held arrival ${spec.id}`, recorder);
+        renameSync(indexPath, backupIndexPath);
+        mkdirSync(indexPath);
+        seedRelease.resolve();
+        await expect(
+          withTimeout(pFail, 5000, `seed interrupted ${spec.id}`, recorder)
+        ).rejects.toMatchObject({ code: 'WRITE_FAILED' });
+        rmSync(indexPath, { recursive: true, force: true });
+        renameSync(backupIndexPath, indexPath);
+        expect(currentSession.status).toBe('interrupted');
       }
 
       const pendingSends: Array<{
@@ -360,6 +507,19 @@ describe('[Bounded Interleaving] Systematic 3-5 step async interleaving over rea
             rejected?: unknown;
           }
         | undefined;
+      let pendingResolve:
+        | {
+            readonly promise: Promise<{ readonly status: string }>;
+            readonly requestsAtStart: number;
+            readonly oldSession: RuntimeSession;
+            settled: boolean;
+          }
+        | undefined;
+      let pendingUnload: Promise<boolean> | undefined;
+      let pendingClose: Promise<unknown> | undefined;
+      let expectedPostResolveStatus: 'idle' | 'interrupted' | undefined = spec.seedInterrupted
+        ? 'interrupted'
+        : undefined;
       let indexBlocked = false;
 
       const checkInvariants = (): void => {
@@ -551,19 +711,52 @@ describe('[Bounded Interleaving] Systematic 3-5 step async interleaving over rea
                   sessionId,
                   project,
                   magpie,
+                  tools: makeTrackedTools,
+                  policy: { allowedTools: ['il_barrier_tool'] },
                   compaction: { enabled: false, keepRecentTokens: 1, reserveTokens: 1 },
                 }),
                 5000,
                 'open_single',
                 recorder
               );
+              if (expectedPostResolveStatus !== undefined) {
+                expect(currentSession.status).toBe(expectedPostResolveStatus);
+                if (expectedPostResolveStatus === 'interrupted') {
+                  const reqsBefore = serverRequests;
+                  await expect(
+                    currentSession.send('reopened-still-interrupted')
+                  ).rejects.toMatchObject({
+                    code: 'SESSION_INTERRUPTED',
+                  });
+                  await expect(currentSession.compact()).rejects.toMatchObject({
+                    code: 'SESSION_INTERRUPTED',
+                  });
+                  expect(serverRequests).toBe(reqsBefore);
+                  await currentSession.resolveInterruption({ strategy: 'acknowledge' });
+                }
+                const cont = await currentSession.send('after-open-single-history-check');
+                expect(cont.executed).toBe(true);
+                expect(lastRequestBody).toContain('SEED_PRIOR_HISTORY_TURN_1');
+              }
               break;
             }
             case 'open_concurrent_pair': {
               const pair = await withTimeout(
                 Promise.allSettled([
-                  rt.openSession({ sessionId, project, magpie }),
-                  rt.openSession({ sessionId, project, magpie }),
+                  rt.openSession({
+                    sessionId,
+                    project,
+                    magpie,
+                    tools: makeTrackedTools,
+                    policy: { allowedTools: ['il_barrier_tool'] },
+                  }),
+                  rt.openSession({
+                    sessionId,
+                    project,
+                    magpie,
+                    tools: makeTrackedTools,
+                    policy: { allowedTools: ['il_barrier_tool'] },
+                  }),
                 ]),
                 5000,
                 'open_concurrent_pair',
@@ -604,9 +797,177 @@ describe('[Bounded Interleaving] Systematic 3-5 step async interleaving over rea
               expect(serverRequests).toBe(reqsBefore);
               await currentSession.resolveInterruption({ strategy: 'acknowledge' });
               expect(currentSession.status).toBe('idle');
-              // Positive control: send succeeds after acknowledge
+              // Positive control: send succeeds after acknowledge and retains prior history
               const ok = await currentSession.send('post-ack-ok');
               expect(ok.executed && ok.text).toBe('reply:post-ack-ok');
+              if (spec.seedInterrupted) {
+                expect(lastRequestBody).toContain('SEED_PRIOR_HISTORY_TURN_1');
+              }
+              expectedPostResolveStatus = 'idle';
+              break;
+            }
+            case 'resolve_held': {
+              if (!currentSession) {
+                throw new Error('No active session for resolve_held');
+              }
+              expect(currentSession.status).toBe('interrupted');
+              disposeArrived = createDeferred<void>();
+              releaseDispose = createDeferred<void>();
+              armDisposeBarrier = true;
+              const requestsAtStart = serverRequests;
+              const promise = currentSession.resolveInterruption({ strategy: 'acknowledge' });
+              const resolver = {
+                promise,
+                requestsAtStart,
+                oldSession: currentSession,
+                settled: false,
+              };
+              void promise.then(
+                () => {
+                  resolver.settled = true;
+                },
+                () => {
+                  resolver.settled = true;
+                }
+              );
+              pendingResolve = resolver;
+              await withTimeout(disposeArrived.promise, 5000, 'resolve dispose barrier', recorder);
+              expect(currentSession.isBusy).toBe(true);
+              expect(currentSession.status).toBe('interrupted');
+              // Negative controls while resolving: send & compact reject with zero extra HTTP
+              await expect(currentSession.send('during-resolve')).rejects.toMatchObject({
+                code: 'SESSION_INTERRUPTED',
+              });
+              await expect(currentSession.compact()).rejects.toMatchObject({
+                code: 'SESSION_INTERRUPTED',
+              });
+              expect(serverRequests).toBe(requestsAtStart);
+              break;
+            }
+            case 'resolve_second_expect_rejected': {
+              if (!currentSession) {
+                throw new Error('No active session for resolve_second_expect_rejected');
+              }
+              const reqsBefore = serverRequests;
+              await expect(
+                currentSession.resolveInterruption({ strategy: 'acknowledge' })
+              ).rejects.toMatchObject({ code: 'SESSION_BUSY' });
+              expect(serverRequests).toBe(reqsBefore);
+              break;
+            }
+            case 'unload_session_held': {
+              if (pendingResolve && !pendingResolve.settled) {
+                pendingUnload = rt.unloadSession({ projectId: project.projectId, sessionId });
+              } else {
+                const unloaded = await withTimeout(
+                  rt.unloadSession({ projectId: project.projectId, sessionId }),
+                  5000,
+                  'unloadSession after resolve',
+                  recorder
+                );
+                expect(unloaded).toBe(true);
+                if (currentSession) {
+                  expect(currentSession.isUnloaded).toBe(true);
+                  const reqsBefore = serverRequests;
+                  await expect(currentSession.send('old-after-unload')).rejects.toMatchObject({
+                    code: 'SESSION_UNLOADED',
+                  });
+                  await expect(currentSession.compact()).rejects.toMatchObject({
+                    code: 'SESSION_UNLOADED',
+                  });
+                  expect(serverRequests).toBe(reqsBefore);
+                }
+                currentSession = undefined;
+              }
+              break;
+            }
+            case 'close_runtime_held': {
+              pendingClose = rt.close();
+              break;
+            }
+            case 'release_resolve': {
+              if (!pendingResolve) {
+                throw new Error('No pendingResolve for release_resolve');
+              }
+              const activeResolve = pendingResolve;
+              pendingResolve = undefined;
+              releaseDispose.resolve();
+              if (step.expectOutcome === 'idle') {
+                const res = await withTimeout(
+                  activeResolve.promise,
+                  5000,
+                  'release_resolve idle',
+                  recorder
+                );
+                expect(res.status).toBe('idle');
+                expectedPostResolveStatus = 'idle';
+                const cont = await activeResolve.oldSession.send('after-resolve-ok');
+                expect(cont.executed).toBe(true);
+                if (spec.seedInterrupted) {
+                  expect(lastRequestBody).toContain('SEED_PRIOR_HISTORY_TURN_1');
+                }
+              } else if (step.expectOutcome === 'rejected_unloaded') {
+                await expect(activeResolve.promise).rejects.toMatchObject({
+                  code: 'SESSION_UNLOADED',
+                });
+                if (pendingUnload) {
+                  const unloaded = await withTimeout(
+                    pendingUnload,
+                    5000,
+                    'await pendingUnload',
+                    recorder
+                  );
+                  expect(unloaded).toBe(true);
+                  pendingUnload = undefined;
+                }
+                expect(activeResolve.oldSession.isUnloaded).toBe(true);
+                await expect(
+                  activeResolve.oldSession.send('old-after-unload-race')
+                ).rejects.toMatchObject({
+                  code: 'SESSION_UNLOADED',
+                });
+                await expect(activeResolve.oldSession.compact()).rejects.toMatchObject({
+                  code: 'SESSION_UNLOADED',
+                });
+                expect(serverRequests).toBe(activeResolve.requestsAtStart);
+                expectedPostResolveStatus = 'interrupted';
+                currentSession = undefined;
+              } else if (step.expectOutcome === 'rejected_closed') {
+                await expect(activeResolve.promise).rejects.toMatchObject({
+                  code: 'RUNTIME_CLOSED',
+                });
+                if (pendingClose) {
+                  await withTimeout(pendingClose, 5000, 'await pendingClose', recorder);
+                  pendingClose = undefined;
+                }
+                expect(rt.isClosed).toBe(true);
+                await expect(
+                  activeResolve.oldSession.send('old-after-close-race')
+                ).rejects.toMatchObject({
+                  code: 'RUNTIME_CLOSED',
+                });
+                await expect(activeResolve.oldSession.compact()).rejects.toMatchObject({
+                  code: 'RUNTIME_CLOSED',
+                });
+                expect(serverRequests).toBe(activeResolve.requestsAtStart);
+                expectedPostResolveStatus = 'interrupted';
+                currentSession = undefined;
+              } else {
+                await expect(activeResolve.promise).rejects.toMatchObject({
+                  code: 'WRITE_FAILED',
+                });
+                expect(serverRequests).toBe(activeResolve.requestsAtStart);
+                expect(activeResolve.oldSession.status).toBe('interrupted');
+                await expect(
+                  activeResolve.oldSession.send('after-write-fail')
+                ).rejects.toMatchObject({
+                  code: 'SESSION_INTERRUPTED',
+                });
+                await expect(activeResolve.oldSession.compact()).rejects.toMatchObject({
+                  code: 'SESSION_INTERRUPTED',
+                });
+                expect(serverRequests).toBe(activeResolve.requestsAtStart);
+              }
               break;
             }
             case 'close_runtime': {
@@ -625,8 +986,27 @@ describe('[Bounded Interleaving] Systematic 3-5 step async interleaving over rea
             case 'reopen_fresh_runtime': {
               rt = await createSessionRuntime({ dataDir });
               activeRuntimes.push(rt);
-              currentSession = await rt.openSession({ sessionId, project, magpie });
-              expect(currentSession.status).toBe('idle');
+              currentSession = await rt.openSession({
+                sessionId,
+                project,
+                magpie,
+                tools: makeTrackedTools,
+                policy: { allowedTools: ['il_barrier_tool'] },
+              });
+              expect(currentSession.status).toBe(step.expectStatus ?? 'idle');
+              if (step.expectStatus === 'interrupted') {
+                const reqsBefore = serverRequests;
+                await expect(currentSession.send('reopen-fresh-blocked')).rejects.toMatchObject({
+                  code: 'SESSION_INTERRUPTED',
+                });
+                expect(serverRequests).toBe(reqsBefore);
+                await currentSession.resolveInterruption({ strategy: 'acknowledge' });
+                const cont = await currentSession.send('reopen-fresh-recovered');
+                expect(cont.executed).toBe(true);
+                if (spec.seedInterrupted) {
+                  expect(lastRequestBody).toContain('SEED_PRIOR_HISTORY_TURN_1');
+                }
+              }
               break;
             }
           }
@@ -640,10 +1020,14 @@ describe('[Bounded Interleaving] Systematic 3-5 step async interleaving over rea
         });
         holdCompact = false;
         releaseCompact.resolve();
+        releaseDispose.resolve();
         await withTimeout(
           Promise.allSettled([
             ...pendingSends.map((p) => p.promise),
             ...(pendingCompact ? [pendingCompact.promise] : []),
+            ...(pendingResolve ? [pendingResolve.promise] : []),
+            ...(pendingUnload ? [pendingUnload] : []),
+            ...(pendingClose ? [pendingClose] : []),
           ]),
           5000,
           `drain all promises for ${spec.id}`,
@@ -663,9 +1047,11 @@ describe('[Bounded Interleaving] Systematic 3-5 step async interleaving over rea
         });
         holdCompact = false;
         releaseCompact.resolve();
+        releaseDispose.resolve();
         if (!rt.isClosed) {
           await rt.close();
         }
+        expect(allocatedHosts).toBe(disposedHosts);
         const srvIdx = activeServers.indexOf(server);
         if (srvIdx >= 0) {
           activeServers.splice(srvIdx, 1);
@@ -675,9 +1061,9 @@ describe('[Bounded Interleaving] Systematic 3-5 step async interleaving over rea
     }
 
     // Assert every bounded length (3, 4, 5) and every key path had non-zero coverage.
-    expect(countsByLength[3]).toBeGreaterThanOrEqual(6);
-    expect(countsByLength[4]).toBeGreaterThanOrEqual(6);
-    expect(countsByLength[5]).toBeGreaterThanOrEqual(5);
+    expect(countsByLength[3]).toBeGreaterThanOrEqual(7);
+    expect(countsByLength[4]).toBeGreaterThanOrEqual(9);
+    expect(countsByLength[5]).toBeGreaterThanOrEqual(7);
     const expectedPaths = [
       'overlap_abort_clears_queue',
       'overlap_compact_abort',
@@ -688,9 +1074,171 @@ describe('[Bounded Interleaving] Systematic 3-5 step async interleaving over rea
       'fault_compact_settlement',
       'fault_pre_exec_write',
       'recovery_after_fault',
+      'resolve_concurrent_second',
+      'resolve_unload_session_before_release',
+      'resolve_release_before_unload',
+      'resolve_close_before_release',
+      'resolve_index_fail_retry',
     ];
     for (const keyPath of expectedPaths) {
       expect(keyPathHits.get(keyPath) ?? 0, `Missing hit for ${keyPath}`).toBeGreaterThanOrEqual(1);
+    }
+  });
+
+  it('validates minimal, boundary, and openai-responses format variants around resolveInterruption + LIFO multi-tool dispose barrier', async () => {
+    const root = createExactTempRoot('mini-butty-il-variants-');
+    const dataDir = join(root, 'data');
+    const project = { projectId: 'proj-variants', workspace: '/virtual/proj-variants' };
+    const sessionId = 's'; // minimal 1-char sessionId boundary
+    const capturedBodies: string[] = [];
+
+    const server = await startMockMagpieServer(async (ctx) => {
+      capturedBodies.push(JSON.stringify(ctx.request.body));
+      const text = getLastWireUserText(ctx, 'openai-responses');
+      await sendWireText(ctx, 'openai-responses', [text === ' ' ? 'ws-ok' : `ok:${text}`]);
+    });
+    activeServers.push(server);
+
+    const magpie = {
+      baseUrl: server.baseUrl,
+      api: 'openai-responses' as const,
+      modelId: 'mock-responses',
+      apiKey: 'mock-responses-key',
+    };
+
+    const disposeArrived = createDeferred<void>();
+    const releaseDispose = createDeferred<void>();
+    let armDisposeBarrier = false;
+    const disposeOrder: string[] = [];
+    let allocatedHosts = 0;
+    let disposedHooks = 0;
+
+    // Boundary: multiple tools where first-registered (last LIFO) blocks dispose() asynchronously.
+    const makeMultiTools = () => {
+      const idx = ++allocatedHosts;
+      return [
+        {
+          tool: {
+            name: 'tool_alpha',
+            label: 'Alpha',
+            description: 'First registered tool',
+            parameters: Type.Object({ ref: Type.String() }),
+            async execute() {
+              return { content: [{ type: 'text' as const, text: 'a' }], details: {} };
+            },
+          },
+          async dispose() {
+            disposeOrder.push(`alpha#${idx}`);
+            if (armDisposeBarrier) {
+              armDisposeBarrier = false;
+              disposeArrived.resolve();
+              await releaseDispose.promise;
+            }
+            disposedHooks += 1;
+          },
+        },
+        {
+          tool: {
+            name: 'tool_beta',
+            label: 'Beta',
+            description: 'Second registered tool',
+            parameters: Type.Object({ ref: Type.String() }),
+            async execute() {
+              return { content: [{ type: 'text' as const, text: 'b' }], details: {} };
+            },
+          },
+          async dispose() {
+            disposeOrder.push(`beta#${idx}`);
+            disposedHooks += 1;
+          },
+        },
+      ];
+    };
+
+    const rt = await createSessionRuntime({
+      dataDir,
+      defaultQueue: { busyPolicy: 'queue', maxQueueSize: 1 }, // boundary queue size 1
+    });
+    activeRuntimes.push(rt);
+
+    const session = await rt.createSession({
+      sessionId,
+      project,
+      magpie,
+      tools: makeMultiTools,
+      policy: { allowedTools: ['tool_alpha', 'tool_beta'] },
+    });
+
+    // Minimal whitespace prompt variant
+    const turn1 = await session.send(' ');
+    expect(turn1.executed && turn1.text).toBe('ws-ok');
+
+    const indexPath = join(dataDir, 'index.json');
+    const backupPath = join(root, 'index.json.bak');
+
+    await session.unload();
+    disposeOrder.length = 0;
+    allocatedHosts = 0;
+    disposedHooks = 0;
+
+    // Seed an interrupted state cleanly via gated openai-responses server
+    let holdReq = false;
+    const reqArrived = createDeferred<void>();
+    const reqRelease = createDeferred<void>();
+    const gatedServer = await startMockMagpieServer(async (ctx) => {
+      capturedBodies.push(JSON.stringify(ctx.request.body));
+      const text = getLastWireUserText(ctx, 'openai-responses');
+      if (holdReq) {
+        reqArrived.resolve();
+        await Promise.race([reqRelease.promise, ctx.request.closed]);
+      }
+      await sendWireText(ctx, 'openai-responses', [`responses:${text}`]);
+    });
+    activeServers.push(gatedServer);
+    const gatedMagpie = { ...magpie, baseUrl: gatedServer.baseUrl };
+
+    const s2 = await rt.openSession({
+      sessionId,
+      project,
+      magpie: gatedMagpie,
+      tools: makeMultiTools,
+      policy: { allowedTools: ['tool_alpha', 'tool_beta'] },
+    });
+    holdReq = true;
+    const pFail = s2.send('BOUNDARY_TURN');
+    await withTimeout(reqArrived.promise, 5000, 'openai-responses gated arrival');
+    renameSync(indexPath, backupPath);
+    mkdirSync(indexPath);
+    reqRelease.resolve();
+    await expect(pFail).rejects.toMatchObject({ code: 'WRITE_FAILED' });
+    rmSync(indexPath, { recursive: true, force: true });
+    renameSync(backupPath, indexPath);
+    expect(s2.status).toBe('interrupted');
+
+    armDisposeBarrier = true;
+    try {
+      const pResolve = s2.resolveInterruption({ strategy: 'acknowledge' });
+      await withTimeout(disposeArrived.promise, 5000, 'multi-tool LIFO dispose barrier');
+      // Second tool disposed first (LIFO), first tool holding barrier
+      expect(disposeOrder).toEqual(['beta#1', 'alpha#1']);
+      await expect(s2.resolveInterruption({ strategy: 'acknowledge' })).rejects.toMatchObject({
+        code: 'SESSION_BUSY',
+      });
+      releaseDispose.resolve();
+      const resolved = await pResolve;
+      expect(resolved.status).toBe('idle');
+
+      // Minimal prompt continuation over openai-responses retains whitespace turn1
+      const cont = await s2.send('x');
+      expect(cont.executed && cont.text).toBe('responses:x');
+      expect(capturedBodies[capturedBodies.length - 1]).toContain('ws-ok');
+
+      await rt.close();
+      expect(allocatedHosts).toBe(2);
+      expect(disposedHooks).toBe(4);
+    } finally {
+      reqRelease.resolve();
+      releaseDispose.resolve();
     }
   });
 });

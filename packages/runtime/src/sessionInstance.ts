@@ -23,10 +23,22 @@ import {
   makeCancelledSendResult,
   type QueuedSendItem,
   type ResolvedQueueConfig,
+  type ResolvingHandle,
   type SessionLifecycleState,
 } from './lifecycle.js';
-import { buildInterruptionInfo, mapEnginePersistenceError, toSessionSummary } from './reconcile.js';
-import { resolveAndVerifySessionPaths, type SerializedIndexStore } from './storage.js';
+import {
+  buildIdleSessionRecord,
+  buildInterruptedSessionRecord,
+  buildInterruptionInfo,
+  mapEnginePersistenceError,
+  refreshInterruptionFromTranscript,
+  toSessionSummary,
+} from './reconcile.js';
+import {
+  resolveAndVerifySessionPaths,
+  type SerializedIndexStore,
+  toRelativeDataPath,
+} from './storage.js';
 import type {
   InterruptionReason,
   PersistedInterruptionInfo,
@@ -172,12 +184,15 @@ export class RuntimeSessionImpl implements RuntimeSession {
   }
 
   get status(): PersistedSessionStatus {
-    return this.#phase() === 'interrupted' ? 'interrupted' : this.#record.status;
+    const phase = this.#phase();
+    return phase === 'interrupted' || phase === 'resolving' ? 'interrupted' : this.#record.status;
   }
 
   get isBusy(): boolean {
     const phase = this.#phase();
-    return phase === 'running' || phase === 'aborting' || this.#queue.length > 0;
+    return (
+      phase === 'running' || phase === 'aborting' || phase === 'resolving' || this.#queue.length > 0
+    );
   }
 
   get isUnloaded(): boolean {
@@ -228,7 +243,13 @@ export class RuntimeSessionImpl implements RuntimeSession {
   }
 
   getInterruption(): PersistedInterruptionInfo | undefined {
-    return this.#state.phase === 'interrupted' ? this.#state.info : this.#record.interruption;
+    if (this.#state.phase === 'interrupted') {
+      return this.#state.info;
+    }
+    if (this.#state.phase === 'resolving') {
+      return this.#state.resolving.previousInfo;
+    }
+    return this.#record.interruption;
   }
 
   getContextUsage(): EngineContextUsage {
@@ -282,46 +303,6 @@ export class RuntimeSessionImpl implements RuntimeSession {
     });
     this.#record = result;
     return result;
-  }
-
-  #buildIdleRecord(
-    current: PersistedSessionRecord,
-    transcriptCreated: boolean
-  ): PersistedSessionRecord {
-    return {
-      sessionId: current.sessionId,
-      projectId: current.projectId,
-      workspace: current.workspace,
-      projectDirKey: current.projectDirKey,
-      sessionDir: current.sessionDir,
-      sessionFile: current.sessionFile,
-      transcriptCreated,
-      status: 'idle',
-      createdAt: current.createdAt,
-      updatedAt: new Date().toISOString(),
-      lastSettledAt: new Date().toISOString(),
-    };
-  }
-
-  #buildInterruptedRecord(
-    current: PersistedSessionRecord,
-    transcriptCreated: boolean,
-    info: PersistedInterruptionInfo
-  ): PersistedSessionRecord {
-    return {
-      sessionId: current.sessionId,
-      projectId: current.projectId,
-      workspace: current.workspace,
-      projectDirKey: current.projectDirKey,
-      sessionDir: current.sessionDir,
-      sessionFile: current.sessionFile,
-      transcriptCreated,
-      status: 'interrupted',
-      createdAt: current.createdAt,
-      updatedAt: new Date().toISOString(),
-      ...(current.lastSettledAt !== undefined ? { lastSettledAt: current.lastSettledAt } : {}),
-      interruption: info,
-    };
   }
 
   #enterInterruptedInMemory(runId: string, reason: InterruptionReason): PersistedInterruptionInfo {
@@ -419,7 +400,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
         try {
           if (this.#phase() !== 'unloaded') {
             await this.#mutateRecord((current) =>
-              this.#buildIdleRecord(current, transcriptCreated)
+              buildIdleSessionRecord(current, transcriptCreated)
             );
           }
           const phaseNow = this.#phase();
@@ -428,7 +409,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
           }
         } catch {
           const info = this.#enterInterruptedInMemory(active.runId, 'unknown_state');
-          this.#record = this.#buildInterruptedRecord(this.#record, transcriptCreated, info);
+          this.#record = buildInterruptedSessionRecord(this.#record, transcriptCreated, info);
         }
 
         const currentPhase = this.#phase();
@@ -467,7 +448,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
 
       if (!hasHostError && result?.settled) {
         try {
-          await this.#mutateRecord((current) => this.#buildIdleRecord(current, transcriptCreated));
+          await this.#mutateRecord((current) => buildIdleSessionRecord(current, transcriptCreated));
           const phaseNow = this.#phase();
           if (phaseNow === 'running' || phaseNow === 'aborting') {
             this.#state = { phase: 'idle' };
@@ -476,7 +457,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
         } catch (settlementWriteError) {
           // Post-execution settlement failed while disk remains in_flight -> force blocking interrupted state.
           const info = this.#enterInterruptedInMemory(active.runId, 'unknown_state');
-          this.#record = this.#buildInterruptedRecord(this.#record, transcriptCreated, info);
+          this.#record = buildInterruptedSessionRecord(this.#record, transcriptCreated, info);
           throw settlementWriteError;
         }
       }
@@ -485,9 +466,9 @@ export class RuntimeSessionImpl implements RuntimeSession {
         active.runId,
         hasHostError ? 'unknown_state' : 'unsettled_run'
       );
-      this.#record = this.#buildInterruptedRecord(this.#record, transcriptCreated, info);
+      this.#record = buildInterruptedSessionRecord(this.#record, transcriptCreated, info);
       await this.#mutateRecord((current) =>
-        this.#buildInterruptedRecord(current, transcriptCreated, info)
+        buildInterruptedSessionRecord(current, transcriptCreated, info)
       ).catch(() => undefined);
 
       if (hasHostError) {
@@ -611,7 +592,8 @@ export class RuntimeSessionImpl implements RuntimeSession {
       return Promise.reject(error);
     }
 
-    if (this.#phase() === 'interrupted') {
+    const phase = this.#phase();
+    if (phase === 'interrupted' || phase === 'resolving') {
       return Promise.reject(
         new RuntimeError(
           'SESSION_INTERRUPTED',
@@ -699,7 +681,8 @@ export class RuntimeSessionImpl implements RuntimeSession {
 
   async compact(options?: EngineCompactOptions): Promise<EngineCompactResult> {
     this.#assertUsableForMutation();
-    if (this.#phase() === 'interrupted') {
+    const phase = this.#phase();
+    if (phase === 'interrupted' || phase === 'resolving') {
       throw new RuntimeError(
         'SESSION_INTERRUPTED',
         `RuntimeSession "${this.sessionId}" is in interrupted state; call resolveInterruption() before compacting.`
@@ -769,7 +752,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
 
     const clearedQueueCount = this.#cancelQueuedItems('session_aborted');
 
-    if (state.phase === 'idle' || state.phase === 'interrupted') {
+    if (state.phase === 'idle' || state.phase === 'interrupted' || state.phase === 'resolving') {
       return { clearedQueueCount, abortedActiveRun: false };
     }
 
@@ -792,7 +775,12 @@ export class RuntimeSessionImpl implements RuntimeSession {
   async resolveInterruption(options: ResolveInterruptionOptions): Promise<PersistedSessionSummary> {
     this.#assertUsableForMutation();
     const phase = this.#phase();
-    if (phase === 'running' || phase === 'aborting' || this.#queue.length > 0) {
+    if (
+      phase === 'running' ||
+      phase === 'aborting' ||
+      phase === 'resolving' ||
+      this.#queue.length > 0
+    ) {
       throw new RuntimeError(
         'SESSION_BUSY',
         `Cannot resolve interruption while session "${this.sessionId}" is busy.`
@@ -817,51 +805,131 @@ export class RuntimeSessionImpl implements RuntimeSession {
       );
     }
 
-    const unpairedCount = this.#state.info.unpairedToolCalls.length;
-    if (strategy === 'acknowledge' && unpairedCount > 0) {
+    const previousInfo = this.#state.info;
+    if (strategy === 'acknowledge' && previousInfo.unpairedToolCalls.length > 0) {
       throw new RuntimeError(
         'SESSION_INTERRUPTED',
-        `Session "${this.sessionId}" has ${unpairedCount} unpaired tool call(s); explicitly choose "close-unpaired-tool-calls" or "discard-unsettled-turn".`
+        `Session "${this.sessionId}" has ${previousInfo.unpairedToolCalls.length} unpaired tool call(s); explicitly choose "close-unpaired-tool-calls" or "discard-unsettled-turn".`
       );
     }
 
-    const { resolvedDir, resolvedFile } = resolveAndVerifySessionPaths(this.#dataDir, this.#record);
-    const fileExists = existsSync(resolvedFile);
+    // Claim exclusive resolution ownership synchronously BEFORE any await or JSONL edit.
+    const resolving: ResolvingHandle = {
+      strategy,
+      previousInfo,
+      abortController: new AbortController(),
+      done: createDeferredSignal<void>(),
+    };
+    this.#state = { phase: 'resolving', resolving };
 
-    if (strategy !== 'acknowledge' && fileExists) {
+    const isOwned = (): boolean =>
+      !this.#isRuntimeClosed() &&
+      !resolving.abortController.signal.aborted &&
+      this.#state.phase === 'resolving' &&
+      this.#state.resolving === resolving;
+
+    const assertOwned = (): void => {
+      this.#assertUsableForMutation();
+      if (!isOwned()) {
+        throw new RuntimeError(
+          'SESSION_UNLOADED',
+          `RuntimeSession "${this.sessionId}" lost interruption resolution ownership.`
+        );
+      }
+    };
+
+    let candidateHost: ExecutionHostSession | undefined;
+    let committed = false;
+
+    try {
+      const { resolvedDir, resolvedFile } = resolveAndVerifySessionPaths(
+        this.#dataDir,
+        this.#record
+      );
+
+      await this.#hostSession.dispose();
+      assertOwned();
+
+      const fileExists = existsSync(resolvedFile);
+      if (strategy !== 'acknowledge' && fileExists) {
+        try {
+          resolveInterruptedTranscript({
+            sessionDir: resolvedDir,
+            sessionFile: resolvedFile,
+            expectedSessionId: this.sessionId,
+            expectedCwd: this.workspace,
+            cwd: this.workspace,
+            strategy,
+          });
+        } catch (error) {
+          mapEnginePersistenceError(error);
+        }
+        assertOwned();
+      }
+
+      const persistence: EngineSessionPersistenceConfig =
+        !this.#record.transcriptCreated && !fileExists
+          ? { mode: 'create', sessionDir: resolvedDir }
+          : {
+              mode: 'open',
+              sessionDir: resolvedDir,
+              sessionFile: resolvedFile,
+              expectedSessionId: this.sessionId,
+            };
+
       try {
-        resolveInterruptedTranscript({
-          sessionDir: resolvedDir,
-          sessionFile: resolvedFile,
-          expectedSessionId: this.sessionId,
-          expectedCwd: this.workspace,
-          cwd: this.workspace,
-          strategy,
+        candidateHost = await createHostForRuntime({
+          sessionId: this.sessionId,
+          options: this.#hostOptions,
+          persistence,
         });
       } catch (error) {
         mapEnginePersistenceError(error);
       }
+      assertOwned();
 
-      await this.#hostSession.dispose();
-      this.#hostSession = await createHostForRuntime({
-        sessionId: this.sessionId,
-        options: this.#hostOptions,
-        persistence: {
-          mode: 'open',
-          sessionDir: resolvedDir,
-          sessionFile: resolvedFile,
-          expectedSessionId: this.sessionId,
-        },
+      const nextSessionFile =
+        !fileExists && candidateHost.persistenceInfo.sessionFile
+          ? toRelativeDataPath(this.#dataDir, candidateHost.persistenceInfo.sessionFile)
+          : undefined;
+      const transcriptCreated = this.#record.transcriptCreated || existsSync(resolvedFile);
+
+      const { result: updated } = await this.#indexStore.mutate((draft) => {
+        assertOwned();
+        const existing = draft.sessions[this.sessionId];
+        if (!existing) {
+          throw new RuntimeError('SESSION_NOT_FOUND', `Session "${this.sessionId}" not found.`);
+        }
+        const nextRecord = buildIdleSessionRecord(existing, transcriptCreated, nextSessionFile);
+        draft.sessions[this.sessionId] = nextRecord;
+        return nextRecord;
       });
+
+      assertOwned();
+      committed = true;
+      this.#record = updated;
+      this.#hostSession = candidateHost;
+      this.#state = { phase: 'idle' };
+
+      return toSessionSummary(updated, true);
+    } catch (error) {
+      if (isOwned()) {
+        const nextInfo = refreshInterruptionFromTranscript({
+          dataDir: this.#dataDir,
+          record: this.#record,
+          fallback: previousInfo,
+        });
+        if (isOwned()) {
+          this.#state = { phase: 'interrupted', info: nextInfo };
+        }
+      }
+      throw error;
+    } finally {
+      if (!committed && candidateHost) {
+        await candidateHost.dispose().catch(() => undefined);
+      }
+      resolving.done.resolve();
     }
-
-    const transcriptCreated = this.#record.transcriptCreated || existsSync(resolvedFile);
-    const updated = await this.#mutateRecord((current) =>
-      this.#buildIdleRecord(current, transcriptCreated)
-    );
-    this.#state = { phase: 'idle' };
-
-    return toSessionSummary(updated, true);
   }
 
   unload(internalOptions?: { readonly fromRuntimeClose?: boolean }): Promise<HostDisposeResult> {
@@ -878,6 +946,8 @@ export class RuntimeSessionImpl implements RuntimeSession {
         : undefined;
     const interruptedBeforeUnload =
       this.#state.phase === 'interrupted' ? this.#state.info : undefined;
+    const resolvingBeforeUnload =
+      this.#state.phase === 'resolving' ? this.#state.resolving : undefined;
 
     const cancelReason: QueueCancellationReason = internalOptions?.fromRuntimeClose
       ? 'runtime_closed'
@@ -887,9 +957,16 @@ export class RuntimeSessionImpl implements RuntimeSession {
     if (activeBeforeUnload) {
       activeBeforeUnload.abortController.abort();
     }
+    if (resolvingBeforeUnload) {
+      resolvingBeforeUnload.abortController.abort();
+    }
 
     const promise = (async (): Promise<HostDisposeResult> => {
       const disposeResult = await this.#hostSession.dispose();
+
+      if (resolvingBeforeUnload) {
+        await resolvingBeforeUnload.done.promise.catch(() => undefined);
+      }
 
       if (activeBeforeUnload) {
         if (activeBeforeUnload.hostFinished.isSettled()) {
@@ -907,15 +984,18 @@ export class RuntimeSessionImpl implements RuntimeSession {
             unpairedToolCalls: [],
           });
           await this.#mutateRecord((current) =>
-            this.#buildInterruptedRecord(current, transcriptCreated, info)
+            buildInterruptedSessionRecord(current, transcriptCreated, info)
           ).catch(() => undefined);
         }
-      } else if (interruptedBeforeUnload) {
-        const { resolvedFile } = resolveAndVerifySessionPaths(this.#dataDir, this.#record);
-        const transcriptCreated = this.#record.transcriptCreated || existsSync(resolvedFile);
-        await this.#mutateRecord((current) =>
-          this.#buildInterruptedRecord(current, transcriptCreated, interruptedBeforeUnload)
-        ).catch(() => undefined);
+      } else {
+        const interruptedToPersist = interruptedBeforeUnload ?? resolvingBeforeUnload?.previousInfo;
+        if (interruptedToPersist) {
+          const { resolvedFile } = resolveAndVerifySessionPaths(this.#dataDir, this.#record);
+          const transcriptCreated = this.#record.transcriptCreated || existsSync(resolvedFile);
+          await this.#mutateRecord((current) =>
+            buildInterruptedSessionRecord(current, transcriptCreated, interruptedToPersist)
+          ).catch(() => undefined);
+        }
       }
 
       this.#state = { phase: 'unloaded' };

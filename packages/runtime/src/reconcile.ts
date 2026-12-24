@@ -70,6 +70,78 @@ export function toSessionSummary(
   };
 }
 
+export function buildIdleSessionRecord(
+  current: PersistedSessionRecord,
+  transcriptCreated: boolean,
+  nextSessionFile?: string
+): PersistedSessionRecord {
+  const now = new Date().toISOString();
+  return {
+    sessionId: current.sessionId,
+    projectId: current.projectId,
+    workspace: current.workspace,
+    projectDirKey: current.projectDirKey,
+    sessionDir: current.sessionDir,
+    sessionFile: nextSessionFile ?? current.sessionFile,
+    transcriptCreated,
+    status: 'idle',
+    createdAt: current.createdAt,
+    updatedAt: now,
+    lastSettledAt: now,
+  };
+}
+
+export function buildInterruptedSessionRecord(
+  current: PersistedSessionRecord,
+  transcriptCreated: boolean,
+  info: PersistedInterruptionInfo
+): PersistedSessionRecord {
+  return {
+    sessionId: current.sessionId,
+    projectId: current.projectId,
+    workspace: current.workspace,
+    projectDirKey: current.projectDirKey,
+    sessionDir: current.sessionDir,
+    sessionFile: current.sessionFile,
+    transcriptCreated,
+    status: 'interrupted',
+    createdAt: current.createdAt,
+    updatedAt: new Date().toISOString(),
+    ...(current.lastSettledAt !== undefined ? { lastSettledAt: current.lastSettledAt } : {}),
+    interruption: info,
+  };
+}
+
+export function refreshInterruptionFromTranscript(params: {
+  readonly dataDir: string;
+  readonly record: PersistedSessionRecord;
+  readonly fallback: PersistedInterruptionInfo;
+}): PersistedInterruptionInfo {
+  try {
+    const { resolvedDir, resolvedFile } = resolveAndVerifySessionPaths(
+      params.dataDir,
+      params.record
+    );
+    if (!existsSync(resolvedFile)) {
+      return params.fallback;
+    }
+    const inspection = validateAndInspectTranscriptFile({
+      sessionDir: resolvedDir,
+      sessionFile: resolvedFile,
+      expectedSessionId: params.record.sessionId,
+      expectedCwd: params.record.workspace,
+    });
+    return buildInterruptionInfo({
+      reason: params.fallback.reason,
+      ...(params.fallback.runId !== undefined ? { runId: params.fallback.runId } : {}),
+      unpairedToolCalls: inspection.unpairedToolCalls,
+      detectedAt: params.fallback.detectedAt,
+    });
+  } catch {
+    return params.fallback;
+  }
+}
+
 /**
  * Reconciles an unloaded session record against its persisted Pi JSONL file (if present)
  * without opening a model runtime or sending any model/tool requests.

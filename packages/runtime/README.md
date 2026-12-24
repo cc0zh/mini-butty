@@ -38,5 +38,5 @@
 
 5. **状态机与实例所有权收敛（阶段 3.1.1）**
    - `SessionRegistry`（`src/registry.ts`）在首个 `await` 前按 `sessionId` 同步占坑（`opening` / `loaded` / `unloading`）与 token 校验，杜绝并发 `openSession()` 双实例与旧卸载误删新实例。
-   - `RuntimeSessionImpl`（`src/sessionInstance.ts`）通过单一判别联合 `SessionLifecycleState`（`idle` / `running` / `aborting` / `interrupted` / `unloading` / `unloaded`，`src/lifecycle.ts`）裁决全部生命周期；`unload()` 依据显式 `hostFinished` / `done` 信号区分已完成待写盘与真正超出 `disposeGracePeriodMs` 的不合作工具。
+   - `RuntimeSessionImpl`（`src/sessionInstance.ts`）通过单一判别联合 `SessionLifecycleState`（`idle` / `running` / `aborting` / `interrupted` / `resolving` / `unloading` / `unloaded`，`src/lifecycle.ts`）裁决全部生命周期；`resolveInterruption()` 在首个 `await` 与 JSONL 编辑前同步获取独占 `resolving` 权，阻断并发二次恢复及期间的 `send()`/`compact()`，并赋予 `unload()`/`close()` 抢占优先权与临时未接管 Host 的确定性回收；`unload()` 依据显式 `hostFinished` / `done` 信号区分已完成待写盘与真正超出 `disposeGracePeriodMs` 的不合作工具。
    - 专项验证命令：`pnpm verify:runtime-soak`（独立离线长跑，与 Engine `verify:soak` 分离，按发送时记录预期并在结算时核对）。
