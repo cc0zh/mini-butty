@@ -9,7 +9,11 @@ import {
 import { createSessionRuntime } from '../index.js';
 
 interface WorkerPayload {
-  readonly mode: 'normal-turn' | 'crash-during-tool' | 'crash-mid-stream';
+  readonly mode:
+    | 'normal-turn'
+    | 'crash-during-tool'
+    | 'seed-then-crash-during-tool'
+    | 'crash-mid-stream';
   readonly dataDir: string;
   readonly projectId: string;
   readonly workspace: string;
@@ -37,6 +41,19 @@ async function main(): Promise<void> {
         return;
       }
       await sendWireText(ctx, 'openai-completions', ['子进程首轮完成']);
+      return;
+    }
+
+    if (payload.mode === 'seed-then-crash-during-tool') {
+      if (turn === 1) {
+        await sendWireText(ctx, 'openai-completions', ['SEED_TURN_1_COMPLETED']);
+        return;
+      }
+      await sendWireToolCall(ctx, 'openai-completions', {
+        id: 'call_crash_tool_2',
+        name: 'side_effect_op',
+        args: { targetRef: 'ORDER-99', secretRef: 'SHOULD_NOT_REPLAY_2' },
+      });
       return;
     }
 
@@ -99,6 +116,15 @@ async function main(): Promise<void> {
     await runtime.close();
     await server.close();
     process.stdout.write('NORMAL_DONE\n');
+    return;
+  }
+
+  if (payload.mode === 'seed-then-crash-during-tool') {
+    const seedRes = await session.send('已完成第一轮');
+    if (!seedRes.executed || seedRes.outcome !== 'completed') {
+      throw new Error(`Unexpected seed outcome: ${seedRes.outcome}`);
+    }
+    await session.send('执行第二轮副作用工具');
     return;
   }
 

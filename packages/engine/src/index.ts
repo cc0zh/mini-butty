@@ -50,7 +50,6 @@ export {
   SUPPORTED_MAGPIE_APIS,
 } from './magpie.js';
 export {
-  createConfiguredSessionManager,
   EnginePersistenceError,
   type EnginePersistenceErrorCode,
   type InspectTranscriptOptions,

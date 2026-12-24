@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import {
-  buildContextEntries,
+  buildSessionProjection,
   type FileEntry,
   type SessionEntry,
   type SessionHeader,
@@ -257,15 +257,11 @@ function parseAndValidateJsonlEntries(filePath: string): {
   };
 }
 
-function collectUnpairedToolCallsFromBranch(
-  branchEntries: readonly SessionEntry[]
+function collectUnpairedToolCallsFromMessages(
+  messages: readonly AgentMessage[]
 ): readonly UnpairedToolCallInfo[] {
   const pending = new Map<string, UnpairedToolCallInfo>();
-  for (const entry of branchEntries) {
-    if (entry.type !== 'message') {
-      continue;
-    }
-    const msg = entry.message;
+  for (const msg of messages) {
     if (msg.role === 'assistant' && Array.isArray(msg.content)) {
       for (const block of msg.content) {
         if (
@@ -315,19 +311,14 @@ export function validateAndInspectTranscriptFile(
     );
   }
 
-  const mutableEntries = [...entries];
-  const activeBranch = buildContextEntries(mutableEntries);
-  const unpairedToolCalls = collectUnpairedToolCallsFromBranch(activeBranch);
+  const projection = buildSessionProjection([...entries]);
+  const unpairedToolCalls = collectUnpairedToolCallsFromMessages(projection.messages);
 
   let hasConversation = false;
   let lastMessageRole: string | undefined;
-  for (const entry of activeBranch) {
-    if (entry.type === 'message') {
-      lastMessageRole = entry.message.role;
-      if (entry.message.role === 'user' || entry.message.role === 'assistant') {
-        hasConversation = true;
-      }
-    } else if (entry.type === 'compaction') {
+  for (const msg of projection.messages) {
+    lastMessageRole = msg.role;
+    if (msg.role === 'user' || msg.role === 'assistant' || msg.role === 'compactionSummary') {
       hasConversation = true;
     }
   }
@@ -449,18 +440,23 @@ export function resolveInterruptedTranscript(
       manager.appendMessage(toolResult);
     }
   } else {
-    const activeEntries = manager.buildContextEntries();
-    // Locate the last user message on the active branch and check if the turn after it is unsettled.
+    // Inspect the effective projected entries (respecting any prior context_edit omissions)
+    // so only the active unsettled tail is omitted while physical JSONL remains append-only.
+    const projection = manager.buildSessionProjection();
+    const effectiveEntries = projection.entries
+      .filter((projected) => projected.messages.length > 0)
+      .map((projected) => projected.sourceEntry);
+
     let lastUserIdx = -1;
-    for (let i = activeEntries.length - 1; i >= 0; i -= 1) {
-      const entry = activeEntries[i];
+    for (let i = effectiveEntries.length - 1; i >= 0; i -= 1) {
+      const entry = effectiveEntries[i];
       if (entry?.type === 'message' && entry.message.role === 'user') {
         lastUserIdx = i;
         break;
       }
     }
     if (lastUserIdx >= 0) {
-      const tail = activeEntries.slice(lastUserIdx);
+      const tail = effectiveEntries.slice(lastUserIdx);
       const lastEntry = tail[tail.length - 1];
       const hasUnpaired = inspection.unpairedToolCalls.length > 0;
       const tailSettledAssistant =

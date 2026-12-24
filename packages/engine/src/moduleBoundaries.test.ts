@@ -430,6 +430,11 @@ describe('[Module Boundary] Engine implementation must not reverse-depend on Hos
 
     const indexSource = readFileSync(join(srcDir, 'index.ts'), 'utf8');
     expect(indexSource).toMatch(/from\s+['"]\.\/host\/index\.js['"]/);
+    // Keep raw Pi SessionManager factory internal to @mini-butty/engine
+    expect(indexSource).not.toContain('createConfiguredSessionManager');
+    expect(indexSource).toContain('validateAndInspectTranscriptFile');
+    expect(indexSource).toContain('resolveInterruptedTranscript');
+    expect(indexSource).toContain('readSanitizedPersistedMessages');
   });
 });
 

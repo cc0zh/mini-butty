@@ -15,6 +15,7 @@
     "test": "pnpm -r test",
     "verify:e2e": "pnpm --filter @mini-butty/engine verify:e2e",
     "verify:soak": "pnpm --filter @mini-butty/engine verify:soak",
+    "verify:runtime-soak": "pnpm --filter @mini-butty/runtime verify:runtime-soak",
     "verify:live": "pnpm --filter @mini-butty/engine verify:live"
   },
   "devDependencies": {

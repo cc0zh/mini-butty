@@ -530,10 +530,7 @@ export class SerializedIndexStore {
   ): Promise<{ readonly result: T; readonly index: RuntimeIndexFile }> {
     let outcome!: { readonly result: T; readonly index: RuntimeIndexFile };
     const run = this.tail.then(async () => {
-      // Always re-read latest validated disk state if present, or start from cached if missing on brand-new dir.
-      const current = existsSync(join(this.dataDir, INDEX_FILENAME))
-        ? readAndValidateIndex(this.dataDir)
-        : this.getSnapshot();
+      const current = this.getSnapshot();
       const draft: RuntimeIndexFile = {
         schemaVersion: 1,
         updatedAt: new Date().toISOString(),

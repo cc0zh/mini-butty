@@ -6,12 +6,14 @@ import {
   readSanitizedPersistedMessages,
 } from '@mini-butty/engine';
 import { RuntimeError } from './errors.js';
+import { resolveQueueConfig } from './lifecycle.js';
 import {
   mapEnginePersistenceError,
   reconcileSessionRecord,
   toSessionSummary,
 } from './reconcile.js';
-import { createHostForRuntime, RuntimeSessionImpl, resolveQueueConfig } from './sessionInstance.js';
+import { SessionRegistry } from './registry.js';
+import { createHostForRuntime, RuntimeSessionImpl } from './sessionInstance.js';
 import {
   acquireDataDirLock,
   computeProjectDirKey,
@@ -84,13 +86,23 @@ export async function createSessionRuntime(
 
   let closed = false;
   let closePromise: Promise<RuntimeCloseResult> | undefined;
-  const loadedSessions = new Map<string, RuntimeSessionImpl>();
+  const registry = new SessionRegistry();
 
   const assertOpen = (): void => {
     if (closed) {
       throw new RuntimeError('RUNTIME_CLOSED', 'SessionRuntime has been closed.');
     }
   };
+
+  async function waitForSlotIdleIfInTransition(sessionId: string): Promise<void> {
+    const slot = registry.getSlot(sessionId);
+    if (!slot) {
+      return;
+    }
+    if (slot.kind === 'opening' || slot.kind === 'unloading') {
+      await slot.promise.catch(() => undefined);
+    }
+  }
 
   return {
     get dataDir(): string {
@@ -117,93 +129,109 @@ export async function createSessionRuntime(
           `Session "${sessionId}" already exists in runtime index.`
         );
       }
-      if (loadedSessions.has(sessionId)) {
-        throw new RuntimeError(
-          'SESSION_ALREADY_LOADED',
-          `Session "${sessionId}" is already loaded.`
-        );
-      }
 
-      const projectDirKey = computeProjectDirKey(projectId);
-      const relSessionsDir = getExpectedProjectSessionsRelativeDir(projectDirKey);
-      const absSessionsDir = getExpectedProjectSessionsAbsDir(dataDir, projectDirKey);
-      mkdirSync(absSessionsDir, { recursive: true });
-
-      const hostSession = await createHostForRuntime({
-        sessionId,
-        options: {
-          ...createOptions,
-          project: { projectId, workspace },
-        },
-        persistence: {
-          mode: 'create',
-          sessionDir: absSessionsDir,
-        },
+      let resolveReservation!: (inst: RuntimeSessionImpl) => void;
+      let rejectReservation!: (err: unknown) => void;
+      const reservationPromise = new Promise<RuntimeSessionImpl>((resolve, reject) => {
+        resolveReservation = resolve;
+        rejectReservation = reject;
       });
+      // Prevent unhandledRejection when caller observes rejection directly from createSession().
+      reservationPromise.catch(() => undefined);
 
-      const plannedSessionFile = hostSession.persistenceInfo.sessionFile;
-      if (!plannedSessionFile) {
-        await hostSession.dispose();
-        throw new RuntimeError(
-          'INVALID_CONFIG',
-          'Engine persistence did not return a sessionFile path.'
-        );
-      }
-
-      let relSessionFile: string;
-      try {
-        relSessionFile = toRelativeDataPath(dataDir, plannedSessionFile);
-      } catch (error) {
-        await hostSession.dispose();
-        throw error;
-      }
-
-      const now = new Date().toISOString();
-      const newRecord: PersistedSessionRecord = {
-        sessionId,
-        projectId,
-        workspace,
-        projectDirKey,
-        sessionDir: relSessionsDir,
-        sessionFile: relSessionFile,
-        transcriptCreated: existsSync(plannedSessionFile),
-        status: 'idle',
-        createdAt: now,
-        updatedAt: now,
-      };
+      // Synchronously claim single-flight ownership BEFORE any await.
+      const token = registry.reserve(sessionId, 'create', reservationPromise);
 
       try {
-        await indexStore.mutate((draft) => {
-          if (draft.sessions[sessionId]) {
-            throw new RuntimeError(
-              'SESSION_ALREADY_EXISTS',
-              `Session "${sessionId}" already exists in runtime index.`
-            );
-          }
-          draft.sessions[sessionId] = newRecord;
+        const projectDirKey = computeProjectDirKey(projectId);
+        const relSessionsDir = getExpectedProjectSessionsRelativeDir(projectDirKey);
+        const absSessionsDir = getExpectedProjectSessionsAbsDir(dataDir, projectDirKey);
+        mkdirSync(absSessionsDir, { recursive: true });
+
+        const hostSession = await createHostForRuntime({
+          sessionId,
+          options: {
+            ...createOptions,
+            project: { projectId, workspace },
+          },
+          persistence: {
+            mode: 'create',
+            sessionDir: absSessionsDir,
+          },
         });
+
+        const plannedSessionFile = hostSession.persistenceInfo.sessionFile;
+        if (!plannedSessionFile) {
+          await hostSession.dispose();
+          throw new RuntimeError(
+            'INVALID_CONFIG',
+            'Engine persistence did not return a sessionFile path.'
+          );
+        }
+
+        let relSessionFile: string;
+        try {
+          relSessionFile = toRelativeDataPath(dataDir, plannedSessionFile);
+        } catch (error) {
+          await hostSession.dispose();
+          throw error;
+        }
+
+        const now = new Date().toISOString();
+        const newRecord: PersistedSessionRecord = {
+          sessionId,
+          projectId,
+          workspace,
+          projectDirKey,
+          sessionDir: relSessionsDir,
+          sessionFile: relSessionFile,
+          transcriptCreated: existsSync(plannedSessionFile),
+          status: 'idle',
+          createdAt: now,
+          updatedAt: now,
+        };
+
+        try {
+          await indexStore.mutate((draft) => {
+            if (draft.sessions[sessionId]) {
+              throw new RuntimeError(
+                'SESSION_ALREADY_EXISTS',
+                `Session "${sessionId}" already exists in runtime index.`
+              );
+            }
+            draft.sessions[sessionId] = newRecord;
+          });
+        } catch (error) {
+          await hostSession.dispose();
+          throw error;
+        }
+
+        const instance = new RuntimeSessionImpl({
+          dataDir,
+          indexStore,
+          initialRecord: newRecord,
+          hostSession,
+          hostOptions: {
+            ...createOptions,
+            project: { projectId, workspace },
+          },
+          queueConfig,
+          isRuntimeClosed: () => closed,
+          onUnloading: (promise) => {
+            registry.markUnloading(sessionId, token, promise);
+          },
+          onUnloaded: () => {
+            registry.releaseIfTokenMatches(sessionId, token);
+          },
+        });
+        registry.promoteToLoaded(sessionId, token, instance);
+        resolveReservation(instance);
+        return instance;
       } catch (error) {
-        await hostSession.dispose();
+        registry.releaseIfTokenMatches(sessionId, token);
+        rejectReservation(error);
         throw error;
       }
-
-      const instance = new RuntimeSessionImpl({
-        dataDir,
-        indexStore,
-        initialRecord: newRecord,
-        hostSession,
-        hostOptions: {
-          ...createOptions,
-          project: { projectId, workspace },
-        },
-        queueConfig,
-        isRuntimeClosed: () => closed,
-        onUnloaded: () => {
-          loadedSessions.delete(sessionId);
-        },
-      });
-      loadedSessions.set(sessionId, instance);
-      return instance;
     },
 
     async openSession(openOptions: OpenRuntimeSessionOptions): Promise<RuntimeSession> {
@@ -213,13 +241,6 @@ export async function createSessionRuntime(
       const sessionId = validateIdentifier('sessionId', openOptions.sessionId);
       const queueConfig = resolveQueueConfig(openOptions.queue, defaultQueue);
 
-      if (loadedSessions.has(sessionId)) {
-        throw new RuntimeError(
-          'SESSION_ALREADY_LOADED',
-          `Session "${sessionId}" is already loaded in memory.`
-        );
-      }
-
       const snapshot = indexStore.getSnapshot();
       const initial = snapshot.sessions[sessionId];
       if (!initial) {
@@ -227,81 +248,104 @@ export async function createSessionRuntime(
       }
       verifyRecordOwnership(initial, projectId, workspace);
 
-      const reconciled = await reconcileSessionRecord({
-        dataDir,
-        indexStore,
-        sessionId,
-        isLoaded: false,
+      let resolveReservation!: (inst: RuntimeSessionImpl) => void;
+      let rejectReservation!: (err: unknown) => void;
+      const reservationPromise = new Promise<RuntimeSessionImpl>((resolve, reject) => {
+        resolveReservation = resolve;
+        rejectReservation = reject;
       });
-      verifyRecordOwnership(reconciled, projectId, workspace);
+      reservationPromise.catch(() => undefined);
 
-      const { resolvedDir, resolvedFile } = resolveAndVerifySessionPaths(dataDir, reconciled);
-      const fileExists = existsSync(resolvedFile);
+      // Synchronously claim single-flight ownership BEFORE any await.
+      const token = registry.reserve(sessionId, 'open', reservationPromise);
 
-      // Empty session before first user/assistant message: Pi has not created the JSONL file yet.
-      // Use mode: 'create' with the same sessionId rather than SessionManager.open() (which would mint a new ID).
-      const persistence: EngineSessionPersistenceConfig =
-        !reconciled.transcriptCreated && !fileExists
-          ? {
-              mode: 'create',
-              sessionDir: resolvedDir,
+      try {
+        const reconciled = await reconcileSessionRecord({
+          dataDir,
+          indexStore,
+          sessionId,
+          isLoaded: false,
+        });
+        verifyRecordOwnership(reconciled, projectId, workspace);
+
+        const { resolvedDir, resolvedFile } = resolveAndVerifySessionPaths(dataDir, reconciled);
+        const fileExists = existsSync(resolvedFile);
+
+        const persistence: EngineSessionPersistenceConfig =
+          !reconciled.transcriptCreated && !fileExists
+            ? {
+                mode: 'create',
+                sessionDir: resolvedDir,
+              }
+            : {
+                mode: 'open',
+                sessionDir: resolvedDir,
+                sessionFile: resolvedFile,
+                expectedSessionId: sessionId,
+              };
+
+        const hostSession = await createHostForRuntime({
+          sessionId,
+          options: {
+            ...openOptions,
+            project: { projectId, workspace },
+          },
+          persistence,
+        });
+
+        const activeSessionFile = hostSession.persistenceInfo.sessionFile;
+        let finalRecord = reconciled;
+        if (!fileExists && activeSessionFile) {
+          const nextRelFile = toRelativeDataPath(dataDir, activeSessionFile);
+          if (nextRelFile !== reconciled.sessionFile) {
+            try {
+              const { result } = await indexStore.mutate((draft) => {
+                const target = draft.sessions[sessionId];
+                if (!target) {
+                  throw new RuntimeError('SESSION_NOT_FOUND', `Session "${sessionId}" not found.`);
+                }
+                const updated: PersistedSessionRecord = {
+                  ...target,
+                  sessionFile: nextRelFile,
+                  updatedAt: new Date().toISOString(),
+                };
+                draft.sessions[sessionId] = updated;
+                return updated;
+              });
+              finalRecord = result;
+            } catch (error) {
+              await hostSession.dispose();
+              throw error;
             }
-          : {
-              mode: 'open',
-              sessionDir: resolvedDir,
-              sessionFile: resolvedFile,
-              expectedSessionId: sessionId,
-            };
-
-      const hostSession = await createHostForRuntime({
-        sessionId,
-        options: {
-          ...openOptions,
-          project: { projectId, workspace },
-        },
-        persistence,
-      });
-
-      // Re-point sessionFile in index only if reopening an empty un-flushed session generated a new timestamp filename.
-      const activeSessionFile = hostSession.persistenceInfo.sessionFile;
-      let finalRecord = reconciled;
-      if (!fileExists && activeSessionFile) {
-        const nextRelFile = toRelativeDataPath(dataDir, activeSessionFile);
-        if (nextRelFile !== reconciled.sessionFile) {
-          const { result } = await indexStore.mutate((draft) => {
-            const target = draft.sessions[sessionId];
-            if (!target) {
-              throw new RuntimeError('SESSION_NOT_FOUND', `Session "${sessionId}" not found.`);
-            }
-            const updated: PersistedSessionRecord = {
-              ...target,
-              sessionFile: nextRelFile,
-              updatedAt: new Date().toISOString(),
-            };
-            draft.sessions[sessionId] = updated;
-            return updated;
-          });
-          finalRecord = result;
+          }
         }
-      }
 
-      const instance = new RuntimeSessionImpl({
-        dataDir,
-        indexStore,
-        initialRecord: finalRecord,
-        hostSession,
-        hostOptions: {
-          ...openOptions,
-          project: { projectId, workspace },
-        },
-        queueConfig,
-        isRuntimeClosed: () => closed,
-        onUnloaded: () => {
-          loadedSessions.delete(sessionId);
-        },
-      });
-      loadedSessions.set(sessionId, instance);
-      return instance;
+        const instance = new RuntimeSessionImpl({
+          dataDir,
+          indexStore,
+          initialRecord: finalRecord,
+          hostSession,
+          hostOptions: {
+            ...openOptions,
+            project: { projectId, workspace },
+          },
+          queueConfig,
+          isRuntimeClosed: () => closed,
+          onUnloading: (promise) => {
+            registry.markUnloading(sessionId, token, promise);
+          },
+          onUnloaded: () => {
+            registry.releaseIfTokenMatches(sessionId, token);
+          },
+        });
+        registry.promoteToLoaded(sessionId, token, instance);
+        resolveReservation(instance);
+        return instance;
+      } catch (error) {
+        registry.releaseIfTokenMatches(sessionId, token);
+        rejectReservation(error);
+        throw error;
+      }
     },
 
     async listSessions(
@@ -324,7 +368,8 @@ export async function createSessionRuntime(
         if (filterWorkspace !== undefined && !workspacesEqual(rec.workspace, filterWorkspace)) {
           continue;
         }
-        const isLoaded = loadedSessions.has(rec.sessionId);
+        await waitForSlotIdleIfInTransition(rec.sessionId);
+        const isLoaded = registry.isLoaded(rec.sessionId);
         const current = await reconcileSessionRecord({
           dataDir,
           indexStore,
@@ -343,6 +388,8 @@ export async function createSessionRuntime(
       const workspace =
         identity.workspace !== undefined ? validateWorkspace(identity.workspace) : undefined;
 
+      await waitForSlotIdleIfInTransition(sessionId);
+
       const snapshot = indexStore.getSnapshot();
       const existing = snapshot.sessions[sessionId];
       if (!existing) {
@@ -350,7 +397,7 @@ export async function createSessionRuntime(
       }
       verifyRecordOwnership(existing, projectId, workspace);
 
-      const isLoaded = loadedSessions.has(sessionId);
+      const isLoaded = registry.isLoaded(sessionId);
       const reconciled = await reconcileSessionRecord({
         dataDir,
         indexStore,
@@ -367,6 +414,8 @@ export async function createSessionRuntime(
       const workspace =
         identity.workspace !== undefined ? validateWorkspace(identity.workspace) : undefined;
 
+      await waitForSlotIdleIfInTransition(sessionId);
+
       const snapshot = indexStore.getSnapshot();
       const existing = snapshot.sessions[sessionId];
       if (!existing) {
@@ -374,7 +423,7 @@ export async function createSessionRuntime(
       }
       verifyRecordOwnership(existing, projectId, workspace);
 
-      const isLoaded = loadedSessions.has(sessionId);
+      const isLoaded = registry.isLoaded(sessionId);
       const reconciled = await reconcileSessionRecord({
         dataDir,
         indexStore,
@@ -391,6 +440,8 @@ export async function createSessionRuntime(
       const workspace =
         identity.workspace !== undefined ? validateWorkspace(identity.workspace) : undefined;
 
+      await waitForSlotIdleIfInTransition(sessionId);
+
       const snapshot = indexStore.getSnapshot();
       const existing = snapshot.sessions[sessionId];
       if (!existing) {
@@ -398,7 +449,7 @@ export async function createSessionRuntime(
       }
       verifyRecordOwnership(existing, projectId, workspace);
 
-      const loaded = loadedSessions.get(sessionId);
+      const loaded = registry.getLoadedInstance(sessionId);
       if (loaded) {
         return loaded.getMessages();
       }
@@ -441,10 +492,25 @@ export async function createSessionRuntime(
         verifyRecordOwnership(existing, projectId, workspace);
       }
 
-      const loaded = loadedSessions.get(sessionId);
-      if (!loaded) {
+      const slot = registry.getSlot(sessionId);
+      if (!slot) {
         return false;
       }
+      if (slot.kind === 'unloading') {
+        await slot.promise.catch(() => undefined);
+        return false;
+      }
+      if (slot.kind === 'opening') {
+        try {
+          const opened = await slot.promise;
+          await opened.unload();
+          return true;
+        } catch {
+          return false;
+        }
+      }
+
+      const loaded = slot.instance;
       if (loaded.projectId !== projectId) {
         throw new RuntimeError(
           'PROJECT_MISMATCH',
@@ -469,38 +535,10 @@ export async function createSessionRuntime(
       closed = true;
 
       closePromise = (async (): Promise<RuntimeCloseResult> => {
-        const instances = [...loadedSessions.values()];
-        const cleanupErrors: Array<{
-          readonly sessionId: string;
-          readonly toolName: string;
-          readonly message: string;
-        }> = [];
-
-        const results = await Promise.allSettled(
-          instances.map(async (inst) => {
-            const disposeResult = await inst.unload({ fromRuntimeClose: true });
-            return { sessionId: inst.sessionId, disposeResult };
-          })
-        );
-
-        for (const item of results) {
-          if (item.status === 'fulfilled') {
-            for (const err of item.value.disposeResult.cleanupErrors) {
-              cleanupErrors.push({
-                sessionId: item.value.sessionId,
-                toolName: err.toolName,
-                message: err.message,
-              });
-            }
-          }
-        }
-
+        const drained = await registry.drainAllForClose();
         await indexStore.flush();
         lock.release();
-        return {
-          unloadedSessions: instances.length,
-          cleanupErrors,
-        };
+        return drained;
       })();
 
       return closePromise;

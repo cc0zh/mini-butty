@@ -7,6 +7,7 @@ import {
   type EngineCompactResult,
   type EngineContextUsage,
   type EngineEvent,
+  type EngineRunResult,
   type EngineSessionPersistenceConfig,
   type EngineStartupMetrics,
   type ExecutionHostSession,
@@ -16,9 +17,18 @@ import {
   resolveInterruptedTranscript,
 } from '@mini-butty/engine';
 import { RuntimeError } from './errors.js';
+import {
+  type ActiveRunHandle,
+  createDeferredSignal,
+  makeCancelledSendResult,
+  type QueuedSendItem,
+  type ResolvedQueueConfig,
+  type SessionLifecycleState,
+} from './lifecycle.js';
 import { buildInterruptionInfo, mapEnginePersistenceError, toSessionSummary } from './reconcile.js';
 import { resolveAndVerifySessionPaths, type SerializedIndexStore } from './storage.js';
 import type {
+  InterruptionReason,
   PersistedInterruptionInfo,
   PersistedSessionRecord,
   PersistedSessionStatus,
@@ -30,38 +40,7 @@ import type {
   RuntimeSendOptions,
   RuntimeSendResult,
   RuntimeSession,
-  SessionBusyPolicy,
-  SessionQueueConfig,
 } from './types.js';
-
-const DEFAULT_MAX_QUEUE_SIZE = 32;
-
-export interface ResolvedQueueConfig {
-  readonly busyPolicy: SessionBusyPolicy;
-  readonly maxQueueSize: number;
-}
-
-export function resolveQueueConfig(
-  sessionQueue?: SessionQueueConfig,
-  defaultQueue?: SessionQueueConfig
-): ResolvedQueueConfig {
-  const busyPolicy = sessionQueue?.busyPolicy ?? defaultQueue?.busyPolicy ?? 'queue';
-  if (busyPolicy !== 'queue' && busyPolicy !== 'reject') {
-    throw new RuntimeError(
-      'INVALID_CONFIG',
-      `Invalid queue.busyPolicy "${String(busyPolicy)}": expected "queue" or "reject".`
-    );
-  }
-  const maxQueueSize =
-    sessionQueue?.maxQueueSize ?? defaultQueue?.maxQueueSize ?? DEFAULT_MAX_QUEUE_SIZE;
-  if (!Number.isSafeInteger(maxQueueSize) || maxQueueSize < 1) {
-    throw new RuntimeError(
-      'INVALID_CONFIG',
-      `Invalid queue.maxQueueSize "${String(maxQueueSize)}": expected a positive safe integer.`
-    );
-  }
-  return { busyPolicy, maxQueueSize };
-}
 
 function buildCombinedSecretValues(
   options: RuntimeHostSessionOptions
@@ -135,47 +114,6 @@ export async function createHostForRuntime(params: {
   }
 }
 
-interface QueuedSendItem {
-  readonly id: string;
-  readonly input: string;
-  readonly options: RuntimeSendOptions | undefined;
-  readonly epoch: number;
-  cancelled: boolean;
-  settled: boolean;
-  cleanupAbortListener: () => void;
-  resolve: (result: RuntimeSendResult) => void;
-  reject: (error: unknown) => void;
-}
-
-interface ActiveExecutionState {
-  readonly kind: 'prompt' | 'compact';
-  readonly runId: string;
-  readonly instanceToken: number;
-  readonly abortController: AbortController;
-  readonly done: Promise<void>;
-  markCancelled: () => void;
-}
-
-function makeCancelledSendResult(
-  sessionId: string,
-  runId: string,
-  cancellationReason: QueueCancellationReason
-): RuntimeSendResult {
-  return {
-    sessionId,
-    runId,
-    executed: false,
-    outcome: 'aborted',
-    settled: true,
-    cancellationReason,
-    text: '',
-    streamedText: '',
-    toolCalls: [],
-    events: [],
-    durationMs: 0,
-  };
-}
-
 export class RuntimeSessionImpl implements RuntimeSession {
   readonly sessionId: string;
   readonly projectId: string;
@@ -186,21 +124,13 @@ export class RuntimeSessionImpl implements RuntimeSession {
   readonly #hostOptions: RuntimeHostSessionOptions;
   readonly #queueConfig: ResolvedQueueConfig;
   readonly #isRuntimeClosed: () => boolean;
+  readonly #onUnloading: (promise: Promise<HostDisposeResult>) => void;
   readonly #onUnloaded: () => void;
 
   #hostSession: ExecutionHostSession;
   #record: PersistedSessionRecord;
-  #instanceToken = 1;
-
+  #state: SessionLifecycleState;
   readonly #queue: QueuedSendItem[] = [];
-  #activeExecution: ActiveExecutionState | undefined;
-  #isAborting = false;
-  #abortEpoch = 0;
-  #draining = false;
-  #unloading = false;
-  #unloaded = false;
-  #abandonedByUnloadTimeout = false;
-  #unloadPromise: Promise<HostDisposeResult> | undefined;
 
   constructor(params: {
     readonly dataDir: string;
@@ -210,6 +140,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
     readonly hostOptions: RuntimeHostSessionOptions;
     readonly queueConfig: ResolvedQueueConfig;
     readonly isRuntimeClosed: () => boolean;
+    readonly onUnloading: (promise: Promise<HostDisposeResult>) => void;
     readonly onUnloaded: () => void;
   }) {
     this.#dataDir = params.dataDir;
@@ -222,19 +153,35 @@ export class RuntimeSessionImpl implements RuntimeSession {
     this.#hostOptions = params.hostOptions;
     this.#queueConfig = params.queueConfig;
     this.#isRuntimeClosed = params.isRuntimeClosed;
+    this.#onUnloading = params.onUnloading;
     this.#onUnloaded = params.onUnloaded;
+
+    this.#state =
+      params.initialRecord.status === 'interrupted'
+        ? {
+            phase: 'interrupted',
+            info:
+              params.initialRecord.interruption ??
+              buildInterruptionInfo({ reason: 'unknown_state', unpairedToolCalls: [] }),
+          }
+        : { phase: 'idle' };
+  }
+
+  #phase(): SessionLifecycleState['phase'] {
+    return this.#state.phase;
   }
 
   get status(): PersistedSessionStatus {
-    return this.#record.status;
+    return this.#phase() === 'interrupted' ? 'interrupted' : this.#record.status;
   }
 
   get isBusy(): boolean {
-    return this.#activeExecution !== undefined || this.#isAborting || this.#queue.length > 0;
+    const phase = this.#phase();
+    return phase === 'running' || phase === 'aborting' || this.#queue.length > 0;
   }
 
   get isUnloaded(): boolean {
-    return this.#unloaded;
+    return this.#phase() === 'unloaded';
   }
 
   get queueLength(): number {
@@ -250,35 +197,38 @@ export class RuntimeSessionImpl implements RuntimeSession {
   }
 
   getGrantedTools(): readonly string[] {
-    if (this.#unloaded || this.#unloading) {
+    const phase = this.#phase();
+    if (phase === 'unloading' || phase === 'unloaded') {
       return [];
     }
     return this.#hostSession.getGrantedTools();
   }
 
   isToolGranted(toolName: string): boolean {
-    if (this.#unloaded || this.#unloading) {
-      return false;
-    }
-    return this.#hostSession.isToolGranted(toolName);
+    const phase = this.#phase();
+    return (
+      phase !== 'unloading' && phase !== 'unloaded' && this.#hostSession.isToolGranted(toolName)
+    );
   }
 
   revokeTool(toolName: string): boolean {
-    if (this.#unloaded || this.#unloading) {
+    const phase = this.#phase();
+    if (phase === 'unloading' || phase === 'unloaded') {
       return false;
     }
     return this.#hostSession.revokeTool(toolName);
   }
 
   revokeAllTools(): void {
-    if (this.#unloaded || this.#unloading) {
+    const phase = this.#phase();
+    if (phase === 'unloading' || phase === 'unloaded') {
       return;
     }
     this.#hostSession.revokeAllTools();
   }
 
   getInterruption(): PersistedInterruptionInfo | undefined {
-    return this.#record.interruption;
+    return this.#state.phase === 'interrupted' ? this.#state.info : this.#record.interruption;
   }
 
   getContextUsage(): EngineContextUsage {
@@ -293,7 +243,8 @@ export class RuntimeSessionImpl implements RuntimeSession {
     if (this.#isRuntimeClosed()) {
       throw new RuntimeError('RUNTIME_CLOSED', 'SessionRuntime has been closed.');
     }
-    if (this.#unloaded || this.#unloading) {
+    const phase = this.#phase();
+    if (phase === 'unloading' || phase === 'unloaded') {
       throw new RuntimeError(
         'SESSION_UNLOADED',
         `RuntimeSession "${this.sessionId}" has already been unloaded.`
@@ -317,17 +268,10 @@ export class RuntimeSessionImpl implements RuntimeSession {
     return items.length;
   }
 
-  async #updateRecord(
-    expectedToken: number,
+  async #mutateRecord(
     updater: (current: PersistedSessionRecord) => PersistedSessionRecord
-  ): Promise<PersistedSessionRecord | undefined> {
-    if (this.#abandonedByUnloadTimeout || expectedToken !== this.#instanceToken) {
-      return undefined;
-    }
+  ): Promise<PersistedSessionRecord> {
     const { result } = await this.#indexStore.mutate((draft) => {
-      if (this.#abandonedByUnloadTimeout || expectedToken !== this.#instanceToken) {
-        return draft.sessions[this.sessionId];
-      }
       const existing = draft.sessions[this.sessionId];
       if (!existing) {
         throw new RuntimeError('SESSION_NOT_FOUND', `Session "${this.sessionId}" not found.`);
@@ -336,279 +280,322 @@ export class RuntimeSessionImpl implements RuntimeSession {
       draft.sessions[this.sessionId] = updated;
       return updated;
     });
-    if (result && !this.#abandonedByUnloadTimeout && expectedToken === this.#instanceToken) {
-      this.#record = result;
-    }
+    this.#record = result;
     return result;
   }
 
-  async #executeQueuedItem(item: QueuedSendItem): Promise<void> {
-    if (item.settled) {
-      return;
-    }
-    if (
-      item.cancelled ||
-      item.epoch < this.#abortEpoch ||
-      this.#unloading ||
-      this.#unloaded ||
-      this.#isRuntimeClosed()
-    ) {
-      item.settled = true;
-      item.resolve(
-        makeCancelledSendResult(
-          this.sessionId,
-          item.id,
-          this.#isRuntimeClosed()
-            ? 'runtime_closed'
-            : this.#unloading || this.#unloaded
-              ? 'session_unloaded'
-              : 'session_aborted'
-        )
-      );
-      return;
-    }
+  #buildIdleRecord(
+    current: PersistedSessionRecord,
+    transcriptCreated: boolean
+  ): PersistedSessionRecord {
+    return {
+      sessionId: current.sessionId,
+      projectId: current.projectId,
+      workspace: current.workspace,
+      projectDirKey: current.projectDirKey,
+      sessionDir: current.sessionDir,
+      sessionFile: current.sessionFile,
+      transcriptCreated,
+      status: 'idle',
+      createdAt: current.createdAt,
+      updatedAt: new Date().toISOString(),
+      lastSettledAt: new Date().toISOString(),
+    };
+  }
 
-    if (item.options?.signal?.aborted) {
-      item.settled = true;
-      item.resolve(makeCancelledSendResult(this.sessionId, item.id, 'caller_signal_aborted'));
-      return;
-    }
+  #buildInterruptedRecord(
+    current: PersistedSessionRecord,
+    transcriptCreated: boolean,
+    info: PersistedInterruptionInfo
+  ): PersistedSessionRecord {
+    return {
+      sessionId: current.sessionId,
+      projectId: current.projectId,
+      workspace: current.workspace,
+      projectDirKey: current.projectDirKey,
+      sessionDir: current.sessionDir,
+      sessionFile: current.sessionFile,
+      transcriptCreated,
+      status: 'interrupted',
+      createdAt: current.createdAt,
+      updatedAt: new Date().toISOString(),
+      ...(current.lastSettledAt !== undefined ? { lastSettledAt: current.lastSettledAt } : {}),
+      interruption: info,
+    };
+  }
 
-    const token = this.#instanceToken;
-    const runId = item.id;
+  #enterInterruptedInMemory(runId: string, reason: InterruptionReason): PersistedInterruptionInfo {
+    const info = buildInterruptionInfo({ reason, runId, unpairedToolCalls: [] });
+    const phase = this.#phase();
+    if (phase !== 'unloading' && phase !== 'unloaded') {
+      this.#state = { phase: 'interrupted', info };
+    }
+    this.#cancelQueuedItems('session_interrupted');
+    return info;
+  }
+
+  #createActiveHandle(
+    runId: string,
+    kind: 'prompt' | 'compact',
+    externalSignal: AbortSignal | undefined
+  ): { readonly handle: ActiveRunHandle; readonly cleanupSignal: () => void } {
     const abortController = new AbortController();
-    const callerSignal = item.options?.signal;
-    const onCallerAbort = (): void => {
+    const onExternalAbort = (): void => {
       abortController.abort();
     };
-    callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+    externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
 
-    let resolveDone!: () => void;
-    const done = new Promise<void>((resolve) => {
-      resolveDone = resolve;
-    });
-
-    const activeState: ActiveExecutionState = {
-      kind: 'prompt',
+    const handle: ActiveRunHandle = {
       runId,
-      instanceToken: token,
+      kind,
+      hostInstance: this.#hostSession,
       abortController,
-      done,
-      markCancelled: () => {
-        item.cancelled = true;
-        abortController.abort();
+      hostFinished: createDeferredSignal<void>(),
+      done: createDeferredSignal<void>(),
+    };
+    return {
+      handle,
+      cleanupSignal: () => {
+        externalSignal?.removeEventListener('abort', onExternalAbort);
       },
     };
-    this.#activeExecution = activeState;
+  }
 
+  #canDeliverEventsFor(active: ActiveRunHandle): boolean {
+    const phase = this.#phase();
+    return (
+      phase !== 'unloading' &&
+      phase !== 'unloaded' &&
+      this.#hostSession === active.hostInstance &&
+      !active.hostFinished.isSettled()
+    );
+  }
+
+  async #runManagedExecution<TResult extends { readonly settled: boolean }>(params: {
+    readonly active: ActiveRunHandle;
+    readonly cleanupSignal: () => void;
+    readonly isItemCancelled?: () => boolean;
+    readonly callerSignalAborted?: () => boolean;
+    readonly runOnHost: () => Promise<TResult>;
+    readonly onPreExecCancelled: (reason: QueueCancellationReason) => TResult;
+  }): Promise<TResult> {
+    const { active, cleanupSignal, runOnHost, onPreExecCancelled } = params;
     const { resolvedFile } = resolveAndVerifySessionPaths(this.#dataDir, this.#record);
 
-    let settleCallback: (() => void) | undefined;
     try {
-      // Record in-flight BEFORE starting any model/tool execution so crash recovery sees unsettled work.
-      await this.#updateRecord(token, (current) => ({
-        ...current,
-        status: 'in_flight',
-        activeRun: {
-          runId,
-          kind: 'prompt',
-          startedAt: new Date().toISOString(),
-        },
-        updatedAt: new Date().toISOString(),
-      }));
+      // 1. Pre-execution in_flight persistence: write failures here mean zero model/tool execution occurred.
+      try {
+        await this.#mutateRecord((current) => ({
+          ...current,
+          status: 'in_flight',
+          activeRun: {
+            runId: active.runId,
+            kind: active.kind,
+            startedAt: new Date().toISOString(),
+          },
+          updatedAt: new Date().toISOString(),
+        }));
+      } catch (preExecWriteError) {
+        active.hostFinished.resolve();
+        const phase = this.#phase();
+        if (phase === 'running' || phase === 'aborting') {
+          this.#state = { phase: 'idle' };
+        }
+        throw preExecWriteError;
+      }
 
-      // Re-check cancellation after awaiting index persistence: if aborted/unloaded before host.prompt()
-      // started, settle index cleanly back to idle and never call model/tools.
+      // 2. Re-check cancellation right after in_flight write before calling Host.
+      const phaseAfterWrite = this.#phase();
       if (
-        item.cancelled ||
-        item.epoch < this.#abortEpoch ||
-        abortController.signal.aborted ||
-        this.#unloading ||
-        this.#unloaded ||
+        params.isItemCancelled?.() ||
+        active.abortController.signal.aborted ||
+        phaseAfterWrite === 'aborting' ||
+        phaseAfterWrite === 'unloading' ||
+        phaseAfterWrite === 'unloaded' ||
         this.#isRuntimeClosed()
       ) {
+        active.hostFinished.resolve();
         const transcriptCreated = this.#record.transcriptCreated || existsSync(resolvedFile);
-        await this.#updateRecord(token, (current) => ({
-          sessionId: current.sessionId,
-          projectId: current.projectId,
-          workspace: current.workspace,
-          projectDirKey: current.projectDirKey,
-          sessionDir: current.sessionDir,
-          sessionFile: current.sessionFile,
-          transcriptCreated,
-          status: 'idle',
-          createdAt: current.createdAt,
-          updatedAt: new Date().toISOString(),
-          lastSettledAt: new Date().toISOString(),
-        }));
-        if (!item.settled) {
-          item.settled = true;
-          const reason: QueueCancellationReason = this.#isRuntimeClosed()
-            ? 'runtime_closed'
-            : this.#unloading || this.#unloaded
-              ? 'session_unloaded'
-              : item.options?.signal?.aborted && !this.#isAborting
-                ? 'caller_signal_aborted'
-                : 'session_aborted';
-          settleCallback = () =>
-            item.resolve(makeCancelledSendResult(this.sessionId, runId, reason));
+        try {
+          if (this.#phase() !== 'unloaded') {
+            await this.#mutateRecord((current) =>
+              this.#buildIdleRecord(current, transcriptCreated)
+            );
+          }
+          const phaseNow = this.#phase();
+          if (phaseNow === 'running' || phaseNow === 'aborting') {
+            this.#state = { phase: 'idle' };
+          }
+        } catch {
+          const info = this.#enterInterruptedInMemory(active.runId, 'unknown_state');
+          this.#record = this.#buildInterruptedRecord(this.#record, transcriptCreated, info);
         }
-        return;
+
+        const currentPhase = this.#phase();
+        const reason: QueueCancellationReason = this.#isRuntimeClosed()
+          ? 'runtime_closed'
+          : currentPhase === 'unloading' || currentPhase === 'unloaded'
+            ? 'session_unloaded'
+            : params.callerSignalAborted?.() && currentPhase !== 'aborting'
+              ? 'caller_signal_aborted'
+              : 'session_aborted';
+        return onPreExecCancelled(reason);
       }
 
-      const observer = item.options?.onEvent;
-      const runResult = await this.#hostSession.prompt(item.input, {
-        runId,
-        signal: abortController.signal,
-        ...(item.options?.transientContext !== undefined
-          ? { transientContext: item.options.transientContext }
-          : {}),
-        ...(observer
-          ? {
-              onEvent: (event: EngineEvent) => {
-                if (this.#unloaded || this.#abandonedByUnloadTimeout || item.settled) {
-                  return;
-                }
-                observer(event);
-              },
-            }
-          : {}),
-      });
+      // 3. Execute on Host and resolve `hostFinished` immediately when Host settles/throws.
+      let result: TResult | undefined;
+      let hostError: unknown;
+      let hasHostError = false;
+      try {
+        result = await runOnHost();
+      } catch (err) {
+        hasHostError = true;
+        hostError = err;
+      } finally {
+        active.hostFinished.resolve();
+      }
+
+      // If unload() timed out past disposeGracePeriodMs, do not touch disk or overwrite unloaded state.
+      if (this.#phase() === 'unloaded') {
+        if (hasHostError) {
+          throw hostError;
+        }
+        return result as TResult;
+      }
 
       const transcriptCreated = this.#record.transcriptCreated || existsSync(resolvedFile);
-      if (runResult.settled) {
-        await this.#updateRecord(token, (current) => ({
-          sessionId: current.sessionId,
-          projectId: current.projectId,
-          workspace: current.workspace,
-          projectDirKey: current.projectDirKey,
-          sessionDir: current.sessionDir,
-          sessionFile: current.sessionFile,
-          transcriptCreated,
-          status: 'idle',
-          createdAt: current.createdAt,
-          updatedAt: new Date().toISOString(),
-          lastSettledAt: new Date().toISOString(),
-        }));
-      } else {
-        await this.#updateRecord(token, (current) => ({
-          sessionId: current.sessionId,
-          projectId: current.projectId,
-          workspace: current.workspace,
-          projectDirKey: current.projectDirKey,
-          sessionDir: current.sessionDir,
-          sessionFile: current.sessionFile,
-          transcriptCreated,
-          status: 'interrupted',
-          createdAt: current.createdAt,
-          updatedAt: new Date().toISOString(),
-          ...(current.lastSettledAt !== undefined ? { lastSettledAt: current.lastSettledAt } : {}),
-          interruption: buildInterruptionInfo({
-            reason: 'unsettled_run',
-            runId,
-            unpairedToolCalls: [],
-          }),
-        }));
+
+      if (!hasHostError && result?.settled) {
+        try {
+          await this.#mutateRecord((current) => this.#buildIdleRecord(current, transcriptCreated));
+          const phaseNow = this.#phase();
+          if (phaseNow === 'running' || phaseNow === 'aborting') {
+            this.#state = { phase: 'idle' };
+          }
+          return result;
+        } catch (settlementWriteError) {
+          // Post-execution settlement failed while disk remains in_flight -> force blocking interrupted state.
+          const info = this.#enterInterruptedInMemory(active.runId, 'unknown_state');
+          this.#record = this.#buildInterruptedRecord(this.#record, transcriptCreated, info);
+          throw settlementWriteError;
+        }
       }
 
-      if (!item.settled) {
-        item.settled = true;
-        settleCallback = () =>
-          item.resolve({
-            ...runResult,
-            executed: true,
-          });
-      }
-    } catch (error) {
-      const transcriptCreated = this.#record.transcriptCreated || existsSync(resolvedFile);
-      await this.#updateRecord(token, (current) => ({
-        sessionId: current.sessionId,
-        projectId: current.projectId,
-        workspace: current.workspace,
-        projectDirKey: current.projectDirKey,
-        sessionDir: current.sessionDir,
-        sessionFile: current.sessionFile,
-        transcriptCreated,
-        status: 'interrupted',
-        createdAt: current.createdAt,
-        updatedAt: new Date().toISOString(),
-        ...(current.lastSettledAt !== undefined ? { lastSettledAt: current.lastSettledAt } : {}),
-        interruption: buildInterruptionInfo({
-          reason: 'unknown_state',
-          runId,
-          unpairedToolCalls: [],
-        }),
-      })).catch(() => undefined);
+      const info = this.#enterInterruptedInMemory(
+        active.runId,
+        hasHostError ? 'unknown_state' : 'unsettled_run'
+      );
+      this.#record = this.#buildInterruptedRecord(this.#record, transcriptCreated, info);
+      await this.#mutateRecord((current) =>
+        this.#buildInterruptedRecord(current, transcriptCreated, info)
+      ).catch(() => undefined);
 
-      if (!item.settled) {
-        item.settled = true;
-        settleCallback = () => item.reject(error);
+      if (hasHostError) {
+        throw hostError;
       }
+      return result as TResult;
     } finally {
-      callerSignal?.removeEventListener('abort', onCallerAbort);
-      if (this.#activeExecution === activeState) {
-        this.#activeExecution = undefined;
-      }
-      resolveDone();
-      settleCallback?.();
+      cleanupSignal();
+      active.hostFinished.resolve();
+      active.done.resolve();
     }
   }
 
-  async #drainQueue(): Promise<void> {
-    if (
-      this.#draining ||
-      this.#activeExecution !== undefined ||
-      this.#isAborting ||
-      this.#unloading ||
-      this.#unloaded
-    ) {
+  #scheduleNext(): void {
+    while (this.#phase() === 'idle' && this.#queue.length > 0) {
+      if (this.#isRuntimeClosed()) {
+        this.#cancelQueuedItems('runtime_closed');
+        return;
+      }
+      const next = this.#queue.shift();
+      if (!next) {
+        return;
+      }
+      next.cleanupAbortListener();
+      if (next.cancelled || next.settled) {
+        if (!next.settled) {
+          next.settled = true;
+          next.resolve(makeCancelledSendResult(this.sessionId, next.id, 'session_aborted'));
+        }
+        continue;
+      }
+      if (next.options?.signal?.aborted) {
+        next.settled = true;
+        next.resolve(makeCancelledSendResult(this.sessionId, next.id, 'caller_signal_aborted'));
+        continue;
+      }
+
+      const { handle, cleanupSignal } = this.#createActiveHandle(
+        next.id,
+        'prompt',
+        next.options?.signal
+      );
+      this.#state = { phase: 'running', active: handle };
+      void this.#executePromptItem(next, handle, cleanupSignal);
       return;
     }
+  }
 
-    this.#draining = true;
+  async #executePromptItem(
+    item: QueuedSendItem,
+    active: ActiveRunHandle,
+    cleanupSignal: () => void
+  ): Promise<void> {
+    let settleItem: (() => void) | undefined;
     try {
-      while (
-        !this.#unloading &&
-        !this.#unloaded &&
-        !this.#isRuntimeClosed() &&
-        !this.#isAborting &&
-        this.#activeExecution === undefined &&
-        this.#queue.length > 0
-      ) {
-        if (this.#record.status === 'interrupted') {
-          this.#cancelQueuedItems('session_interrupted');
-          break;
-        }
-        const nextItem = this.#queue[0];
-        if (!nextItem) {
-          break;
-        }
-        if (nextItem.cancelled || nextItem.epoch < this.#abortEpoch) {
-          this.#queue.shift();
-          nextItem.cleanupAbortListener();
-          if (!nextItem.settled) {
-            nextItem.settled = true;
-            nextItem.resolve(
-              makeCancelledSendResult(this.sessionId, nextItem.id, 'session_aborted')
-            );
-          }
-          continue;
-        }
-        this.#queue.shift();
-        nextItem.cleanupAbortListener();
-        await this.#executeQueuedItem(nextItem);
+      const observer = item.options?.onEvent;
+      let preExecCancelledResult: RuntimeSendResult | undefined;
+      const runResult = await this.#runManagedExecution<EngineRunResult>({
+        active,
+        cleanupSignal,
+        isItemCancelled: () => item.cancelled,
+        callerSignalAborted: () => item.options?.signal?.aborted === true,
+        runOnHost: () =>
+          active.hostInstance.prompt(item.input, {
+            runId: active.runId,
+            signal: active.abortController.signal,
+            ...(item.options?.transientContext !== undefined
+              ? { transientContext: item.options.transientContext }
+              : {}),
+            ...(observer
+              ? {
+                  onEvent: (event: EngineEvent) => {
+                    if (!item.settled && this.#canDeliverEventsFor(active)) {
+                      observer(event);
+                    }
+                  },
+                }
+              : {}),
+          }),
+        onPreExecCancelled: (reason) => {
+          preExecCancelledResult = makeCancelledSendResult(this.sessionId, active.runId, reason);
+          return {
+            sessionId: this.sessionId,
+            runId: active.runId,
+            outcome: 'aborted',
+            settled: true,
+            text: '',
+            streamedText: '',
+            toolCalls: [],
+            events: [],
+            durationMs: 0,
+          };
+        },
+      });
+
+      if (!item.settled) {
+        item.settled = true;
+        settleItem = () => item.resolve(preExecCancelledResult ?? { ...runResult, executed: true });
+      }
+    } catch (error) {
+      if (!item.settled) {
+        item.settled = true;
+        settleItem = () => item.reject(error);
       }
     } finally {
-      this.#draining = false;
-      if (
-        !this.#unloading &&
-        !this.#unloaded &&
-        !this.#isRuntimeClosed() &&
-        !this.#isAborting &&
-        this.#activeExecution === undefined &&
-        this.#queue.length > 0
-      ) {
-        void this.#drainQueue();
+      settleItem?.();
+      if (this.#phase() === 'idle' && this.#queue.length > 0) {
+        this.#scheduleNext();
       }
     }
   }
@@ -624,7 +611,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
       return Promise.reject(error);
     }
 
-    if (this.#record.status === 'interrupted') {
+    if (this.#phase() === 'interrupted') {
       return Promise.reject(
         new RuntimeError(
           'SESSION_INTERRUPTED',
@@ -650,12 +637,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
       );
     }
 
-    const currentlyBusy =
-      this.#activeExecution !== undefined ||
-      this.#isAborting ||
-      this.#queue.length > 0 ||
-      this.#draining;
-    if (currentlyBusy) {
+    if (this.isBusy) {
       if (busyPolicy === 'reject') {
         return Promise.reject(
           new RuntimeError(
@@ -679,7 +661,6 @@ export class RuntimeSessionImpl implements RuntimeSession {
         id: runId,
         input,
         options,
-        epoch: this.#abortEpoch,
         cancelled: false,
         settled: false,
         cleanupAbortListener: () => undefined,
@@ -710,21 +691,15 @@ export class RuntimeSessionImpl implements RuntimeSession {
       }
 
       this.#queue.push(item);
-      if (
-        !this.#draining &&
-        this.#activeExecution === undefined &&
-        !this.#isAborting &&
-        !this.#unloading &&
-        !this.#unloaded
-      ) {
-        void this.#drainQueue();
+      if (this.#phase() === 'idle') {
+        this.#scheduleNext();
       }
     });
   }
 
   async compact(options?: EngineCompactOptions): Promise<EngineCompactResult> {
     this.#assertUsableForMutation();
-    if (this.#record.status === 'interrupted') {
+    if (this.#phase() === 'interrupted') {
       throw new RuntimeError(
         'SESSION_INTERRUPTED',
         `RuntimeSession "${this.sessionId}" is in interrupted state; call resolveInterruption() before compacting.`
@@ -737,70 +712,38 @@ export class RuntimeSessionImpl implements RuntimeSession {
       );
     }
 
-    const token = this.#instanceToken;
     const runId = (options?.runId ?? randomUUID()).trim() || randomUUID();
-    const abortController = new AbortController();
-    const callerSignal = options?.signal;
-    const onCallerAbort = (): void => {
-      abortController.abort();
-    };
-    callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
-
-    let resolveDone!: () => void;
-    const done = new Promise<void>((resolve) => {
-      resolveDone = resolve;
-    });
-
-    let cancelled = false;
-    const activeState: ActiveExecutionState = {
-      kind: 'compact',
+    const { handle: active, cleanupSignal } = this.#createActiveHandle(
       runId,
-      instanceToken: token,
-      abortController,
-      done,
-      markCancelled: () => {
-        cancelled = true;
-        abortController.abort();
-      },
-    };
-    this.#activeExecution = activeState;
-
-    const { resolvedFile } = resolveAndVerifySessionPaths(this.#dataDir, this.#record);
+      'compact',
+      options?.signal
+    );
+    this.#state = { phase: 'running', active };
 
     try {
-      await this.#updateRecord(token, (current) => ({
-        ...current,
-        status: 'in_flight',
-        activeRun: {
-          runId,
-          kind: 'compact',
-          startedAt: new Date().toISOString(),
-        },
-        updatedAt: new Date().toISOString(),
-      }));
-
-      if (
-        cancelled ||
-        abortController.signal.aborted ||
-        this.#unloading ||
-        this.#unloaded ||
-        this.#isRuntimeClosed()
-      ) {
-        const transcriptCreated = this.#record.transcriptCreated || existsSync(resolvedFile);
-        await this.#updateRecord(token, (current) => ({
-          sessionId: current.sessionId,
-          projectId: current.projectId,
-          workspace: current.workspace,
-          projectDirKey: current.projectDirKey,
-          sessionDir: current.sessionDir,
-          sessionFile: current.sessionFile,
-          transcriptCreated,
-          status: 'idle',
-          createdAt: current.createdAt,
-          updatedAt: new Date().toISOString(),
-          lastSettledAt: new Date().toISOString(),
-        }));
-        return {
+      const observer = options?.onEvent;
+      return await this.#runManagedExecution<EngineCompactResult>({
+        active,
+        cleanupSignal,
+        callerSignalAborted: () => options?.signal?.aborted === true,
+        runOnHost: () =>
+          active.hostInstance.compact({
+            runId,
+            signal: active.abortController.signal,
+            ...(options?.customInstructions !== undefined
+              ? { customInstructions: options.customInstructions }
+              : {}),
+            ...(observer
+              ? {
+                  onEvent: (event: EngineEvent) => {
+                    if (this.#canDeliverEventsFor(active)) {
+                      observer(event);
+                    }
+                  },
+                }
+              : {}),
+          }),
+        onPreExecCancelled: () => ({
           sessionId: this.sessionId,
           runId,
           reason: 'manual',
@@ -809,123 +752,56 @@ export class RuntimeSessionImpl implements RuntimeSession {
           compacted: false,
           events: [],
           durationMs: 0,
-        };
-      }
-
-      const observer = options?.onEvent;
-      const result = await this.#hostSession.compact({
-        runId,
-        signal: abortController.signal,
-        ...(options?.customInstructions !== undefined
-          ? { customInstructions: options.customInstructions }
-          : {}),
-        ...(observer
-          ? {
-              onEvent: (event: EngineEvent) => {
-                if (this.#unloaded || this.#abandonedByUnloadTimeout) {
-                  return;
-                }
-                observer(event);
-              },
-            }
-          : {}),
+        }),
       });
-
-      const transcriptCreated = this.#record.transcriptCreated || existsSync(resolvedFile);
-      await this.#updateRecord(token, (current) => ({
-        sessionId: current.sessionId,
-        projectId: current.projectId,
-        workspace: current.workspace,
-        projectDirKey: current.projectDirKey,
-        sessionDir: current.sessionDir,
-        sessionFile: current.sessionFile,
-        transcriptCreated,
-        status: result.settled ? 'idle' : 'interrupted',
-        createdAt: current.createdAt,
-        updatedAt: new Date().toISOString(),
-        ...(result.settled
-          ? { lastSettledAt: new Date().toISOString() }
-          : {
-              ...(current.lastSettledAt !== undefined
-                ? { lastSettledAt: current.lastSettledAt }
-                : {}),
-              interruption: buildInterruptionInfo({
-                reason: 'unsettled_run',
-                runId,
-                unpairedToolCalls: [],
-              }),
-            }),
-      }));
-
-      return result;
     } finally {
-      callerSignal?.removeEventListener('abort', onCallerAbort);
-      if (this.#activeExecution === activeState) {
-        this.#activeExecution = undefined;
-      }
-      resolveDone();
-      if (
-        !this.#unloading &&
-        !this.#unloaded &&
-        !this.#isRuntimeClosed() &&
-        !this.#isAborting &&
-        this.#queue.length > 0
-      ) {
-        void this.#drainQueue();
+      if (this.#phase() === 'idle' && this.#queue.length > 0) {
+        this.#scheduleNext();
       }
     }
   }
 
   async abort(): Promise<RuntimeAbortResult> {
-    if (this.#unloaded || this.#unloading) {
+    const state = this.#state;
+    if (state.phase === 'unloading' || state.phase === 'unloaded') {
       return { clearedQueueCount: 0, abortedActiveRun: false };
     }
 
-    // Atomically block further dequeueing, bump epoch, and clear all currently waiting queued items.
-    this.#isAborting = true;
-    this.#abortEpoch += 1;
     const clearedQueueCount = this.#cancelQueuedItems('session_aborted');
 
-    const pendingActive = this.#activeExecution;
-    const abortedActiveRun = pendingActive !== undefined;
-    if (pendingActive) {
-      pendingActive.markCancelled();
+    if (state.phase === 'idle' || state.phase === 'interrupted') {
+      return { clearedQueueCount, abortedActiveRun: false };
     }
 
-    try {
-      await this.#hostSession.abort();
-      if (pendingActive) {
-        await pendingActive.done.catch(() => undefined);
-      }
-    } finally {
-      this.#isAborting = false;
+    const active = state.active;
+    if (state.phase === 'running') {
+      this.#state = { phase: 'aborting', active };
+    }
+    active.abortController.abort();
+
+    await this.#hostSession.abort();
+    await active.done.promise.catch(() => undefined);
+
+    if (this.#phase() === 'idle' && this.#queue.length > 0) {
+      this.#scheduleNext();
     }
 
-    if (
-      !this.#unloading &&
-      !this.#unloaded &&
-      !this.#isRuntimeClosed() &&
-      this.#queue.length > 0 &&
-      this.#record.status !== 'interrupted'
-    ) {
-      void this.#drainQueue();
-    }
-
-    return { clearedQueueCount, abortedActiveRun };
+    return { clearedQueueCount, abortedActiveRun: true };
   }
 
   async resolveInterruption(options: ResolveInterruptionOptions): Promise<PersistedSessionSummary> {
     this.#assertUsableForMutation();
-    if (this.isBusy) {
+    const phase = this.#phase();
+    if (phase === 'running' || phase === 'aborting' || this.#queue.length > 0) {
       throw new RuntimeError(
         'SESSION_BUSY',
         `Cannot resolve interruption while session "${this.sessionId}" is busy.`
       );
     }
-    if (this.#record.status !== 'interrupted') {
+    if (this.#state.phase !== 'interrupted') {
       throw new RuntimeError(
         'INVALID_CONFIG',
-        `RuntimeSession "${this.sessionId}" is not in interrupted state (current status: "${this.#record.status}").`
+        `RuntimeSession "${this.sessionId}" is not in interrupted state (current status: "${this.status}").`
       );
     }
 
@@ -941,7 +817,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
       );
     }
 
-    const unpairedCount = this.#record.interruption?.unpairedToolCalls.length ?? 0;
+    const unpairedCount = this.#state.info.unpairedToolCalls.length;
     if (strategy === 'acknowledge' && unpairedCount > 0) {
       throw new RuntimeError(
         'SESSION_INTERRUPTED',
@@ -966,111 +842,89 @@ export class RuntimeSessionImpl implements RuntimeSession {
         mapEnginePersistenceError(error);
       }
 
-      // Reload the underlying host session cleanly so in-memory messages stay synchronized with JSONL.
       await this.#hostSession.dispose();
-      this.#instanceToken += 1;
-      const persistence: EngineSessionPersistenceConfig = {
-        mode: 'open',
-        sessionDir: resolvedDir,
-        sessionFile: resolvedFile,
-        expectedSessionId: this.sessionId,
-      };
       this.#hostSession = await createHostForRuntime({
         sessionId: this.sessionId,
         options: this.#hostOptions,
-        persistence,
+        persistence: {
+          mode: 'open',
+          sessionDir: resolvedDir,
+          sessionFile: resolvedFile,
+          expectedSessionId: this.sessionId,
+        },
       });
     }
 
     const transcriptCreated = this.#record.transcriptCreated || existsSync(resolvedFile);
-    const updated = await this.#updateRecord(this.#instanceToken, (current) => ({
-      sessionId: current.sessionId,
-      projectId: current.projectId,
-      workspace: current.workspace,
-      projectDirKey: current.projectDirKey,
-      sessionDir: current.sessionDir,
-      sessionFile: current.sessionFile,
-      transcriptCreated,
-      status: 'idle',
-      createdAt: current.createdAt,
-      updatedAt: new Date().toISOString(),
-      lastSettledAt: new Date().toISOString(),
-    }));
+    const updated = await this.#mutateRecord((current) =>
+      this.#buildIdleRecord(current, transcriptCreated)
+    );
+    this.#state = { phase: 'idle' };
 
-    return toSessionSummary(updated ?? this.#record, true);
+    return toSessionSummary(updated, true);
   }
 
   unload(internalOptions?: { readonly fromRuntimeClose?: boolean }): Promise<HostDisposeResult> {
-    if (this.#unloadPromise) {
-      return this.#unloadPromise;
+    if (this.#state.phase === 'unloading') {
+      return this.#state.promise;
+    }
+    if (this.#state.phase === 'unloaded') {
+      return Promise.resolve({ cleanupErrors: [] });
     }
 
-    this.#unloading = true;
+    const activeBeforeUnload =
+      this.#state.phase === 'running' || this.#state.phase === 'aborting'
+        ? this.#state.active
+        : undefined;
+    const interruptedBeforeUnload =
+      this.#state.phase === 'interrupted' ? this.#state.info : undefined;
+
     const cancelReason: QueueCancellationReason = internalOptions?.fromRuntimeClose
       ? 'runtime_closed'
       : 'session_unloaded';
-    this.#abortEpoch += 1;
     this.#cancelQueuedItems(cancelReason);
 
-    const pendingActive = this.#activeExecution;
-    if (pendingActive) {
-      pendingActive.markCancelled();
+    if (activeBeforeUnload) {
+      activeBeforeUnload.abortController.abort();
     }
 
-    this.#unloadPromise = (async (): Promise<HostDisposeResult> => {
+    const promise = (async (): Promise<HostDisposeResult> => {
       const disposeResult = await this.#hostSession.dispose();
 
-      // If the active run settled cleanly within disposeGracePeriodMs, wait a microtask for its
-      // index settlement; otherwise mark abandoned & interrupted so late hung tools cannot reset to idle.
-      if (pendingActive) {
-        let settledBeforeUnload = false;
-        await Promise.race([
-          pendingActive.done.then(() => {
-            settledBeforeUnload = true;
-          }),
-          Promise.resolve().then(() => undefined),
-        ]);
-
-        if (!settledBeforeUnload) {
-          this.#abandonedByUnloadTimeout = true;
+      if (activeBeforeUnload) {
+        if (activeBeforeUnload.hostFinished.isSettled()) {
+          // Host execution finished within grace period; wait for deterministic index settlement.
+          await activeBeforeUnload.done.promise.catch(() => undefined);
+        } else {
+          // Non-cooperative tool hung past disposeGracePeriodMs: transition unloaded first so late
+          // wakeups cannot reset disk to idle, then persist interrupted best-effort.
+          this.#state = { phase: 'unloaded' };
           const { resolvedFile } = resolveAndVerifySessionPaths(this.#dataDir, this.#record);
           const transcriptCreated = this.#record.transcriptCreated || existsSync(resolvedFile);
-          await this.#indexStore
-            .mutate((draft) => {
-              const current = draft.sessions[this.sessionId];
-              if (!current) {
-                return;
-              }
-              draft.sessions[this.sessionId] = {
-                sessionId: current.sessionId,
-                projectId: current.projectId,
-                workspace: current.workspace,
-                projectDirKey: current.projectDirKey,
-                sessionDir: current.sessionDir,
-                sessionFile: current.sessionFile,
-                transcriptCreated,
-                status: 'interrupted',
-                createdAt: current.createdAt,
-                updatedAt: new Date().toISOString(),
-                ...(current.lastSettledAt !== undefined
-                  ? { lastSettledAt: current.lastSettledAt }
-                  : {}),
-                interruption: buildInterruptionInfo({
-                  reason: 'unsettled_run',
-                  runId: pendingActive.runId,
-                  unpairedToolCalls: [],
-                }),
-              };
-            })
-            .catch(() => undefined);
+          const info = buildInterruptionInfo({
+            reason: 'unsettled_run',
+            runId: activeBeforeUnload.runId,
+            unpairedToolCalls: [],
+          });
+          await this.#mutateRecord((current) =>
+            this.#buildInterruptedRecord(current, transcriptCreated, info)
+          ).catch(() => undefined);
         }
+      } else if (interruptedBeforeUnload) {
+        const { resolvedFile } = resolveAndVerifySessionPaths(this.#dataDir, this.#record);
+        const transcriptCreated = this.#record.transcriptCreated || existsSync(resolvedFile);
+        await this.#mutateRecord((current) =>
+          this.#buildInterruptedRecord(current, transcriptCreated, interruptedBeforeUnload)
+        ).catch(() => undefined);
       }
 
-      this.#unloaded = true;
+      this.#state = { phase: 'unloaded' };
       this.#onUnloaded();
       return disposeResult;
     })();
 
-    return this.#unloadPromise;
+    this.#state = { phase: 'unloading', promise };
+    this.#onUnloading(promise);
+    return promise;
   }
 }

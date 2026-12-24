@@ -1,0 +1,125 @@
+import type { ExecutionHostSession, HostDisposeResult } from '@mini-butty/engine';
+import { RuntimeError } from './errors.js';
+import type {
+  PersistedInterruptionInfo,
+  QueueCancellationReason,
+  RuntimeSendOptions,
+  RuntimeSendResult,
+  SessionBusyPolicy,
+  SessionQueueConfig,
+} from './types.js';
+
+const DEFAULT_MAX_QUEUE_SIZE = 32;
+
+export interface DeferredSignal<T = void> {
+  readonly promise: Promise<T>;
+  readonly resolve: (value: T | PromiseLike<T>) => void;
+  readonly reject: (reason?: unknown) => void;
+  isSettled(): boolean;
+}
+
+export function createDeferredSignal<T = void>(): DeferredSignal<T> {
+  let settled = false;
+  let resolveFn!: (value: T | PromiseLike<T>) => void;
+  let rejectFn!: (reason?: unknown) => void;
+  const promise = new Promise<T>((resolve, reject) => {
+    resolveFn = (value) => {
+      if (!settled) {
+        settled = true;
+        resolve(value);
+      }
+    };
+    rejectFn = (reason) => {
+      if (!settled) {
+        settled = true;
+        reject(reason);
+      }
+    };
+  });
+
+  return {
+    promise,
+    resolve: resolveFn,
+    reject: rejectFn,
+    isSettled(): boolean {
+      return settled;
+    },
+  };
+}
+
+export interface ActiveRunHandle {
+  readonly runId: string;
+  readonly kind: 'prompt' | 'compact';
+  readonly hostInstance: ExecutionHostSession;
+  readonly abortController: AbortController;
+  /** Resolved as soon as host prompt/compact finishes (or pre-exec cancels), before index settlement write. */
+  readonly hostFinished: DeferredSignal<void>;
+  /** Resolved once both execution and index settlement complete. */
+  readonly done: DeferredSignal<void>;
+}
+
+export type SessionLifecycleState =
+  | { readonly phase: 'idle' }
+  | { readonly phase: 'running'; readonly active: ActiveRunHandle }
+  | { readonly phase: 'aborting'; readonly active: ActiveRunHandle }
+  | { readonly phase: 'interrupted'; readonly info: PersistedInterruptionInfo }
+  | { readonly phase: 'unloading'; readonly promise: Promise<HostDisposeResult> }
+  | { readonly phase: 'unloaded' };
+
+export interface QueuedSendItem {
+  readonly id: string;
+  readonly input: string;
+  readonly options: RuntimeSendOptions | undefined;
+  cancelled: boolean;
+  settled: boolean;
+  cleanupAbortListener: () => void;
+  resolve: (result: RuntimeSendResult) => void;
+  reject: (error: unknown) => void;
+}
+
+export interface ResolvedQueueConfig {
+  readonly busyPolicy: SessionBusyPolicy;
+  readonly maxQueueSize: number;
+}
+
+export function resolveQueueConfig(
+  sessionQueue?: SessionQueueConfig,
+  defaultQueue?: SessionQueueConfig
+): ResolvedQueueConfig {
+  const busyPolicy = sessionQueue?.busyPolicy ?? defaultQueue?.busyPolicy ?? 'queue';
+  if (busyPolicy !== 'queue' && busyPolicy !== 'reject') {
+    throw new RuntimeError(
+      'INVALID_CONFIG',
+      `Invalid queue.busyPolicy "${String(busyPolicy)}": expected "queue" or "reject".`
+    );
+  }
+  const maxQueueSize =
+    sessionQueue?.maxQueueSize ?? defaultQueue?.maxQueueSize ?? DEFAULT_MAX_QUEUE_SIZE;
+  if (!Number.isSafeInteger(maxQueueSize) || maxQueueSize < 1) {
+    throw new RuntimeError(
+      'INVALID_CONFIG',
+      `Invalid queue.maxQueueSize "${String(maxQueueSize)}": expected a positive safe integer.`
+    );
+  }
+  return { busyPolicy, maxQueueSize };
+}
+
+export function makeCancelledSendResult(
+  sessionId: string,
+  runId: string,
+  cancellationReason: QueueCancellationReason
+): RuntimeSendResult {
+  return {
+    sessionId,
+    runId,
+    executed: false,
+    outcome: 'aborted',
+    settled: true,
+    cancellationReason,
+    text: '',
+    streamedText: '',
+    toolCalls: [],
+    events: [],
+    durationMs: 0,
+  };
+}

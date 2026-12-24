@@ -11,7 +11,8 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "verify:runtime-soak": "node --expose-gc --import tsx src/scripts/verify-runtime-soak.ts"
   },
   "dependencies": {
     "@mini-butty/engine": "workspace:*"

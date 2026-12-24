@@ -32,5 +32,11 @@
 
 4. **重开核权与崩溃中断对账（严禁自动重放）**
    - 每次 `openSession()` 均依据可信 `project.projectId`、`project.workspace` 与调用方当前传入的最新 `tools`/`policy` 重建 Execution Host（无授权默认拒绝，绝不从历史恢复权限）。
-   - 执行前先在 `index.json` 记录 `in_flight` 在途状态；异常重启后若存在未结算 `in_flight` 状态或 JSONL 存在无结果的 `toolCall`，`getSession()` / `reconcileSession()` / `openSession()` 均不发送任何模型或工具请求，只标记为 `status: 'interrupted'` 并附带可能存在未知副作用的明确提醒，**严禁自动重跑工具**。
+   - 执行前先在 `index.json` 记录 `in_flight` 在途状态；若执行后索引结算写失败，实例会立即在内存进入阻断的 `interrupted` 状态并清空待发队列，杜绝未处理前的 `send()`/`compact()`/`unload()`/`close()` 洗白为 `idle`。
+   - 异常重启后若存在未结算 `in_flight` 状态或有效投影分支（通过 Pi 官方 `buildSessionProjection` 计入 `context_edit` 豁免）仍存在无结果 `toolCall`，`getSession()` / `reconcileSession()` / `openSession()` 均不发送任何模型或工具请求，只标记为 `status: 'interrupted'` 并附带可能存在未知副作用的明确提醒，**严禁自动重跑工具**。
    - 处于 `interrupted` 状态的会话会阻塞 `send()` 与 `compact()`，需调用方显式调用 `resolveInterruption({ strategy })`（`'acknowledge'` | `'close-unpaired-tool-calls'` | `'discard-unsettled-turn'`）后方可继续。
+
+5. **状态机与实例所有权收敛（阶段 3.1.1）**
+   - `SessionRegistry`（`src/registry.ts`）在首个 `await` 前按 `sessionId` 同步占坑（`opening` / `loaded` / `unloading`）与 token 校验，杜绝并发 `openSession()` 双实例与旧卸载误删新实例。
+   - `RuntimeSessionImpl`（`src/sessionInstance.ts`）通过单一判别联合 `SessionLifecycleState`（`idle` / `running` / `aborting` / `interrupted` / `unloading` / `unloaded`，`src/lifecycle.ts`）裁决全部生命周期；`unload()` 依据显式 `hostFinished` / `done` 信号区分已完成待写盘与真正超出 `disposeGracePeriodMs` 的不合作工具。
+   - 专项验证命令：`pnpm verify:runtime-soak`（独立离线长跑，与 Engine `verify:soak` 分离，按发送时记录预期并在结算时核对）。
