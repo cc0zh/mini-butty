@@ -3,6 +3,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  computeTurnInputCacheStats,
+  formatInputCacheHitRate,
+  summarizeRunInputCacheStats,
+} from './inputCache.js';
 import { loadMagpieConfigFromEnv } from './magpie.js';
 import { runLiveVerification } from './scripts/verify-live.js';
 import { createEngineSession } from './session.js';
@@ -1973,5 +1978,549 @@ describe('Stage 1.2 session stability regressions', () => {
     const message = caughtError instanceof Error ? caughtError.message : String(caughtError);
     expect(message).toMatch(/missing-model-id/);
     expect(message).not.toContain('secret-must-not-leak-missing-model');
+  });
+
+  it('InputCache helpers: computes exact input denominator (no output, no double-count of cached_tokens or cacheWrite1h), distinguishes explicit 0 vs missing vs unknown vs zero-input, and weights multi-turn runs by totals', () => {
+    const emptyCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+
+    // 1. Anthropic-style cacheWrite1h is a subset of cacheWrite -> MUST NOT double-count, output MUST be excluded.
+    const anthropicTurn = computeTurnInputCacheStats({
+      usage: {
+        input: 100,
+        output: 400,
+        cacheRead: 400,
+        cacheWrite: 500,
+        cacheWrite1h: 200,
+        totalTokens: 1400,
+        cost: emptyCost,
+      },
+    });
+    expect(anthropicTurn).toMatchObject({
+      status: 'measured',
+      cacheReadTokens: 400,
+      totalInputTokens: 1000, // 100 + 400 + 500 (excludes output 400 & cacheWrite1h subset 200)
+      hitRate: 0.4,
+      cacheReadReported: true,
+    });
+    expect(formatInputCacheHitRate(anthropicTurn)).toBe('40.0% (400/1000)');
+
+    // 2. Explicit 0 with cacheReadReported=true -> 0% measured.
+    const explicitZero = computeTurnInputCacheStats({
+      usage: {
+        input: 250,
+        output: 80,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 330,
+        cost: emptyCost,
+      },
+      cacheReadReported: true,
+    });
+    expect(explicitZero).toMatchObject({
+      status: 'measured',
+      cacheReadTokens: 0,
+      totalInputTokens: 250,
+      hitRate: 0,
+    });
+    expect(formatInputCacheHitRate(explicitZero)).toBe('0.0% (0/250)');
+
+    // 3. cacheRead=0 WITHOUT raw field presence confirmation -> 'unknown' (never falsely 0%).
+    const unknownTurn = computeTurnInputCacheStats({
+      usage: {
+        input: 250,
+        output: 80,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 330,
+        cost: emptyCost,
+      },
+    });
+    expect(unknownTurn.status).toBe('unknown');
+    expect(unknownTurn.hitRate).toBeUndefined();
+    expect(formatInputCacheHitRate(unknownTurn)).toBe('unknown');
+
+    // 4. cacheReadReported=false -> 'missing' (never falsely 0%).
+    const missingFieldTurn = computeTurnInputCacheStats({
+      usage: {
+        input: 250,
+        output: 80,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 330,
+        cost: emptyCost,
+      },
+      cacheReadReported: false,
+    });
+    expect(missingFieldTurn.status).toBe('missing');
+    expect(missingFieldTurn.hitRate).toBeUndefined();
+
+    // 5. Zero input denominator -> 'zero_input' (never divides by zero or reports 0%).
+    const zeroInputTurn = computeTurnInputCacheStats({
+      usage: {
+        input: 0,
+        output: 20,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 20,
+        cost: emptyCost,
+      },
+      cacheReadReported: true,
+    });
+    expect(zeroInputTurn.status).toBe('zero_input');
+    expect(zeroInputTurn.hitRate).toBeUndefined();
+    expect(formatInputCacheHitRate(zeroInputTurn)).toBe('n/a (0 input tokens)');
+
+    // 6. Full hit (100%).
+    const fullHitTurn = computeTurnInputCacheStats({
+      usage: {
+        input: 0,
+        output: 10,
+        cacheRead: 900,
+        cacheWrite: 0,
+        totalTokens: 910,
+        cost: emptyCost,
+      },
+      cacheReadReported: true,
+    });
+    expect(fullHitTurn).toMatchObject({
+      status: 'measured',
+      cacheReadTokens: 900,
+      totalInputTokens: 900,
+      hitRate: 1,
+    });
+
+    // 7. Total-weighted multi-turn aggregation (0/100 + 900/900 = 900/1000 = 0.9, NOT 0.5 average!).
+    const weightedRun = summarizeRunInputCacheStats([
+      computeTurnInputCacheStats({
+        usage: {
+          input: 100,
+          output: 10,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 110,
+          cost: emptyCost,
+        },
+        cacheReadReported: true,
+      }),
+      fullHitTurn,
+    ]);
+    expect(weightedRun).toMatchObject({
+      status: 'measured',
+      complete: true,
+      totalTurns: 2,
+      measuredTurns: 2,
+      missingTurns: 0,
+      cacheReadTokens: 900,
+      totalInputTokens: 1000,
+      hitRate: 0.9,
+    });
+
+    // 8. Mixed measured + missing turns -> explicitly 'partial' (complete: false, hitRate: undefined).
+    const partialRun = summarizeRunInputCacheStats([anthropicTurn, missingFieldTurn]);
+    expect(partialRun).toMatchObject({
+      status: 'partial',
+      complete: false,
+      totalTurns: 2,
+      measuredTurns: 1,
+      missingTurns: 1,
+      cacheReadTokens: 400,
+      totalInputTokens: 1000,
+      unmeasuredInputTokens: 250,
+      measuredOnlyHitRate: 0.4,
+    });
+    expect(partialRun.hitRate).toBeUndefined();
+    expect(formatInputCacheHitRate(partialRun)).toContain('incomplete (1/2 turns measured)');
+  });
+
+  it('InputCache dual-protocol SDK E2E: observes explicit 0, full hit, partial+cache_write, DeepSeek/Kimi fields, missing, zero denominator, multi-turn weighting, mixed incomplete, verify:live stats, and cross-session isolation', async () => {
+    for (const api of ['openai-completions', 'openai-responses'] as const) {
+      const server = await startMockMagpieServer(async (ctx) => {
+        const sid = ctx.request.sessionHeader ?? '';
+        const isResponses = api === 'openai-responses';
+        const hasToolResult = isResponses
+          ? (ctx.request.body.input ?? []).some((item) => item.type === 'function_call_output')
+          : (ctx.request.body.messages ?? []).some((msg) => msg.role === 'tool');
+        const userText = isResponses
+          ? (() => {
+              const items = ctx.request.body.input ?? [];
+              for (let i = items.length - 1; i >= 0; i -= 1) {
+                if (items[i]?.role === 'user') {
+                  const content = items[i]?.content;
+                  return Array.isArray(content)
+                    ? content
+                        .map((p) =>
+                          typeof p === 'object' && p && 'text' in p ? String(p.text) : ''
+                        )
+                        .join('')
+                    : String(content ?? '');
+                }
+              }
+              return '';
+            })()
+          : getLastUserText(ctx.request.body.messages ?? []);
+
+        const reply = async (
+          text: string,
+          usage?: Parameters<typeof ctx.sendTextChunks>[1] extends infer O
+            ? O extends { readonly usage?: infer U }
+              ? U
+              : never
+            : never
+        ) => {
+          if (isResponses) {
+            await ctx.sendResponsesTextChunks([text], usage ? { usage } : undefined);
+          } else {
+            await ctx.sendTextChunks([text], usage ? { usage } : undefined);
+          }
+        };
+        const callTool = async (
+          id: string,
+          usage?: Parameters<typeof ctx.sendToolCall>[0]['usage']
+        ) => {
+          if (isResponses) {
+            await ctx.sendResponsesToolCall({
+              callId: id,
+              name: CATALOG_LOOKUP_TOOL_NAME,
+              argumentsJson: '{"id":"MB-001"}',
+              ...(usage ? { usage } : {}),
+            });
+          } else {
+            await ctx.sendToolCall({
+              id,
+              name: CATALOG_LOOKUP_TOOL_NAME,
+              argumentsJson: '{"id":"MB-001"}',
+              ...(usage ? { usage } : {}),
+            });
+          }
+        };
+
+        if (userText === 'EXPLICIT_ZERO') {
+          await reply('zero', {
+            prompt_tokens: 200,
+            completion_tokens: 50,
+            total_tokens: 250,
+            cached_tokens: 0,
+          });
+          return;
+        }
+        if (userText === 'FULL_HIT') {
+          await reply('full', {
+            prompt_tokens: 300,
+            completion_tokens: 40,
+            total_tokens: 340,
+            cached_tokens: 300,
+          });
+          return;
+        }
+        if (userText === 'PARTIAL_WITH_WRITE') {
+          await reply('write', {
+            prompt_tokens: 1000,
+            completion_tokens: 200,
+            total_tokens: 1200,
+            cached_tokens: 300,
+            cache_write_tokens: 200,
+          });
+          return;
+        }
+        if (userText === 'OMITTED_CACHE_FIELD') {
+          await reply('omitted', {
+            prompt_tokens: 200,
+            completion_tokens: 40,
+            total_tokens: 240,
+          });
+          return;
+        }
+        if (userText === 'ZERO_DENOMINATOR') {
+          await reply('zero-denom', {
+            prompt_tokens: 0,
+            completion_tokens: 10,
+            total_tokens: 10,
+            cached_tokens: 0,
+          });
+          return;
+        }
+        if (userText === 'DEEPSEEK_ZERO') {
+          await reply('ds-zero', {
+            prompt_tokens: 120,
+            completion_tokens: 20,
+            total_tokens: 140,
+            prompt_cache_hit_tokens: 0,
+          });
+          return;
+        }
+        if (userText === 'DEEPSEEK_HIT') {
+          await reply('ds-hit', {
+            prompt_tokens: 200,
+            completion_tokens: 20,
+            total_tokens: 220,
+            prompt_cache_hit_tokens: 150,
+          });
+          return;
+        }
+        if (userText === 'KIMI_TOP_LEVEL_HIT') {
+          await reply('kimi-hit', {
+            prompt_tokens: 100,
+            completion_tokens: 15,
+            total_tokens: 115,
+            top_level_cached_tokens: 80,
+          });
+          return;
+        }
+        if (userText === 'MULTI_WEIGHTED') {
+          if (!hasToolResult) {
+            await callTool(`call_w_${api}`, {
+              prompt_tokens: 100,
+              completion_tokens: 20,
+              total_tokens: 120,
+              cached_tokens: 0,
+            });
+            return;
+          }
+          await reply('weighted-ok', {
+            prompt_tokens: 900,
+            completion_tokens: 30,
+            total_tokens: 930,
+            cached_tokens: 900,
+          });
+          return;
+        }
+        if (userText === 'MIXED_INCOMPLETE') {
+          if (!hasToolResult) {
+            await callTool(`call_m_${api}`, {
+              prompt_tokens: 200,
+              completion_tokens: 15,
+              total_tokens: 215,
+              cached_tokens: 100,
+            });
+            return;
+          }
+          await reply('mixed-ok', {
+            prompt_tokens: 400,
+            completion_tokens: 25,
+            total_tokens: 425,
+          });
+          return;
+        }
+        if (sid.startsWith('iso-A-')) {
+          await reply('isoA', {
+            prompt_tokens: 500,
+            completion_tokens: 10,
+            total_tokens: 510,
+            cached_tokens: 400,
+          });
+          return;
+        }
+        if (sid.startsWith('iso-B-')) {
+          await reply('isoB', {
+            prompt_tokens: 500,
+            completion_tokens: 10,
+            total_tokens: 510,
+          });
+          return;
+        }
+        if (userText.includes('lookup_catalog_entry')) {
+          if (!hasToolResult) {
+            await callTool(`call_live_cache_${api}`, {
+              prompt_tokens: 100,
+              completion_tokens: 10,
+              total_tokens: 110,
+              cached_tokens: 0,
+            });
+            return;
+          }
+          await reply('MB-001 标题为无界面执行内核', {
+            prompt_tokens: 300,
+            completion_tokens: 20,
+            total_tokens: 320,
+            cached_tokens: 240,
+          });
+          return;
+        }
+        await reply('联调正常', {
+          prompt_tokens: 80,
+          completion_tokens: 8,
+          total_tokens: 88,
+          cached_tokens: 0,
+        });
+      });
+      servers.push(server);
+
+      const session = await createEngineSession({
+        sessionId: `cache-obs-${api}`,
+        customTools: [createCatalogLookupTool()],
+        magpie: { api, baseUrl: server.baseUrl, modelId: 'm-cache', apiKey: 'k-cache' },
+      });
+
+      try {
+        // Explicit 0 -> measured 0%
+        const rZero = await session.prompt('EXPLICIT_ZERO');
+        expect(rZero.inputCache).toMatchObject({
+          status: 'measured',
+          complete: true,
+          cacheReadTokens: 0,
+          totalInputTokens: 200,
+          hitRate: 0,
+        });
+
+        // Full hit -> measured 100%
+        const rFull = await session.prompt('FULL_HIT');
+        expect(rFull.inputCache).toMatchObject({
+          status: 'measured',
+          complete: true,
+          cacheReadTokens: 300,
+          totalInputTokens: 300,
+          hitRate: 1,
+        });
+
+        // Partial + cache_write_tokens -> denominator 1000 (not 1300, not 1500, excludes output 200)
+        const rWrite = await session.prompt('PARTIAL_WITH_WRITE');
+        expect(rWrite.inputCache).toMatchObject({
+          status: 'measured',
+          complete: true,
+          cacheReadTokens: 300,
+          totalInputTokens: 1000,
+          hitRate: 0.3,
+        });
+
+        // Omitted cache field -> missing (NOT 0%)
+        const rOmit = await session.prompt('OMITTED_CACHE_FIELD');
+        expect(rOmit.inputCache?.status).toBe('missing');
+        expect(rOmit.inputCache?.complete).toBe(false);
+        expect(rOmit.inputCache?.hitRate).toBeUndefined();
+
+        // Zero denominator -> zero_input (NOT 0%)
+        const rZeroDenom = await session.prompt('ZERO_DENOMINATOR');
+        expect(rZeroDenom.inputCache?.status).toBe('zero_input');
+        expect(rZeroDenom.inputCache?.hitRate).toBeUndefined();
+
+        if (api === 'openai-completions') {
+          const rDs0 = await session.prompt('DEEPSEEK_ZERO');
+          expect(rDs0.inputCache).toMatchObject({
+            status: 'measured',
+            cacheReadTokens: 0,
+            totalInputTokens: 120,
+            hitRate: 0,
+          });
+          const rDsHit = await session.prompt('DEEPSEEK_HIT');
+          expect(rDsHit.inputCache).toMatchObject({
+            status: 'measured',
+            cacheReadTokens: 150,
+            totalInputTokens: 200,
+            hitRate: 0.75,
+          });
+          const rKimi = await session.prompt('KIMI_TOP_LEVEL_HIT');
+          expect(rKimi.inputCache).toMatchObject({
+            status: 'measured',
+            cacheReadTokens: 80,
+            totalInputTokens: 100,
+            hitRate: 0.8,
+          });
+        }
+      } finally {
+        session.dispose();
+      }
+
+      // Fresh session for multi-turn weighted (0/100 + 900/900 = 900/1000 = 0.9)
+      const sMulti = await createEngineSession({
+        sessionId: `cache-multi-${api}`,
+        customTools: [createCatalogLookupTool()],
+        magpie: { api, baseUrl: server.baseUrl, modelId: 'm-cache', apiKey: 'k-cache' },
+      });
+      try {
+        const rWeighted = await sMulti.prompt('MULTI_WEIGHTED');
+        expect(rWeighted.inputCache).toMatchObject({
+          status: 'measured',
+          complete: true,
+          totalTurns: 2,
+          measuredTurns: 2,
+          cacheReadTokens: 900,
+          totalInputTokens: 1000,
+          hitRate: 0.9,
+        });
+        const turnEnds = rWeighted.events.filter((e) => e.type === 'turn_end');
+        expect(turnEnds).toHaveLength(2);
+        expect(turnEnds[0]?.type === 'turn_end' ? turnEnds[0].inputCache?.hitRate : -1).toBe(0);
+        expect(turnEnds[1]?.type === 'turn_end' ? turnEnds[1].inputCache?.hitRate : -1).toBe(1);
+      } finally {
+        sMulti.dispose();
+      }
+
+      // Fresh session for mixed measured + missing turns -> partial / incomplete
+      const sMixed = await createEngineSession({
+        sessionId: `cache-mixed-${api}`,
+        customTools: [createCatalogLookupTool()],
+        magpie: { api, baseUrl: server.baseUrl, modelId: 'm-cache', apiKey: 'k-cache' },
+      });
+      try {
+        const rMixed = await sMixed.prompt('MIXED_INCOMPLETE');
+        expect(rMixed.inputCache).toMatchObject({
+          status: 'partial',
+          complete: false,
+          totalTurns: 2,
+          measuredTurns: 1,
+          missingTurns: 1,
+          cacheReadTokens: 100,
+          totalInputTokens: 200,
+          unmeasuredInputTokens: 400,
+          measuredOnlyHitRate: 0.5,
+        });
+        expect(rMixed.inputCache?.hitRate).toBeUndefined();
+      } finally {
+        sMixed.dispose();
+      }
+
+      // Cross-session concurrent isolation
+      const [isoA, isoB] = await Promise.all([
+        createEngineSession({
+          sessionId: `iso-A-${api}`,
+          magpie: { api, baseUrl: server.baseUrl, modelId: 'm-iso', apiKey: 'kA' },
+        }),
+        createEngineSession({
+          sessionId: `iso-B-${api}`,
+          magpie: { api, baseUrl: server.baseUrl, modelId: 'm-iso', apiKey: 'kB' },
+        }),
+      ]);
+      try {
+        const [resA, resB] = await Promise.all([isoA.prompt('hi A'), isoB.prompt('hi B')]);
+        expect(resA.inputCache).toMatchObject({
+          status: 'measured',
+          cacheReadTokens: 400,
+          totalInputTokens: 500,
+          hitRate: 0.8,
+        });
+        expect(resB.inputCache?.status).toBe('missing');
+        expect(resB.inputCache?.hitRate).toBeUndefined();
+      } finally {
+        isoA.dispose();
+        isoB.dispose();
+      }
+
+      // verify:live read-only cache output check (against local mock server)
+      const liveRes = await runLiveVerification({
+        env: {
+          MAGPIE_BASE_URL: server.baseUrl,
+          MAGPIE_API: api,
+          MAGPIE_MODEL: 'm-live-cache',
+          MAGPIE_API_KEY: 'k-live-cache',
+        },
+      });
+      expect(liveRes.exitCode).toBe(0);
+      expect(liveRes.report.streamCheck?.inputCache).toMatchObject({
+        status: 'measured',
+        hitRate: 0,
+      });
+      expect(liveRes.report.streamCheck?.inputCacheSummary).toBe('0.0% (0/80)');
+      expect(
+        liveRes.report.toolCheck && !liveRes.report.toolCheck.skipped
+          ? liveRes.report.toolCheck.inputCache
+          : undefined
+      ).toMatchObject({
+        status: 'measured',
+        totalTurns: 2,
+        cacheReadTokens: 240,
+        totalInputTokens: 400,
+        hitRate: 0.6,
+      });
+    }
   });
 });

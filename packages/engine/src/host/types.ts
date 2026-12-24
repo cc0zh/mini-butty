@@ -99,11 +99,39 @@ export interface HostRedactionOptions {
   readonly redactArgs?: (context: HostRedactionContext) => unknown;
 }
 
+export interface HostPromptConfig {
+  /**
+   * Stable trusted role baseline. When omitted or blank, falls back to `options.systemPrompt`
+   * (if non-blank) and then to `DEFAULT_HEADLESS_SYSTEM_PROMPT`.
+   */
+  readonly roleBaseline?: string;
+  /**
+   * Explicit trusted host rules (default empty; never auto-discovered).
+   * Blank entries are ignored; duplicate trimmed rules are deduplicated in order.
+   */
+  readonly hostRules?: readonly string[];
+  /**
+   * Optional explicit trusted skill text snippets (default empty; never auto-discovered).
+   * Never pass untrusted external content here; use per-prompt `transientContext` instead.
+   */
+  readonly skills?: readonly string[];
+  /**
+   * Optional explicit trusted memory text snippets (default empty; never auto-discovered).
+   * Never pass untrusted external content here; use per-prompt `transientContext` instead.
+   */
+  readonly memory?: readonly string[];
+}
+
 export interface CreateExecutionHostSessionOptions {
   readonly magpie: MagpieConfig;
   readonly sessionId?: string;
   readonly systemPrompt?: string;
   readonly appendSystemPrompt?: readonly string[];
+  /**
+   * Optional structured trusted prompt assembly (role baseline + host rules + explicit skills/memory).
+   * Compatible with existing `systemPrompt` and `appendSystemPrompt` options.
+   */
+  readonly prompt?: HostPromptConfig;
   readonly cwd?: string;
   /** Candidate tools registered for validation and optional assembly (never mutated). */
   readonly tools?: readonly HostToolInput[];

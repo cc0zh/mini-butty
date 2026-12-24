@@ -23,6 +23,11 @@ async function main(): Promise<void> {
     CATALOG_LOOKUP_TOOL_NAME,
     createCatalogLookupTool,
     createEngineSession,
+    createExecutionHostSession,
+    createGlossaryLookupTool,
+    DEFAULT_HEADLESS_SYSTEM_PROMPT,
+    formatInputCacheHitRate,
+    GLOSSARY_LOOKUP_TOOL_NAME,
     HeadlessResourceLoader,
   } = await import('../index.js');
   const { startMockMagpieServer } = await import('../testing/mockMagpieServer.js');
@@ -188,6 +193,18 @@ async function main(): Promise<void> {
       await ctx.sendTextChunks(['并发B-1/', '并发B-2/', '并发B-完成'], {
         delayMs: 55,
         splitUtf8Bytes: true,
+      });
+      return;
+    }
+
+    if (userText.startsWith('__HOST_22__')) {
+      await ctx.sendTextChunks([`宿主2.2[${sid}]`], {
+        usage: {
+          prompt_tokens: 200,
+          completion_tokens: 10,
+          total_tokens: 210,
+          cached_tokens: 150,
+        },
       });
       return;
     }
@@ -451,6 +468,58 @@ async function main(): Promise<void> {
       });
     } finally {
       respSession.dispose();
+    }
+
+    // Scenario G: Stage 2.2 Execution Host (prompt assembly, blank fallback, virtual cwd protection, transientContext, tool revoke sync, input cache rate)
+    const before22Idx = server.requests.length;
+    const host22 = await createExecutionHostSession({
+      sessionId: 'e2e-host-22',
+      magpie: { baseUrl: server.baseUrl, modelId: 'magpie-e2e-22', apiKey: 'e2e-key-22' },
+      prompt: {
+        roleBaseline: '  ',
+        hostRules: ['只执行受控任务', '只执行受控任务'],
+      },
+      tools: [createCatalogLookupTool(), createGlossaryLookupTool()],
+      policy: { allowedTools: [CATALOG_LOOKUP_TOOL_NAME, GLOSSARY_LOOKUP_TOOL_NAME] },
+    });
+    try {
+      const r22a = await host22.prompt('__HOST_22__', {
+        transientContext: { label: 'note', content: 'E2E_TRANSIENT_ONLY_ONCE' },
+      });
+      assert.equal(r22a.outcome, 'completed');
+      assert.equal(r22a.inputCache?.status, 'measured');
+      assert.equal(r22a.inputCache?.hitRate, 0.75);
+      assert.equal(formatInputCacheHitRate(r22a.inputCache), '75.0% (150/200)');
+
+      const req22a = server.requests[before22Idx];
+      assert.ok(req22a);
+      const sys22a = String(req22a.body.messages?.[0]?.content ?? '');
+      assert.ok(sys22a.startsWith(DEFAULT_HEADLESS_SYSTEM_PROMPT));
+      assert.ok(!sys22a.includes('<cwd>'));
+      assert.ok(!sys22a.includes('.pnpm'));
+      assert.ok(JSON.stringify(req22a.body).includes('E2E_TRANSIENT_ONLY_ONCE'));
+      assert.ok(!JSON.stringify(host22.getMessages()).includes('E2E_TRANSIENT_ONLY_ONCE'));
+      assert.deepEqual(
+        req22a.body.tools?.map((t) => t.function?.name),
+        [CATALOG_LOOKUP_TOOL_NAME, GLOSSARY_LOOKUP_TOOL_NAME]
+      );
+
+      host22.revokeAllTools();
+      const r22b = await host22.prompt('__HOST_22__');
+      assert.equal(r22b.outcome, 'completed');
+      const req22b = server.requests[before22Idx + 1];
+      assert.ok(req22b);
+      assert.equal(req22b.body.tools, undefined);
+      assert.ok(!JSON.stringify(req22b.body).includes('E2E_TRANSIENT_ONLY_ONCE'));
+
+      results.push({
+        name: 'stage_2_2_host_prompt_transient_revoke_cache',
+        passed: true,
+        detail:
+          'blank fallback + default virtual cwd stripped + transientContext isolated + revokeAllTools synced + inputCache 75.0% (150/200)',
+      });
+    } finally {
+      await host22.dispose();
     }
 
     const summary = {

@@ -132,9 +132,9 @@ pnpm verify:live
 - **快照隔离**：`tool_call_start.args`、`turn_end.usage`、`EngineRunResult.usage`、`EngineRunResult.toolCalls` 与 `session.getMessages()` 均返回独立快照，修改观察到的事件或返回值不会篡改真实工具执行参数或内部消息历史。
 - **多轮用量聚合 (`usage`)**：`EngineRunResult.usage` 聚合**单次 `prompt()` 运行内**所有实际报告了用量的轮次（不跨 `prompt()` 累计，保留合法 SDK 字段），每轮独立快照随 `turn_end.usage`（可选）输出；若上游网关未报告用量（或未完成有效轮次），`usage` 为 `undefined`。
 
-## 阶段 2.1 Execution Host（工具装配与权限）
+## 阶段 2.1 & 2.2 Execution Host（工具装配、提示词与临时上下文、撤权同步、缓存率观测）
 
-在 `packages/engine/src/host/` 提供 `createExecutionHostSession`，在现有 `createEngineSession` 外层组合工具校验、按实例隔离的权限与动态撤权、失败关闭脱敏以及幂等资源回收（不修改 `session.ts`，不暴露原始 `EngineSession`）。详细用法、脱敏范围与资源所有权见 [packages/engine/src/host/README.md](packages/engine/src/host/README.md)。
+在 `packages/engine/src/host/` 提供 `createExecutionHostSession`，在 `createEngineSession` 之上组合工具校验、实例级权限与动态撤权（含通过 Pi 公开 `setActiveToolsByName` 同步移除后续请求顶层 `tools` 声明）、失败关闭脱敏、幂等回收，以及阶段 2.2 的稳定提示词拼装、Windows 虚拟路径保护、单次请求级临时上下文（纯内存 `context` 钩子，不修改历史）与轻量输入 Token 缓存命中率观测（只读统计，支持 `verify:live` 输出）。详细职责、公开用法、统计口径与限制见 [packages/engine/src/host/README.md](packages/engine/src/host/README.md)。
 
 ## 范围与已知限制
 

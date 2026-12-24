@@ -5,6 +5,13 @@ export {
   validateHostToolName,
 } from './executionHost.js';
 export {
+  type AssembledHostPrompt,
+  assembleHostSystemPrompt,
+  formatTransientContext,
+  type HostPromptAssemblyInput,
+  TRANSIENT_CONTEXT_HEADER,
+} from './promptAssembly.js';
+export {
   isDefaultSensitiveArgKey,
   REDACTED_ERROR_FALLBACK,
   REDACTED_VALUE,
@@ -14,6 +21,7 @@ export type {
   ExecutionHostSession,
   HostCleanupError,
   HostDisposeResult,
+  HostPromptConfig,
   HostRedactionContext,
   HostRedactionOptions,
   HostToolDefinition,

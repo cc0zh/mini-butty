@@ -14,6 +14,15 @@ import {
   SessionManager,
   SettingsManager,
 } from '@earendil-works/pi-coding-agent';
+import { formatTransientContext } from './host/promptAssembly.js';
+import {
+  cloneRunInputCacheStats,
+  cloneTurnInputCacheStats,
+  computeTurnInputCacheStats,
+  inspectProviderStreamUsage,
+  summarizeRunInputCacheStats,
+  type TurnInputCacheStats,
+} from './inputCache.js';
 import { createMagpieRegistration } from './magpie.js';
 import { HeadlessResourceLoader } from './resourceLoader.js';
 import type {
@@ -211,6 +220,9 @@ function cloneEventForObserver(event: EngineEvent): EngineEvent {
       return {
         ...event,
         ...(event.usage !== undefined ? { usage: cloneUsage(event.usage) } : {}),
+        ...(event.inputCache !== undefined
+          ? { inputCache: cloneTurnInputCacheStats(event.inputCache) }
+          : {}),
       };
     default:
       return { ...event };
@@ -245,6 +257,104 @@ interface ActiveRunControl {
   disposedWhileActive: boolean;
 }
 
+interface ActiveTransientContext {
+  readonly text: string;
+  readonly insertIndex: number;
+  readonly timestamp: number;
+}
+
+const DEFAULT_VIRTUAL_CWD = '/virtual/mini-butty';
+const DEFAULT_VIRTUAL_AGENT_DIR = '/virtual/mini-butty-agent';
+
+function normalizeExplicitCwd(cwd: string | undefined): string | undefined {
+  if (typeof cwd !== 'string') {
+    return undefined;
+  }
+  const trimmed = cwd.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  return trimmed.replace(/\\/g, '/');
+}
+
+/**
+ * Protects model requests and message snapshots from Windows drive-letter / host-path leakage
+ * when Pi SDK resolves the default synthetic `/virtual/mini-butty` path (e.g. `D:/virtual/mini-butty`).
+ * - When `explicitCwd` is omitted, removes the synthetic `cwd` section from system messages.
+ * - When `explicitCwd` is explicitly provided, preserves its normalized form verbatim without
+ *   injecting a Windows host drive letter onto POSIX-style paths.
+ */
+function projectSystemMessageCwd(
+  messages: readonly AgentMessage[],
+  explicitCwd: string | undefined
+): AgentMessage[] {
+  let changed = false;
+  const projected = messages.map((message) => {
+    if (
+      typeof message !== 'object' ||
+      message === null ||
+      !('role' in message) ||
+      message.role !== 'system' ||
+      !('sections' in message) ||
+      !message.sections ||
+      typeof message.sections !== 'object' ||
+      !('cwd' in message.sections)
+    ) {
+      return message;
+    }
+
+    const currentSections = message.sections as Record<string, string | null>;
+    if (explicitCwd === undefined) {
+      changed = true;
+      const nextSections: Record<string, string | null> = {};
+      for (const [key, value] of Object.entries(currentSections)) {
+        if (key !== 'cwd') {
+          nextSections[key] = value;
+        }
+      }
+      return {
+        ...message,
+        sections: nextSections,
+      };
+    }
+
+    if (currentSections.cwd === null) {
+      return message;
+    }
+
+    const desiredCwdSection = `<cwd>\n${explicitCwd}\n</cwd>`;
+    if (currentSections.cwd === desiredCwdSection) {
+      return message;
+    }
+
+    changed = true;
+    return {
+      ...message,
+      sections: {
+        ...currentSections,
+        cwd: desiredCwdSection,
+      },
+    };
+  });
+
+  return changed ? projected : [...messages];
+}
+
+function countNonSystemMessages(messages: readonly AgentMessage[]): number {
+  let count = 0;
+  for (const message of messages) {
+    if (
+      typeof message === 'object' &&
+      message !== null &&
+      'role' in message &&
+      message.role !== 'system'
+    ) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 /**
  * Creates an isolated, headless, in-memory execution session built on the official
  * `@earendil-works/pi-coding-agent` `createAgentSession` API.
@@ -264,8 +374,9 @@ export async function createEngineSession(
   }
 
   // Default to synthetic virtual paths so Pi SDK never reads host cwd, HOME, USERPROFILE, or PI_CODING_AGENT_DIR.
-  const cwd = options.cwd ?? '/virtual/mini-butty';
-  const virtualAgentDir = '/virtual/mini-butty-agent';
+  const explicitCwd = normalizeExplicitCwd(options.cwd);
+  const cwd = explicitCwd ?? DEFAULT_VIRTUAL_CWD;
+  const virtualAgentDir = DEFAULT_VIRTUAL_AGENT_DIR;
 
   const runtimeStart = performance.now();
   const credentials = new InMemoryCredentialStore();
@@ -308,16 +419,69 @@ export async function createEngineSession(
     enableSkillCommands: false,
   });
 
+  let activeTransientContext: ActiveTransientContext | undefined;
+  let currentTurnSawRawUsage = false;
+  let currentTurnCacheReadReported: boolean | undefined;
+
   const sessionManager = SessionManager.inMemory(cwd, { id: sessionId });
   const resourceLoader = new HeadlessResourceLoader({
     ...(options.systemPrompt !== undefined ? { systemPrompt: options.systemPrompt } : {}),
     ...(options.appendSystemPrompt !== undefined
       ? { appendSystemPrompt: options.appendSystemPrompt }
       : {}),
+    hooks: {
+      onContext(event) {
+        if (!activeTransientContext) {
+          return undefined;
+        }
+        const visible = event.messages;
+        // Place the host-attached transient context immediately before this run's user message
+        // so it appears exactly once in the initial turn and in every tool-backfill follow-up
+        // request within this same run, without mutating raw user input or tool results.
+        let insertAt = Math.min(activeTransientContext.insertIndex, visible.length);
+        for (let i = insertAt; i < visible.length; i += 1) {
+          if (visible[i]?.role === 'user') {
+            insertAt = i;
+            break;
+          }
+        }
+        const transientMessage: AgentMessage = {
+          role: 'custom',
+          customType: 'mini_butty_transient_context',
+          content: activeTransientContext.text,
+          display: false,
+          timestamp: activeTransientContext.timestamp,
+        };
+        return {
+          messages: [...visible.slice(0, insertAt), transientMessage, ...visible.slice(insertAt)],
+        };
+      },
+      onContextWithSystem(event) {
+        const projected = projectSystemMessageCwd(event.messages, explicitCwd);
+        return { messages: projected };
+      },
+      onProviderStreamEvent(event) {
+        const api =
+          event.api === 'openai-completions'
+            ? ('openai-completions' as const)
+            : event.api === 'openai-responses'
+              ? ('openai-responses' as const)
+              : undefined;
+        if (!api) {
+          return;
+        }
+        const observed = inspectProviderStreamUsage(api, event.data);
+        if (observed.sawUsage) {
+          currentTurnSawRawUsage = true;
+          currentTurnCacheReadReported = observed.cacheReadReported;
+        }
+      },
+    },
   });
 
   const customTools = options.customTools ? [...options.customTools] : [];
   const customToolNames = customTools.map((tool) => tool.name);
+  const remainingActiveTools = new Set<string>(customToolNames);
 
   const sessionStart = performance.now();
   const { session } = await createAgentSession({
@@ -358,6 +522,21 @@ export async function createEngineSession(
     },
     get isIdle(): boolean {
       return session.isIdle;
+    },
+    deactivateTool(toolName: string): boolean {
+      if (disposed || !remainingActiveTools.has(toolName)) {
+        return false;
+      }
+      remainingActiveTools.delete(toolName);
+      session.setActiveToolsByName([...remainingActiveTools]);
+      return true;
+    },
+    deactivateAllTools(): void {
+      if (disposed || remainingActiveTools.size === 0) {
+        return;
+      }
+      remainingActiveTools.clear();
+      session.setActiveToolsByName([]);
     },
     async prompt(input: string, promptOptions?: EnginePromptOptions): Promise<EngineRunResult> {
       if (disposed) {
@@ -433,7 +612,17 @@ export async function createEngineSession(
             streamedText: '',
             toolCalls: [],
             events,
+            inputCache: summarizeRunInputCacheStats([]),
             durationMs,
+          };
+        }
+
+        const formattedTransient = formatTransientContext(promptOptions?.transientContext);
+        if (formattedTransient !== undefined) {
+          activeTransientContext = {
+            text: formattedTransient,
+            insertIndex: countNonSystemMessages(session.messages),
+            timestamp: Date.now(),
           };
         }
 
@@ -445,6 +634,7 @@ export async function createEngineSession(
         let settledAborted = false;
         let externalAborted = false;
         let promptThrownError: string | undefined;
+        const turnInputCacheStats: TurnInputCacheStats[] = [];
 
         const pendingTools = new Map<string, { toolName: string; args: unknown }>();
         const toolCalls: ObservedToolCall[] = [];
@@ -455,6 +645,8 @@ export async function createEngineSession(
               turnIndex += 1;
               currentTurnStreamedText = '';
               lastAssistantMessage = undefined;
+              currentTurnSawRawUsage = false;
+              currentTurnCacheReadReported = undefined;
               emit({
                 ...nextBase(),
                 type: 'turn_start',
@@ -518,14 +710,26 @@ export async function createEngineSession(
             case 'turn_end': {
               let stopReason: StopReason | undefined;
               let turnUsage: Usage | undefined;
+              let turnUsageForCache: Usage | undefined;
               if (isAssistantMessage(event.message)) {
                 lastAssistantMessage = event.message;
                 stopReason = event.message.stopReason;
                 if (isReportedUsage(event.message.usage)) {
                   turnUsage = cloneUsage(event.message.usage);
+                  turnUsageForCache = turnUsage;
                   aggregatedUsage = mergeUsage(aggregatedUsage, turnUsage);
+                } else if (currentTurnSawRawUsage) {
+                  // Upstream explicitly emitted a usage object with all-zero counters (denominator 0).
+                  turnUsageForCache = cloneUsage(event.message.usage);
                 }
               }
+              const turnInputCache = computeTurnInputCacheStats({
+                ...(turnUsageForCache !== undefined ? { usage: turnUsageForCache } : {}),
+                ...(currentTurnCacheReadReported !== undefined
+                  ? { cacheReadReported: currentTurnCacheReadReported }
+                  : {}),
+              });
+              turnInputCacheStats.push(turnInputCache);
               emit({
                 ...nextBase(),
                 type: 'turn_end',
@@ -533,6 +737,7 @@ export async function createEngineSession(
                 toolResultCount: event.toolResults.length,
                 ...(stopReason !== undefined ? { stopReason } : {}),
                 ...(turnUsage !== undefined ? { usage: turnUsage } : {}),
+                inputCache: cloneTurnInputCacheStats(turnInputCache),
               });
               break;
             }
@@ -627,6 +832,9 @@ export async function createEngineSession(
         const durationMs = performance.now() - startedAt;
         const usage: Usage | undefined =
           aggregatedUsage !== undefined ? cloneUsage(aggregatedUsage) : undefined;
+        const inputCache = cloneRunInputCacheStats(
+          summarizeRunInputCacheStats(turnInputCacheStats)
+        );
         const isSettled = runControl.settled && session.isIdle;
 
         emit({
@@ -647,12 +855,16 @@ export async function createEngineSession(
           streamedText,
           toolCalls,
           events,
+          inputCache,
           durationMs,
           ...(stopReason !== undefined ? { stopReason } : {}),
           ...(errorMessage !== undefined ? { errorMessage } : {}),
           ...(usage !== undefined ? { usage } : {}),
         };
       } finally {
+        activeTransientContext = undefined;
+        currentTurnSawRawUsage = false;
+        currentTurnCacheReadReported = undefined;
         if (sessionRunStarted && !session.isIdle) {
           try {
             await session.waitForIdle();
@@ -681,13 +893,17 @@ export async function createEngineSession(
       await session.abort();
     },
     getMessages(): readonly AgentMessage[] {
-      return cloneValue(session.messages);
+      return projectSystemMessageCwd(cloneValue(session.messages), explicitCwd);
     },
     dispose(): void {
       if (disposed) {
         return;
       }
       disposed = true;
+      activeTransientContext = undefined;
+      currentTurnSawRawUsage = false;
+      currentTurnCacheReadReported = undefined;
+      remainingActiveTools.clear();
       if (activeRun && !activeRun.settled) {
         activeRun.disposedWhileActive = true;
       }

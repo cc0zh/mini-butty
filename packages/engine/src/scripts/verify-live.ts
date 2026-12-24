@@ -8,9 +8,11 @@ import {
   DEFAULT_MAGPIE_API,
   type EngineRunOutcome,
   type EngineRunResult,
+  formatInputCacheHitRate,
   loadMagpieConfigFromEnv,
   MAGPIE_ENV_VARS,
   type MagpieApi,
+  type RunInputCacheStats,
 } from '../index.js';
 
 export type LiveVerificationStatus =
@@ -64,6 +66,8 @@ export interface LiveVerificationReport {
     readonly textPreview: string;
     readonly errorMessage?: string;
     readonly usage?: unknown;
+    readonly inputCache?: RunInputCacheStats;
+    readonly inputCacheSummary?: string;
     readonly evaluation: CheckEvaluation;
   };
   readonly toolCheck?:
@@ -87,6 +91,8 @@ export interface LiveVerificationReport {
         readonly textPreview: string;
         readonly errorMessage?: string;
         readonly usage?: unknown;
+        readonly inputCache?: RunInputCacheStats;
+        readonly inputCacheSummary?: string;
         readonly evaluation: ToolRoundTripEvaluation;
       };
   readonly failures?: readonly string[];
@@ -372,6 +378,12 @@ export async function runLiveVerification(
       textPreview: streamCheck.text.slice(0, 120),
       ...(streamCheck.errorMessage !== undefined ? { errorMessage: streamCheck.errorMessage } : {}),
       ...(streamCheck.usage !== undefined ? { usage: streamCheck.usage } : {}),
+      ...(streamCheck.inputCache !== undefined
+        ? {
+            inputCache: streamCheck.inputCache,
+            inputCacheSummary: formatInputCacheHitRate(streamCheck.inputCache),
+          }
+        : {}),
       evaluation: streamEval,
     };
 
@@ -426,6 +438,12 @@ export async function runLiveVerification(
       textPreview: toolCheck.text.slice(0, 160),
       ...(toolCheck.errorMessage !== undefined ? { errorMessage: toolCheck.errorMessage } : {}),
       ...(toolCheck.usage !== undefined ? { usage: toolCheck.usage } : {}),
+      ...(toolCheck.inputCache !== undefined
+        ? {
+            inputCache: toolCheck.inputCache,
+            inputCacheSummary: formatInputCacheHitRate(toolCheck.inputCache),
+          }
+        : {}),
       evaluation: toolEval,
     };
 

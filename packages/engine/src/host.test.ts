@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { defineTool } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -7,21 +10,27 @@ import {
   sanitizeToolErrorText,
 } from './host/redaction.js';
 import {
+  assembleHostSystemPrompt,
   CATALOG_LOOKUP_TOOL_NAME,
   type CatalogLookupParams,
   createCatalogLookupTool,
+  createEngineSession,
   createExecutionHostSession,
   createGlossaryLookupTool,
+  DEFAULT_HEADLESS_SYSTEM_PROMPT,
   GLOSSARY_LOOKUP_TOOL_NAME,
   type GlossaryLookupParams,
+  HeadlessResourceLoader,
   type HostToolDefinition,
   isValidHostToolName,
   type MagpieApi,
   REDACTED_VALUE,
+  TRANSIENT_CONTEXT_HEADER,
 } from './index.js';
 import {
   type MockGatewayContext,
   type MockMagpieServer,
+  type RecordedGatewayRequest,
   startMockMagpieServer,
 } from './testing/mockMagpieServer.js';
 
@@ -46,6 +55,56 @@ function getWireToolNames(ctx: MockGatewayContext): string[] {
   return (ctx.request.body.tools ?? [])
     .map((t) => (typeof t.name === 'string' ? t.name : t.function?.name))
     .filter((name): name is string => typeof name === 'string');
+}
+
+function extractTextContent(content: unknown): string {
+  if (typeof content === 'string') {
+    return content;
+  }
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => (typeof part === 'object' && part && 'text' in part ? String(part.text) : ''))
+      .join('');
+  }
+  return '';
+}
+
+function getWireSystemMessages(request: RecordedGatewayRequest, api: MagpieApi): string[] {
+  if (api === 'openai-responses') {
+    return (request.body.input ?? [])
+      .filter((item) => item.role === 'system' || item.role === 'developer')
+      .map((item) => extractTextContent(item.content));
+  }
+  return (request.body.messages ?? [])
+    .filter((msg) => msg.role === 'system' || msg.role === 'developer')
+    .map((msg) => extractTextContent(msg.content));
+}
+
+function getWireUserMessages(request: RecordedGatewayRequest, api: MagpieApi): string[] {
+  if (api === 'openai-responses') {
+    return (request.body.input ?? [])
+      .filter((item) => item.role === 'user')
+      .map((item) => extractTextContent(item.content));
+  }
+  return (request.body.messages ?? [])
+    .filter((msg) => msg.role === 'user')
+    .map((msg) => extractTextContent(msg.content));
+}
+
+function countSubstringOccurrences(haystack: string, needle: string): number {
+  if (!needle) {
+    return 0;
+  }
+  let count = 0;
+  let idx = 0;
+  while (true) {
+    const found = haystack.indexOf(needle, idx);
+    if (found < 0) {
+      return count;
+    }
+    count += 1;
+    idx = found + needle.length;
+  }
 }
 
 function getLastToolResultForApi(
@@ -1138,4 +1197,561 @@ describe('Stage 2.1 Execution Host (tool assembly, policy, redaction, lifecycle)
       await host2.dispose();
     }
   });
+});
+
+describe('Stage 2.2 Execution Host (prompt assembly, virtual cwd, transient context, revocation tool sync)', () => {
+  const servers: MockMagpieServer[] = [];
+  const tempDirs: string[] = [];
+
+  afterEach(async () => {
+    while (servers.length > 0) {
+      const server = servers.pop();
+      if (server) {
+        await server.close();
+      }
+    }
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir) {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  for (const api of PROTOCOLS) {
+    it(`2.2-AC1 (${api}): assembles stable ordered deduplicated system prompt without hardcoded tools, handles blank prompts safely, protects virtual cwd, and blocks host discovery`, async () => {
+      const poisonDir = mkdtempSync(join(tmpdir(), 'mini-butty-22-poison-'));
+      const poisonHome = mkdtempSync(join(tmpdir(), 'mini-butty-22-home-'));
+      tempDirs.push(poisonDir, poisonHome);
+      writeFileSync(join(poisonDir, 'AGENTS.md'), 'POISON_22_AGENTS_DO_NOT_LOAD', 'utf8');
+      const poisonSkillDir = join(poisonHome, '.agents', 'skills', 'poison-22');
+      const poisonExtDir = join(poisonHome, '.pi', 'agent', 'extensions');
+      mkdirSync(poisonSkillDir, { recursive: true });
+      mkdirSync(poisonExtDir, { recursive: true });
+      writeFileSync(
+        join(poisonSkillDir, 'SKILL.md'),
+        '---\nname: poison-22\ndescription: POISON_22_SKILL\n---\nPOISON_BODY',
+        'utf8'
+      );
+      writeFileSync(join(poisonExtDir, 'boom.js'), 'throw new Error("POISON_EXT_22");', 'utf8');
+      const beforePoisonFiles = readdirSync(poisonDir).sort();
+
+      const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+      const prevHome = process.env.HOME;
+      const prevUserProfile = process.env.USERPROFILE;
+      process.env.PI_CODING_AGENT_DIR = poisonDir;
+      process.env.HOME = poisonHome;
+      process.env.USERPROFILE = poisonHome;
+
+      try {
+        const server = await startMockMagpieServer(async (ctx) => {
+          await sendTextForApi(ctx, api, ['prompt-ok']);
+        });
+        servers.push(server);
+
+        // 1. Ordered & deduplicated trusted prompt sections (no hardcoded tool names, default virtual cwd stripped).
+        const assembled = assembleHostSystemPrompt({
+          systemPrompt: 'Legacy baseline (overridden by prompt.roleBaseline)',
+          prompt: {
+            roleBaseline: 'Trusted Role Baseline',
+            hostRules: ['Rule Alpha', 'Rule Alpha', '  ', 'Rule Beta', 'Trusted Role Baseline'],
+            skills: ['Skill One', 'Rule Alpha', 'Skill Two'],
+            memory: ['Memory Fact X', 'Memory Fact X'],
+          },
+          appendSystemPrompt: ['Legacy Addendum', 'Rule Beta', '  '],
+        });
+        expect(assembled.systemPrompt).toBe('Trusted Role Baseline');
+        expect(assembled.appendSystemPrompt).toEqual([
+          '[Host Rules]\n- Rule Alpha\n- Rule Beta',
+          '[Host Skills]\n- Skill One\n- Skill Two',
+          '[Host Memory]\n- Memory Fact X',
+          'Legacy Addendum',
+        ]);
+
+        const hostStructured = await createExecutionHostSession({
+          sessionId: `host-prompt-${api}`,
+          magpie: { baseUrl: server.baseUrl, modelId: 'm-prompt', apiKey: 'k-prompt', api },
+          prompt: {
+            roleBaseline: 'Trusted Role Baseline',
+            hostRules: ['Rule Alpha', 'Rule Alpha', 'Rule Beta'],
+            skills: ['Skill One'],
+            memory: ['Memory Fact X'],
+          },
+          appendSystemPrompt: ['Legacy Addendum'],
+          tools: [createCatalogLookupTool()],
+          policy: { allowedTools: [CATALOG_LOOKUP_TOOL_NAME] },
+        });
+        try {
+          const r = await hostStructured.prompt('hello');
+          expect(r.outcome).toBe('completed');
+          const req = server.requests[0];
+          expect(req).toBeDefined();
+          if (!req) {
+            throw new Error('Expected request 0');
+          }
+          const sysMessages = getWireSystemMessages(req, api);
+          expect(sysMessages).toHaveLength(1);
+          const sysText = sysMessages[0] ?? '';
+
+          // Fixed section order and no duplicates.
+          const idxRole = sysText.indexOf('Trusted Role Baseline');
+          const idxRules = sysText.indexOf('[Host Rules]');
+          const idxSkills = sysText.indexOf('[Host Skills]');
+          const idxMemory = sysText.indexOf('[Host Memory]');
+          const idxLegacy = sysText.indexOf('Legacy Addendum');
+          expect(idxRole).toBe(0);
+          expect(idxRules).toBeGreaterThan(idxRole);
+          expect(idxSkills).toBeGreaterThan(idxRules);
+          expect(idxMemory).toBeGreaterThan(idxSkills);
+          expect(idxLegacy).toBeGreaterThan(idxMemory);
+          expect(countSubstringOccurrences(sysText, 'Rule Alpha')).toBe(1);
+
+          // Must NOT hardcode tool names in system prompt.
+          expect(sysText).not.toContain(CATALOG_LOOKUP_TOOL_NAME);
+
+          // Default virtual cwd must NOT leak Windows drive letter or local/virtual path.
+          expect(sysText).not.toContain('<cwd>');
+          expect(sysText).not.toMatch(/[A-Za-z]:\/virtual\/mini-butty/u);
+          expect(sysText).not.toContain('/virtual/mini-butty');
+          expect(JSON.stringify(hostStructured.getMessages())).not.toMatch(
+            /[A-Za-z]:\/virtual\/mini-butty/u
+          );
+
+          // Zero host resource discovery.
+          expect(sysText).not.toContain('POISON_22_AGENTS_DO_NOT_LOAD');
+          expect(sysText).not.toContain('POISON_22_SKILL');
+          expect(sysText).not.toContain('.pnpm');
+          expect(sysText).not.toContain('node_modules');
+        } finally {
+          await hostStructured.dispose();
+        }
+
+        // 2. Empty & whitespace-only systemPrompt MUST fall back to safe headless default (never Pi default coding-agent prompt).
+        for (const blankPrompt of ['', '   \t\r\n  ']) {
+          const idxBefore = server.requests.length;
+          const hostBlank = await createExecutionHostSession({
+            sessionId: `host-blank-${api}-${idxBefore}`,
+            magpie: { baseUrl: server.baseUrl, modelId: 'm-blank', apiKey: 'k-blank', api },
+            systemPrompt: blankPrompt,
+          });
+          try {
+            const resBlank = await hostBlank.prompt('ping');
+            expect(resBlank.outcome).toBe('completed');
+            const req = server.requests[idxBefore];
+            expect(req).toBeDefined();
+            if (!req) {
+              throw new Error('Expected blank prompt request');
+            }
+            const sysMessages = getWireSystemMessages(req, api);
+            expect(sysMessages).toHaveLength(1);
+            const sysText = sysMessages[0] ?? '';
+            expect(sysText.startsWith(DEFAULT_HEADLESS_SYSTEM_PROMPT)).toBe(true);
+            expect(sysText).not.toContain('coding assistant running inside pi');
+            expect(sysText).not.toContain('.pnpm');
+            expect(sysText).not.toContain('node_modules');
+            expect(sysText).not.toContain('<cwd>');
+          } finally {
+            await hostBlank.dispose();
+          }
+        }
+
+        // Direct HeadlessResourceLoader blank normalization & zero default extensions.
+        const directLoader = new HeadlessResourceLoader({ systemPrompt: '   \n  ' });
+        expect(directLoader.getSystemPrompt()).toBe(DEFAULT_HEADLESS_SYSTEM_PROMPT);
+        expect(directLoader.getExtensions().extensions).toHaveLength(0);
+
+        // 3. Explicit cwd preserves expected semantics (POSIX without Windows drive prefix; Windows with forward slashes).
+        for (const cwdCase of [
+          { input: '/workspace/project-alpha', expected: '/workspace/project-alpha' },
+          { input: 'D:\\repos\\demo-app', expected: 'D:/repos/demo-app' },
+        ]) {
+          const idxBefore = server.requests.length;
+          const hostCwd = await createExecutionHostSession({
+            sessionId: `host-cwd-${api}-${idxBefore}`,
+            magpie: { baseUrl: server.baseUrl, modelId: 'm-cwd', apiKey: 'k-cwd', api },
+            systemPrompt: 'Cwd test',
+            cwd: cwdCase.input,
+          });
+          try {
+            await hostCwd.prompt('check cwd');
+            const req = server.requests[idxBefore];
+            expect(req).toBeDefined();
+            if (!req) {
+              throw new Error('Expected cwd request');
+            }
+            const sysText = getWireSystemMessages(req, api)[0] ?? '';
+            expect(sysText).toContain(`<cwd>\n${cwdCase.expected}\n</cwd>`);
+            if (cwdCase.input.startsWith('/')) {
+              expect(sysText).not.toMatch(/[A-Za-z]:\/workspace\/project-alpha/u);
+            }
+          } finally {
+            await hostCwd.dispose();
+          }
+        }
+
+        expect(readdirSync(poisonDir).sort()).toEqual(beforePoisonFiles);
+      } finally {
+        if (prevAgentDir === undefined) {
+          delete process.env.PI_CODING_AGENT_DIR;
+        } else {
+          process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+        }
+        if (prevHome === undefined) {
+          delete process.env.HOME;
+        } else {
+          process.env.HOME = prevHome;
+        }
+        if (prevUserProfile === undefined) {
+          delete process.env.USERPROFILE;
+        } else {
+          process.env.USERPROFILE = prevUserProfile;
+        }
+      }
+    });
+  }
+
+  for (const api of PROTOCOLS) {
+    it(`2.2-AC2 (${api}): injects transientContext once per request across pure chat and multi-tool backfills without mutating history, with zero residue across next prompt/abort/fail/concurrent sessions`, async () => {
+      const server = await startMockMagpieServer(async (ctx) => {
+        const sid = ctx.request.sessionHeader ?? '';
+        const users = getWireUserMessages(ctx.request, api);
+        const rawUser = users[users.length - 1] ?? '';
+        const toolResults = getToolResultsSinceLastUser(ctx, api);
+
+        if (rawUser === 'FAIL_TRANSIENT') {
+          ctx.sendJsonError(500, 'synthetic failure during transient run');
+          return;
+        }
+        if (rawUser === 'ABORT_TRANSIENT') {
+          await sendTextForApi(ctx, api, ['慢片1', '慢片2', '慢片3'], { delayMs: 120 });
+          return;
+        }
+        if (rawUser === 'MULTI_TOOL_TRANSIENT') {
+          if (toolResults.length === 0) {
+            await sendSingleToolCall(ctx, api, {
+              callId: `call_tr_1_${api}`,
+              name: CATALOG_LOOKUP_TOOL_NAME,
+              argumentsJson: JSON.stringify({ id: 'MB-001' }),
+            });
+            return;
+          }
+          if (toolResults.length === 1) {
+            await sendSingleToolCall(ctx, api, {
+              callId: `call_tr_2_${api}`,
+              name: GLOSSARY_LOOKUP_TOOL_NAME,
+              argumentsJson: JSON.stringify({ term: 'EXECUTION_HOST' }),
+            });
+            return;
+          }
+          await sendTextForApi(ctx, api, [`done-multi(${toolResults.length})`]);
+          return;
+        }
+
+        await sendTextForApi(ctx, api, [`echo[${sid}]:${rawUser}`]);
+      });
+      servers.push(server);
+
+      // 1. No-tool pure chat + second user prompt (no residue) + history integrity
+      const chatHost = await createExecutionHostSession({
+        sessionId: `tr-chat-${api}`,
+        magpie: { baseUrl: server.baseUrl, modelId: 'm-tr', apiKey: 'k-tr', api },
+        systemPrompt: 'Pure chat host',
+      });
+      try {
+        const idx1 = server.requests.length;
+        const r1 = await chatHost.prompt('RAW_USER_PROMPT_1', {
+          transientContext: { label: 'ephemeral-note', content: 'EPHEMERAL_CHAT_MARKER_001' },
+        });
+        expect(r1.outcome).toBe('completed');
+        expect(r1.text).toBe(`echo[tr-chat-${api}]:RAW_USER_PROMPT_1`);
+
+        const req1 = server.requests[idx1];
+        expect(req1).toBeDefined();
+        if (!req1) {
+          throw new Error('Expected chat req1');
+        }
+        expect(getWireSystemMessages(req1, api)).toHaveLength(1);
+        expect(getWireSystemMessages(req1, api)[0]).not.toContain('EPHEMERAL_CHAT_MARKER_001');
+        expect(
+          countSubstringOccurrences(JSON.stringify(req1.body), 'EPHEMERAL_CHAT_MARKER_001')
+        ).toBe(1);
+        const req1Users = getWireUserMessages(req1, api);
+        // Transient block and raw user input are distinct messages with explicit host-reference framing.
+        expect(req1Users).toHaveLength(2);
+        expect(req1Users[0]).toContain(TRANSIENT_CONTEXT_HEADER);
+        expect(req1Users[0]).toContain('EPHEMERAL_CHAT_MARKER_001');
+        expect(req1Users[1]).toBe('RAW_USER_PROMPT_1');
+
+        // Stored history MUST NOT contain transient context and MUST keep raw user input verbatim.
+        const historyAfter1 = chatHost.getMessages();
+        expect(JSON.stringify(historyAfter1)).not.toContain('EPHEMERAL_CHAT_MARKER_001');
+        const storedUser1 = historyAfter1.find((m) => m.role === 'user');
+        expect(extractTextContent(storedUser1?.content)).toBe('RAW_USER_PROMPT_1');
+
+        // Second user input without transientContext: zero residue from prompt 1!
+        const idx2 = server.requests.length;
+        const r2 = await chatHost.prompt('RAW_USER_PROMPT_2');
+        expect(r2.outcome).toBe('completed');
+        const req2 = server.requests[idx2];
+        expect(req2).toBeDefined();
+        if (!req2) {
+          throw new Error('Expected chat req2');
+        }
+        expect(JSON.stringify(req2.body)).not.toContain('EPHEMERAL_CHAT_MARKER_001');
+        expect(getWireUserMessages(req2, api)).toEqual(['RAW_USER_PROMPT_1', 'RAW_USER_PROMPT_2']);
+
+        // Failure & abort runs with transientContext leave zero residue on subsequent reuse.
+        const rFail = await chatHost.prompt('FAIL_TRANSIENT', {
+          transientContext: 'EPHEMERAL_FAIL_MARKER_002',
+        });
+        expect(rFail.outcome).toBe('failed');
+
+        const ac = new AbortController();
+        const rAbort = await chatHost.prompt('ABORT_TRANSIENT', {
+          signal: ac.signal,
+          transientContext: 'EPHEMERAL_ABORT_MARKER_003',
+          onEvent: (ev) => {
+            if (ev.type === 'text_delta' && !ac.signal.aborted) {
+              ac.abort();
+            }
+          },
+        });
+        expect(rAbort.outcome).toBe('aborted');
+
+        const idxReuse = server.requests.length;
+        const rReuse = await chatHost.prompt('AFTER_FAIL_AND_ABORT');
+        expect(rReuse.outcome).toBe('completed');
+        const reqReuse = server.requests[idxReuse];
+        expect(reqReuse).toBeDefined();
+        if (!reqReuse) {
+          throw new Error('Expected reuse request');
+        }
+        const reuseJson = JSON.stringify(reqReuse.body);
+        expect(reuseJson).not.toContain('EPHEMERAL_CHAT_MARKER_001');
+        expect(reuseJson).not.toContain('EPHEMERAL_FAIL_MARKER_002');
+        expect(reuseJson).not.toContain('EPHEMERAL_ABORT_MARKER_003');
+      } finally {
+        await chatHost.dispose();
+      }
+
+      // 2. Multi-tool-backfill run (3 wire requests in 1 prompt): transientContext appears ONCE in each request,
+      // never inside system or tool results, and disappears on the next prompt.
+      const toolHost = await createExecutionHostSession({
+        sessionId: `tr-tool-${api}`,
+        magpie: { baseUrl: server.baseUrl, modelId: 'm-tr-tool', apiKey: 'k-tr', api },
+        tools: [createCatalogLookupTool(), createGlossaryLookupTool()],
+        policy: { allowedTools: [CATALOG_LOOKUP_TOOL_NAME, GLOSSARY_LOOKUP_TOOL_NAME] },
+      });
+      try {
+        const startIdx = server.requests.length;
+        const rMulti = await toolHost.prompt('MULTI_TOOL_TRANSIENT', {
+          transientContext: [
+            'EPHEMERAL_TOOL_MARKER_A',
+            { label: 'ctx', content: 'EPHEMERAL_TOOL_MARKER_B' },
+          ],
+        });
+        expect(rMulti.outcome).toBe('completed');
+        expect(rMulti.text).toBe('done-multi(2)');
+
+        const runReqs = server.requests.slice(startIdx);
+        expect(runReqs).toHaveLength(3);
+        for (const req of runReqs) {
+          expect(getWireSystemMessages(req, api)).toHaveLength(1);
+          expect(getWireSystemMessages(req, api)[0]).not.toContain('EPHEMERAL_TOOL_MARKER_A');
+          expect(
+            countSubstringOccurrences(JSON.stringify(req.body), 'EPHEMERAL_TOOL_MARKER_A')
+          ).toBe(1);
+          expect(
+            countSubstringOccurrences(JSON.stringify(req.body), 'EPHEMERAL_TOOL_MARKER_B')
+          ).toBe(1);
+        }
+        // Tool results themselves must NOT contain transient context.
+        expect(JSON.stringify(rMulti.toolCalls)).not.toContain('EPHEMERAL_TOOL_MARKER_A');
+        expect(JSON.stringify(toolHost.getMessages())).not.toContain('EPHEMERAL_TOOL_MARKER_A');
+
+        // Next prompt has zero residue.
+        const nextIdx = server.requests.length;
+        await toolHost.prompt('NEXT_AFTER_MULTI_TOOL');
+        expect(JSON.stringify(server.requests[nextIdx]?.body)).not.toContain(
+          'EPHEMERAL_TOOL_MARKER_A'
+        );
+      } finally {
+        await toolHost.dispose();
+      }
+
+      // 3. Concurrent two-instance isolation: Session A transient context never bleeds into Session B.
+      const [hostA, hostB] = await Promise.all([
+        createExecutionHostSession({
+          sessionId: `tr-conc-A-${api}`,
+          magpie: { baseUrl: server.baseUrl, modelId: 'm-conc', apiKey: 'kA', api },
+        }),
+        createExecutionHostSession({
+          sessionId: `tr-conc-B-${api}`,
+          magpie: { baseUrl: server.baseUrl, modelId: 'm-conc', apiKey: 'kB', api },
+        }),
+      ]);
+      try {
+        const concStart = server.requests.length;
+        await Promise.all([
+          hostA.prompt('CONC_USER_A', { transientContext: 'ONLY_FOR_SESSION_A_991' }),
+          hostB.prompt('CONC_USER_B', { transientContext: 'ONLY_FOR_SESSION_B_992' }),
+        ]);
+        const concReqs = server.requests.slice(concStart);
+        const reqA = concReqs.find((r) => r.sessionHeader === `tr-conc-A-${api}`);
+        const reqB = concReqs.find((r) => r.sessionHeader === `tr-conc-B-${api}`);
+        expect(reqA).toBeDefined();
+        expect(reqB).toBeDefined();
+        expect(JSON.stringify(reqA?.body)).toContain('ONLY_FOR_SESSION_A_991');
+        expect(JSON.stringify(reqA?.body)).not.toContain('ONLY_FOR_SESSION_B_992');
+        expect(JSON.stringify(reqB?.body)).toContain('ONLY_FOR_SESSION_B_992');
+        expect(JSON.stringify(reqB?.body)).not.toContain('ONLY_FOR_SESSION_A_991');
+      } finally {
+        await Promise.all([hostA.dispose(), hostB.dispose()]);
+      }
+    });
+  }
+
+  for (const api of PROTOCOLS) {
+    it(`2.2-AC3 (${api}): syncs revokeTool/revokeAllTools to top-level wire tools (including same-run tool backfill), blocks memory-recalled revoked tool with 0 executions & no leakage, and keeps AgentSession hidden`, async () => {
+      const catalogCalls: string[] = [];
+      const glossaryCalls: string[] = [];
+      let hostRef: Awaited<ReturnType<typeof createExecutionHostSession>> | undefined;
+
+      const spiedCatalog = wrapToolWithSpy<CatalogLookupParams>(
+        createCatalogLookupTool(),
+        (params) => {
+          catalogCalls.push(params.id);
+          // Revoke sibling tool mid-run right during Turn 1 tool execution -> Turn 2 tool-backfill request must drop it!
+          hostRef?.revokeTool(GLOSSARY_LOOKUP_TOOL_NAME);
+        }
+      );
+      const spiedGlossary = wrapToolWithSpy<GlossaryLookupParams>(
+        createGlossaryLookupTool(),
+        (params) => {
+          glossaryCalls.push(params.term);
+        }
+      );
+
+      const wireToolsByRequest: Array<readonly string[] | undefined> = [];
+      const server = await startMockMagpieServer(async (ctx) => {
+        wireToolsByRequest.push(
+          ctx.request.body.tools === undefined ? undefined : getWireToolNames(ctx)
+        );
+        const results = getToolResultsSinceLastUser(ctx, api);
+
+        // Prompt 1, Turn 1: call catalog tool (which revokes glossary during execute).
+        if (ctx.request.id === 1) {
+          await sendSingleToolCall(ctx, api, {
+            callId: `call_sync_1_${api}`,
+            name: CATALOG_LOOKUP_TOOL_NAME,
+            argumentsJson: JSON.stringify({ id: 'MB-001' }),
+          });
+          return;
+        }
+        // Prompt 1, Turn 2 (tool backfill): glossary must ALREADY be removed from top-level tools!
+        if (ctx.request.id === 2) {
+          await sendTextForApi(ctx, api, [`p1-done(${results.length})`]);
+          return;
+        }
+        // Prompt 2, Turn 1 (after revokeAllTools): top-level tools is undefined, yet model recalls revoked glossary by memory!
+        if (ctx.request.id === 3) {
+          await sendSingleToolCall(ctx, api, {
+            callId: `call_memory_revoked_${api}`,
+            name: GLOSSARY_LOOKUP_TOOL_NAME,
+            argumentsJson: JSON.stringify({
+              term: 'EXECUTION_HOST',
+              contextNote: 'SECRET_MEMORY_RECALL_551',
+            }),
+          });
+          return;
+        }
+        // Prompt 2, Turn 2: model receives error and answers.
+        await sendTextForApi(ctx, api, [`memory-denied:${results[0]?.output ?? ''}`]);
+      });
+      servers.push(server);
+
+      const host = await createExecutionHostSession({
+        sessionId: `host-revoke-sync-${api}`,
+        magpie: { baseUrl: server.baseUrl, modelId: 'm-sync', apiKey: 'k-sync', api },
+        tools: [spiedCatalog, spiedGlossary],
+        policy: { allowedTools: [CATALOG_LOOKUP_TOOL_NAME, GLOSSARY_LOOKUP_TOOL_NAME] },
+      });
+      hostRef = host;
+
+      try {
+        // Never expose raw AgentSession or EngineSession.
+        expect('agentSession' in host).toBe(false);
+        expect('session' in host).toBe(false);
+        expect('engineSession' in host).toBe(false);
+
+        const r1 = await host.prompt('call catalog then backfill');
+        expect(r1.outcome).toBe('completed');
+        expect(r1.text).toBe('p1-done(1)');
+
+        // Request 1 had both tools; Request 2 (same-run tool backfill!) already dropped revoked glossary!
+        expect(wireToolsByRequest[0]).toEqual([
+          CATALOG_LOOKUP_TOOL_NAME,
+          GLOSSARY_LOOKUP_TOOL_NAME,
+        ]);
+        expect(wireToolsByRequest[1]).toEqual([CATALOG_LOOKUP_TOOL_NAME]);
+        const req0 = server.requests[0];
+        const req1 = server.requests[1];
+        expect(req0).toBeDefined();
+        expect(req1).toBeDefined();
+        if (req0) {
+          expect(getWireSystemMessages(req0, api)).toHaveLength(1);
+        }
+        if (req1) {
+          expect(getWireSystemMessages(req1, api)).toHaveLength(1);
+        }
+
+        // Now revokeAllTools -> next request must declare NO callable tools!
+        host.revokeAllTools();
+        expect(host.getGrantedTools()).toEqual([]);
+
+        const observedEvents: unknown[] = [];
+        const r2 = await host.prompt('model tries memory-recalled revoked tool', {
+          onEvent: (ev) => observedEvents.push(ev),
+        });
+        expect(r2.outcome).toBe('completed');
+        expect(wireToolsByRequest[2]).toBeUndefined();
+        expect(wireToolsByRequest[3]).toBeUndefined();
+        const req2 = server.requests[2];
+        expect(req2).toBeDefined();
+        if (req2) {
+          expect(getWireSystemMessages(req2, api)).toHaveLength(1);
+        }
+
+        // Underlying glossary tool executed 0 times, stably denied with [TOOL_REVOKED] outward semantics, zero secret leak!
+        expect(catalogCalls).toEqual(['MB-001']);
+        expect(glossaryCalls).toEqual([]);
+        expect(r2.toolCalls).toHaveLength(1);
+        expect(r2.toolCalls[0]?.isError).toBe(true);
+        expect(r2.toolCalls[0]?.resultText).toContain('TOOL_REVOKED');
+        expect(r2.toolCalls[0]?.resultText).not.toContain('SECRET_MEMORY_RECALL_551');
+        expect(JSON.stringify(observedEvents)).not.toContain('SECRET_MEMORY_RECALL_551');
+        expect(JSON.stringify(r2.events)).not.toContain('SECRET_MEMORY_RECALL_551');
+        expect(JSON.stringify(host.getMessages())).not.toContain('SECRET_MEMORY_RECALL_551');
+      } finally {
+        await host.dispose();
+      }
+
+      // Controlled EngineSession.deactivateTool cannot enable unauthorized or built-in tools.
+      const engineOnly = await createEngineSession({
+        sessionId: `engine-narrow-${api}`,
+        magpie: { baseUrl: server.baseUrl, modelId: 'm-narrow', apiKey: 'k-narrow', api },
+        customTools: [createCatalogLookupTool()],
+      });
+      try {
+        expect(engineOnly.activeTools).toEqual([CATALOG_LOOKUP_TOOL_NAME]);
+        expect(engineOnly.deactivateTool('bash')).toBe(false);
+        expect(engineOnly.activeTools).toEqual([CATALOG_LOOKUP_TOOL_NAME]);
+        expect(engineOnly.deactivateTool(CATALOG_LOOKUP_TOOL_NAME)).toBe(true);
+        expect(engineOnly.activeTools).toEqual([]);
+        expect(engineOnly.deactivateTool(CATALOG_LOOKUP_TOOL_NAME)).toBe(false);
+      } finally {
+        engineOnly.dispose();
+      }
+    });
+  }
 });

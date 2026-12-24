@@ -68,6 +68,9 @@ export interface MockGatewayUsage {
   readonly completion_tokens: number;
   readonly total_tokens: number;
   readonly cached_tokens?: number;
+  readonly cache_write_tokens?: number;
+  readonly prompt_cache_hit_tokens?: number;
+  readonly top_level_cached_tokens?: number;
   readonly reasoning_tokens?: number;
 }
 
@@ -154,12 +157,25 @@ function normalizeHeaders(req: IncomingMessage): Record<string, string | undefin
 }
 
 function formatCompletionsUsage(usage: MockGatewayUsage) {
+  const promptTokensDetails =
+    usage.cached_tokens !== undefined || usage.cache_write_tokens !== undefined
+      ? {
+          ...(usage.cached_tokens !== undefined ? { cached_tokens: usage.cached_tokens } : {}),
+          ...(usage.cache_write_tokens !== undefined
+            ? { cache_write_tokens: usage.cache_write_tokens }
+            : {}),
+        }
+      : undefined;
   return {
     prompt_tokens: usage.prompt_tokens,
     completion_tokens: usage.completion_tokens,
     total_tokens: usage.total_tokens,
-    ...(usage.cached_tokens !== undefined
-      ? { prompt_tokens_details: { cached_tokens: usage.cached_tokens } }
+    ...(promptTokensDetails !== undefined ? { prompt_tokens_details: promptTokensDetails } : {}),
+    ...(usage.prompt_cache_hit_tokens !== undefined
+      ? { prompt_cache_hit_tokens: usage.prompt_cache_hit_tokens }
+      : {}),
+    ...(usage.top_level_cached_tokens !== undefined
+      ? { cached_tokens: usage.top_level_cached_tokens }
       : {}),
     ...(usage.reasoning_tokens !== undefined
       ? { completion_tokens_details: { reasoning_tokens: usage.reasoning_tokens } }
@@ -168,13 +184,20 @@ function formatCompletionsUsage(usage: MockGatewayUsage) {
 }
 
 function formatResponsesUsage(usage: MockGatewayUsage) {
+  const inputTokensDetails =
+    usage.cached_tokens !== undefined || usage.cache_write_tokens !== undefined
+      ? {
+          ...(usage.cached_tokens !== undefined ? { cached_tokens: usage.cached_tokens } : {}),
+          ...(usage.cache_write_tokens !== undefined
+            ? { cache_write_tokens: usage.cache_write_tokens }
+            : {}),
+        }
+      : undefined;
   return {
     input_tokens: usage.prompt_tokens,
     output_tokens: usage.completion_tokens,
     total_tokens: usage.total_tokens,
-    ...(usage.cached_tokens !== undefined
-      ? { input_tokens_details: { cached_tokens: usage.cached_tokens } }
-      : {}),
+    ...(inputTokensDetails !== undefined ? { input_tokens_details: inputTokensDetails } : {}),
     ...(usage.reasoning_tokens !== undefined
       ? { output_tokens_details: { reasoning_tokens: usage.reasoning_tokens } }
       : {}),

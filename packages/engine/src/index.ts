@@ -1,10 +1,15 @@
 export {
+  type AssembledHostPrompt,
+  assembleHostSystemPrompt,
   type CreateExecutionHostSessionOptions,
   createExecutionHostSession,
   type ExecutionHostSession,
+  formatTransientContext,
   HOST_TOOL_NAME_PATTERN,
   type HostCleanupError,
   type HostDisposeResult,
+  type HostPromptAssemblyInput,
+  type HostPromptConfig,
   type HostRedactionContext,
   type HostRedactionOptions,
   type HostToolDefinition,
@@ -19,8 +24,21 @@ export {
   type ToolExecutionPolicyContext,
   type ToolPolicyDecision,
   type ToolPolicyDenyCode,
+  TRANSIENT_CONTEXT_HEADER,
   validateHostToolName,
 } from './host/index.js';
+export {
+  computeTurnInputCacheStats,
+  formatInputCacheHitRate,
+  inspectProviderStreamUsage,
+  type ProviderStreamUsageObservation,
+  type RunInputCacheStats,
+  type RunInputCacheStatus,
+  summarizeRunInputCacheStats,
+  type TurnInputCacheInput,
+  type TurnInputCacheStats,
+  type TurnInputCacheStatus,
+} from './inputCache.js';
 export {
   createMagpieRegistration,
   DEFAULT_MAGPIE_API,
@@ -35,6 +53,7 @@ export {
 } from './magpie.js';
 export {
   DEFAULT_HEADLESS_SYSTEM_PROMPT,
+  type HeadlessInMemoryHooks,
   HeadlessResourceLoader,
   type HeadlessResourceLoaderOptions,
 } from './resourceLoader.js';
@@ -69,4 +88,6 @@ export type {
   MagpieEnvConfigResult,
   ObservedToolCall,
   TraceIds,
+  TransientContextInput,
+  TransientContextItem,
 } from './types.js';

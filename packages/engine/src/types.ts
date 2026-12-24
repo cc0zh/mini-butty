@@ -6,8 +6,19 @@ import type {
   Usage,
 } from '@earendil-works/pi-ai';
 import type { CreateAgentSessionOptions } from '@earendil-works/pi-coding-agent';
+import type { RunInputCacheStats, TurnInputCacheStats } from './inputCache.js';
 
 export type MagpieApi = 'openai-completions' | 'openai-responses';
+
+export interface TransientContextItem {
+  /** Optional label distinguishing this host-attached reference item (e.g. 'runtime-note'). */
+  readonly label?: string;
+  /** Ephemeral host-attached reference text for this single prompt run only. */
+  readonly content: string;
+}
+
+export type TransientContextInput =
+  string | TransientContextItem | readonly (string | TransientContextItem)[];
 
 export interface TraceIds {
   readonly sessionId: string;
@@ -100,6 +111,8 @@ export type EngineEvent =
       readonly toolResultCount: number;
       /** Independent per-turn usage snapshot when the upstream gateway reported usage for this turn. */
       readonly usage?: Usage;
+      /** Lightweight per-turn input token cache hit rate observation (read-only). */
+      readonly inputCache?: TurnInputCacheStats;
     })
   | (EngineEventBase & {
       /** Partial/loop end emitted by Pi SDK before post-run settlement finishes. */
@@ -146,6 +159,13 @@ export interface EnginePromptOptions {
    * Synchronous throws and async rejections from the observer are isolated from run execution.
    */
   readonly onEvent?: (event: EngineEvent) => void;
+  /**
+   * Optional ephemeral host-attached context for this single prompt run only.
+   * Projected into the request view (initial request and any tool-result follow-up requests
+   * within this same run) via Pi's pure in-memory `context` extension hook without modifying
+   * raw user input, tool results, or stored session history; automatically cleared once settled.
+   */
+  readonly transientContext?: TransientContextInput;
 }
 
 export interface EngineRunResult extends TraceIds {
@@ -159,6 +179,8 @@ export interface EngineRunResult extends TraceIds {
   readonly events: readonly EngineEvent[];
   /** Aggregated usage across all turns in this run that reported usage; undefined when usage is unavailable. */
   readonly usage?: Usage;
+  /** Lightweight total-weighted input token cache hit rate observation across turns in this run. */
+  readonly inputCache?: RunInputCacheStats;
   readonly durationMs: number;
 }
 
@@ -181,6 +203,14 @@ export interface EngineSession {
   readonly activeTools: readonly string[];
   readonly startupMetrics: EngineStartupMetrics;
   readonly isIdle: boolean;
+  /**
+   * Monotonically deactivates an originally assembled custom tool for subsequent model requests
+   * (including same-run tool-backfill follow-up requests) using Pi's public `setActiveToolsByName`.
+   * Never enables built-in, unknown, or previously deactivated tools.
+   */
+  deactivateTool(toolName: string): boolean;
+  /** Deactivates all active custom tool declarations for subsequent model requests. */
+  deactivateAllTools(): void;
   prompt(input: string, options?: EnginePromptOptions): Promise<EngineRunResult>;
   abort(): Promise<void>;
   getMessages(): readonly AgentMessage[];

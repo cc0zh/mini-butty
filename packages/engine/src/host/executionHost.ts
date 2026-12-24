@@ -8,6 +8,7 @@ import type {
   EngineSession,
   EngineStartupMetrics,
 } from '../types.js';
+import { assembleHostSystemPrompt } from './promptAssembly.js';
 import {
   buildRedactorConfig,
   extractScrubValues,
@@ -425,12 +426,20 @@ export async function createExecutionHostSession(
       };
     });
 
-    const engineSession: EngineSession = await createEngineSession({
-      magpie: options.magpie,
-      sessionId: resolvedSessionId,
+    const assembledPrompt = assembleHostSystemPrompt({
       ...(options.systemPrompt !== undefined ? { systemPrompt: options.systemPrompt } : {}),
       ...(options.appendSystemPrompt !== undefined
         ? { appendSystemPrompt: options.appendSystemPrompt }
+        : {}),
+      ...(options.prompt !== undefined ? { prompt: options.prompt } : {}),
+    });
+
+    const engineSession: EngineSession = await createEngineSession({
+      magpie: options.magpie,
+      sessionId: resolvedSessionId,
+      systemPrompt: assembledPrompt.systemPrompt,
+      ...(assembledPrompt.appendSystemPrompt.length > 0
+        ? { appendSystemPrompt: assembledPrompt.appendSystemPrompt }
         : {}),
       ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
       ...(wrappedCustomTools.length > 0 ? { customTools: wrappedCustomTools } : {}),
@@ -470,6 +479,7 @@ export async function createExecutionHostSession(
         }
         grantedTools.delete(toolName);
         revokedTools.add(toolName);
+        engineSession.deactivateTool(toolName);
         return true;
       },
       revokeAllTools(): void {
@@ -477,6 +487,7 @@ export async function createExecutionHostSession(
           revokedTools.add(name);
         }
         grantedTools.clear();
+        engineSession.deactivateAllTools();
       },
       async prompt(input: string, promptOptions?: EnginePromptOptions): Promise<EngineRunResult> {
         if (disposed) {
@@ -520,6 +531,9 @@ export async function createExecutionHostSession(
             const rawResult = await engineSession.prompt(input, {
               runId,
               signal: runAbortController.signal,
+              ...(promptOptions?.transientContext !== undefined
+                ? { transientContext: promptOptions.transientContext }
+                : {}),
               onEvent: (event: EngineEvent) => {
                 if (event.type === 'tool_call_start') {
                   scrubValuesByCallId.set(
@@ -528,13 +542,23 @@ export async function createExecutionHostSession(
                   );
                 }
                 if (promptOptions?.onEvent) {
-                  const safeEvent = sanitizeEngineEvent(event, redactorConfig, scrubValuesByCallId);
+                  const safeEvent = sanitizeEngineEvent(
+                    event,
+                    redactorConfig,
+                    scrubValuesByCallId,
+                    revokedTools
+                  );
                   notifyHostObserver(promptOptions.onEvent, safeEvent);
                 }
               },
             });
 
-            return sanitizeEngineRunResult(rawResult, redactorConfig, scrubValuesByCallId);
+            return sanitizeEngineRunResult(
+              rawResult,
+              redactorConfig,
+              scrubValuesByCallId,
+              revokedTools
+            );
           } finally {
             externalSignal?.removeEventListener('abort', onExternalAbort);
             disposeController.signal.removeEventListener('abort', onDisposeAbort);
@@ -562,7 +586,8 @@ export async function createExecutionHostSession(
         return sanitizeEngineMessages(
           engineSession.getMessages(),
           redactorConfig,
-          scrubValuesByCallId
+          scrubValuesByCallId,
+          revokedTools
         );
       },
       dispose(): Promise<HostDisposeResult> {
@@ -575,6 +600,7 @@ export async function createExecutionHostSession(
           revokedTools.add(name);
         }
         grantedTools.clear();
+        engineSession.deactivateAllTools();
         activeRunAbortController?.abort();
         disposeController.abort();
         engineSession.dispose();

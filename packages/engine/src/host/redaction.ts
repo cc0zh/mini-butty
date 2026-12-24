@@ -1,4 +1,5 @@
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
+import { cloneRunInputCacheStats, cloneTurnInputCacheStats } from '../inputCache.js';
 import type { EngineEvent, EngineRunResult, ObservedToolCall } from '../types.js';
 import type { HostRedactionOptions, ToolArgRedactionMode } from './types.js';
 
@@ -378,10 +379,22 @@ export function sanitizeToolErrorText(
   }
 }
 
+function normalizeRevokedToolErrorText(
+  toolName: string,
+  rawText: string,
+  revokedTools: ReadonlySet<string> | undefined
+): string {
+  if (revokedTools?.has(toolName) && rawText.trim() === `Tool ${toolName} not found`) {
+    return `Tool "${toolName}" execution denied by host policy [TOOL_REVOKED].`;
+  }
+  return rawText;
+}
+
 export function sanitizeEngineEvent(
   event: EngineEvent,
   config: SessionRedactorConfig,
-  scrubValuesByCallId: ReadonlyMap<string, readonly string[]>
+  scrubValuesByCallId: ReadonlyMap<string, readonly string[]>,
+  revokedTools?: ReadonlySet<string>
 ): EngineEvent {
   switch (event.type) {
     case 'tool_call_start':
@@ -396,9 +409,16 @@ export function sanitizeEngineEvent(
       return {
         ...event,
         resultText: sanitizeToolErrorText(
-          event.resultText,
+          normalizeRevokedToolErrorText(event.toolName, event.resultText, revokedTools),
           scrubValuesByCallId.get(event.toolCallId)
         ),
+      };
+    case 'turn_end':
+      return {
+        ...event,
+        ...(event.inputCache !== undefined
+          ? { inputCache: cloneTurnInputCacheStats(event.inputCache) }
+          : {}),
       };
     default:
       return { ...event };
@@ -408,7 +428,8 @@ export function sanitizeEngineEvent(
 export function sanitizeObservedToolCall(
   toolCall: ObservedToolCall,
   config: SessionRedactorConfig,
-  scrubValuesByCallId: ReadonlyMap<string, readonly string[]>
+  scrubValuesByCallId: ReadonlyMap<string, readonly string[]>,
+  revokedTools?: ReadonlySet<string>
 ): ObservedToolCall {
   return {
     ...toolCall,
@@ -416,7 +437,7 @@ export function sanitizeObservedToolCall(
     ...(toolCall.isError
       ? {
           resultText: sanitizeToolErrorText(
-            toolCall.resultText,
+            normalizeRevokedToolErrorText(toolCall.toolName, toolCall.resultText, revokedTools),
             scrubValuesByCallId.get(toolCall.toolCallId)
           ),
         }
@@ -427,13 +448,19 @@ export function sanitizeObservedToolCall(
 export function sanitizeEngineRunResult(
   result: EngineRunResult,
   config: SessionRedactorConfig,
-  scrubValuesByCallId: ReadonlyMap<string, readonly string[]>
+  scrubValuesByCallId: ReadonlyMap<string, readonly string[]>,
+  revokedTools?: ReadonlySet<string>
 ): EngineRunResult {
   return {
     ...result,
-    events: result.events.map((event) => sanitizeEngineEvent(event, config, scrubValuesByCallId)),
+    ...(result.inputCache !== undefined
+      ? { inputCache: cloneRunInputCacheStats(result.inputCache) }
+      : {}),
+    events: result.events.map((event) =>
+      sanitizeEngineEvent(event, config, scrubValuesByCallId, revokedTools)
+    ),
     toolCalls: result.toolCalls.map((call) =>
-      sanitizeObservedToolCall(call, config, scrubValuesByCallId)
+      sanitizeObservedToolCall(call, config, scrubValuesByCallId, revokedTools)
     ),
   };
 }
@@ -447,7 +474,8 @@ export function sanitizeEngineRunResult(
 export function sanitizeEngineMessages(
   messages: readonly AgentMessage[],
   config: SessionRedactorConfig,
-  scrubValuesByCallId: ReadonlyMap<string, readonly string[]>
+  scrubValuesByCallId: ReadonlyMap<string, readonly string[]>,
+  revokedTools?: ReadonlySet<string>
 ): readonly AgentMessage[] {
   return messages.map((message) => {
     if (typeof message !== 'object' || message === null || !('role' in message)) {
@@ -484,6 +512,8 @@ export function sanitizeEngineMessages(
     if (message.role === 'toolResult' && 'isError' in message && message.isError === true) {
       const toolCallId =
         'toolCallId' in message && typeof message.toolCallId === 'string' ? message.toolCallId : '';
+      const toolName =
+        'toolName' in message && typeof message.toolName === 'string' ? message.toolName : '';
       const scrubValues = scrubValuesByCallId.get(toolCallId);
       const sanitizedContent = Array.isArray(message.content)
         ? message.content.map((block) => {
@@ -496,7 +526,10 @@ export function sanitizeEngineMessages(
             ) {
               return {
                 ...block,
-                text: sanitizeToolErrorText(block.text, scrubValues),
+                text: sanitizeToolErrorText(
+                  normalizeRevokedToolErrorText(toolName, block.text, revokedTools),
+                  scrubValues
+                ),
               };
             }
             return block;
