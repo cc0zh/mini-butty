@@ -1,6 +1,12 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
+// WHATWG Fetch / Node undici blocked ports >= 1024 (can be allocated by Windows dynamic port ranges starting at 1024).
+const FETCH_BAD_PORTS = new Set([
+  1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669,
+  6697, 10080,
+]);
+
 export interface OpenAiChatMessage {
   readonly role: string;
   readonly content?: unknown;
@@ -670,16 +676,29 @@ export async function startMockMagpieServer(
     }
   });
 
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      server.off('error', reject);
-      resolve();
+  let boundPort = 0;
+  for (let attempt = 0; attempt < 32; attempt += 1) {
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', () => {
+        server.off('error', reject);
+        resolve();
+      });
     });
-  });
+    const port = (server.address() as AddressInfo).port;
+    if (port >= 1024 && !FETCH_BAD_PORTS.has(port)) {
+      boundPort = port;
+      break;
+    }
+    await new Promise<void>((resolve, reject) => {
+      server.close((error) => (error ? reject(error) : resolve()));
+    });
+  }
+  if (boundPort === 0) {
+    throw new Error('Failed to bind mock Magpie server to a Fetch-safe ephemeral port.');
+  }
 
-  const address = server.address() as AddressInfo;
-  const baseUrl = `http://127.0.0.1:${address.port}/v1`;
+  const baseUrl = `http://127.0.0.1:${boundPort}/v1`;
 
   return {
     baseUrl,
