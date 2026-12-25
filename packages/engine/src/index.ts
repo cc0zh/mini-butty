@@ -101,6 +101,21 @@ export {
   type GlossaryLookupParams,
 } from './tools/glossaryLookup.js';
 export {
+  type CreateIsolatedComputeToolOptions,
+  createIsolatedComputeTool,
+  DEFAULT_ISOLATED_COMPUTE_MAX_CODE_BYTES,
+  DEFAULT_ISOLATED_COMPUTE_MAX_INPUT_BYTES,
+  DEFAULT_ISOLATED_COMPUTE_MAX_LOG_ITEMS,
+  DEFAULT_ISOLATED_COMPUTE_MAX_OUTPUT_BYTES,
+  DEFAULT_ISOLATED_COMPUTE_MEMORY_LIMIT_BYTES,
+  DEFAULT_ISOLATED_COMPUTE_TIMEOUT_MS,
+  ISOLATED_COMPUTE_TOOL_NAME,
+  type IsolatedComputeDetails,
+  type IsolatedComputeParams,
+  type IsolatedComputeResultPayload,
+  MAX_ISOLATED_COMPUTE_TIMEOUT_MS,
+} from './tools/isolatedCompute.js';
+export {
   type CreateReadTextFileToolOptions,
   createReadResourceScope,
   createReadTextFileTool,
