@@ -1,7 +1,21 @@
 import type { EngineEvent, EngineRunOutcome, HostToolRegistration } from '@mini-butty/engine';
 import { RuntimeError } from './errors.js';
+import {
+  isValidBoundedText,
+  MAX_GOAL_RESULT_ARTIFACT_LABEL_LENGTH,
+  MAX_GOAL_RESULT_ARTIFACT_REF_LENGTH,
+  MAX_GOAL_RESULT_ARTIFACTS,
+  MAX_GOAL_RESULT_CHECK_DETAIL_LENGTH,
+  MAX_GOAL_RESULT_CHECK_NAME_LENGTH,
+  MAX_GOAL_RESULT_CHECKS,
+  MAX_GOAL_RESULT_SUMMARY_LENGTH,
+  scrubSensitiveText,
+  validateAndScrubGoalCompleteClaim,
+  validateGoalCompleteClaimArgs,
+} from './goalResults.js';
 import type {
   GoalDeclarationToolName,
+  GoalResultClaim,
   GoalSettlementRejectionReason,
   RuntimeGoalSettlement,
   SessionGoal,
@@ -13,19 +27,14 @@ export const GOAL_DECLARATION_TOOL_NAMES = [
   'goal_wait',
 ] as const satisfies readonly GoalDeclarationToolName[];
 
-export const MAX_GOAL_DECLARATION_TEXT_LENGTH = 4_000;
+export const MAX_GOAL_DECLARATION_TEXT_LENGTH = MAX_GOAL_RESULT_SUMMARY_LENGTH;
 
 /**
  * Shared new-write constraint for `goal_complete.summary`, `goal_blocked.reason`, and
  * `goal_wait.reason` (4000 UTF-16 code units, matching Pi schema `maxLength`).
  */
 export function isValidGoalDeclarationFinalText(value: unknown): value is string {
-  return (
-    typeof value === 'string' &&
-    !value.includes('\0') &&
-    value.trim().length > 0 &&
-    value.length <= MAX_GOAL_DECLARATION_TEXT_LENGTH
-  );
+  return isValidBoundedText(value, MAX_GOAL_DECLARATION_TEXT_LENGTH);
 }
 
 const GOAL_DECLARATION_TOOL_SET: ReadonlySet<string> = new Set(GOAL_DECLARATION_TOOL_NAMES);
@@ -48,6 +57,7 @@ export interface GoalDeclarationProposal {
   readonly targetStatus: 'completed' | 'blocked' | 'waiting';
   readonly toolName: GoalDeclarationToolName;
   readonly text: string;
+  readonly claim?: GoalResultClaim;
 }
 
 export interface BuiltInGoalDeclarationRecord {
@@ -104,32 +114,9 @@ export function normalizeGoalDeclarationTools(
   return out;
 }
 
-function scrubRegisteredSecrets(text: string, getSecretValues?: () => Iterable<string>): string {
-  if (!getSecretValues) {
-    return text;
-  }
-  const secrets = new Set<string>();
-  for (const value of getSecretValues()) {
-    if (typeof value === 'string' && value.length >= 3) {
-      secrets.add(value);
-    }
-  }
-  if (secrets.size === 0) {
-    return text;
-  }
-  const ordered = [...secrets].sort((a, b) => b.length - a.length);
-  let scrubbed = text;
-  for (const secret of ordered) {
-    if (scrubbed.includes(secret)) {
-      scrubbed = scrubbed.split(secret).join('[REDACTED]');
-    }
-  }
-  return scrubbed;
-}
-
 function validateDeclarationArgsShape(
-  toolName: GoalDeclarationToolName,
-  fieldName: 'summary' | 'reason',
+  toolName: 'goal_blocked' | 'goal_wait',
+  fieldName: 'reason',
   rawArgs: unknown
 ): string {
   if (!isPlainRecord(rawArgs)) {
@@ -151,8 +138,8 @@ function validateDeclarationArgsShape(
 }
 
 function validateAndScrubDeclarationText(
-  toolName: GoalDeclarationToolName,
-  fieldName: 'summary' | 'reason',
+  toolName: 'goal_blocked' | 'goal_wait',
+  fieldName: 'reason',
   rawParams: unknown,
   getSecretValues?: () => Iterable<string>
 ): string {
@@ -162,7 +149,7 @@ function validateAndScrubDeclarationText(
       `Invalid ${toolName} arguments: "${fieldName}" must be a non-empty, non-whitespace string without NUL bytes and at most ${MAX_GOAL_DECLARATION_TEXT_LENGTH} UTF-16 code units.`
     );
   }
-  const scrubbed = scrubRegisteredSecrets(rawValue, getSecretValues);
+  const scrubbed = scrubSensitiveText(rawValue, getSecretValues);
   if (!isValidGoalDeclarationFinalText(scrubbed)) {
     throw new Error(
       `Invalid ${toolName} arguments: "${fieldName}" after sanitization must remain a non-empty, non-whitespace string without NUL bytes and at most ${MAX_GOAL_DECLARATION_TEXT_LENGTH} UTF-16 code units.`
@@ -171,8 +158,124 @@ function validateAndScrubDeclarationText(
   return scrubbed;
 }
 
-function buildDeclarationToolRegistration(params: {
-  readonly toolName: GoalDeclarationToolName;
+function buildGoalCompleteToolRegistration(params: {
+  readonly sink: GoalDeclarationSink;
+  readonly getSecretValues?: () => Iterable<string>;
+}): HostToolRegistration {
+  const { sink, getSecretValues } = params;
+  return {
+    tool: {
+      name: 'goal_complete',
+      label: 'Goal Complete',
+      description:
+        'Declare that the active session goal is completed. Takes { summary, artifacts?, checks? } and applies at end-of-run settlement.',
+      parameters: {
+        type: 'object',
+        properties: {
+          summary: {
+            type: 'string',
+            minLength: 1,
+            maxLength: MAX_GOAL_RESULT_SUMMARY_LENGTH,
+            description: 'Concise non-empty completion summary for the active session goal.',
+          },
+          artifacts: {
+            type: 'array',
+            maxItems: MAX_GOAL_RESULT_ARTIFACTS,
+            description:
+              'Optional self-reported artifacts (at most 8) produced or referenced for this goal.',
+            items: {
+              type: 'object',
+              properties: {
+                kind: {
+                  type: 'string',
+                  enum: ['file', 'url', 'note', 'commit', 'other'],
+                },
+                ref: {
+                  type: 'string',
+                  minLength: 1,
+                  maxLength: MAX_GOAL_RESULT_ARTIFACT_REF_LENGTH,
+                },
+                label: {
+                  type: 'string',
+                  minLength: 1,
+                  maxLength: MAX_GOAL_RESULT_ARTIFACT_LABEL_LENGTH,
+                },
+              },
+              required: ['kind', 'ref'],
+              additionalProperties: false,
+            },
+          },
+          checks: {
+            type: 'array',
+            maxItems: MAX_GOAL_RESULT_CHECKS,
+            description:
+              'Optional self-reported verification checks (at most 8) observed for this goal.',
+            items: {
+              type: 'object',
+              properties: {
+                name: {
+                  type: 'string',
+                  minLength: 1,
+                  maxLength: MAX_GOAL_RESULT_CHECK_NAME_LENGTH,
+                },
+                outcome: {
+                  type: 'string',
+                  enum: ['passed', 'failed', 'skipped'],
+                },
+                detail: {
+                  type: 'string',
+                  minLength: 1,
+                  maxLength: MAX_GOAL_RESULT_CHECK_DETAIL_LENGTH,
+                },
+              },
+              required: ['name', 'outcome'],
+              additionalProperties: false,
+            },
+          },
+        },
+        required: ['summary'],
+        additionalProperties: false,
+      },
+      prepareArguments(rawArgs: unknown) {
+        return validateGoalCompleteClaimArgs(rawArgs);
+      },
+      async execute(toolCallId, rawParams, signal) {
+        if (signal?.aborted) {
+          throw new Error('Tool "goal_complete" execution aborted.');
+        }
+        const claim = validateAndScrubGoalCompleteClaim(rawParams, getSecretValues);
+        if (signal?.aborted) {
+          throw new Error('Tool "goal_complete" execution aborted.');
+        }
+        const recorded = sink.onDeclare?.({
+          toolCallId,
+          toolName: 'goal_complete',
+          proposal: {
+            targetStatus: 'completed',
+            toolName: 'goal_complete',
+            text: claim.summary,
+            claim,
+          },
+        });
+        if (recorded !== true) {
+          throw new Error('Goal declaration "goal_complete" cannot be recorded for this run.');
+        }
+        return {
+          content: [
+            {
+              type: 'text',
+              text: 'Declaration "goal_complete" recorded for end-of-run goal settlement. State transitions apply only after the run completes cleanly.',
+            },
+          ],
+          details: { recorded: true, tool: 'goal_complete' },
+        };
+      },
+    },
+  };
+}
+
+function buildReasonDeclarationToolRegistration(params: {
+  readonly toolName: 'goal_blocked' | 'goal_wait';
   readonly label: string;
   readonly description: string;
   readonly fieldDescription: string;
@@ -180,7 +283,7 @@ function buildDeclarationToolRegistration(params: {
   readonly getSecretValues?: () => Iterable<string>;
 }): HostToolRegistration {
   const { toolName, label, description, fieldDescription, sink, getSecretValues } = params;
-  const fieldName = GOAL_TOOL_PARAM_KEY[toolName];
+  const fieldName = 'reason';
   const targetStatus = GOAL_TOOL_TARGET_STATUS[toolName];
 
   return {
@@ -246,7 +349,7 @@ function buildDeclarationToolRegistration(params: {
 
 /**
  * Creates the built-in Goal declaration tools selected for a session.
- * Never exposes `summary`/`reason` in `observableArgs` or tool outputs.
+ * Never exposes `summary`/`artifacts`/`checks`/`reason` in `observableArgs` or tool outputs.
  */
 export function createGoalDeclarationTools(params: {
   readonly enabledTools: ReadonlySet<GoalDeclarationToolName>;
@@ -258,12 +361,7 @@ export function createGoalDeclarationTools(params: {
 
   if (enabledTools.has('goal_complete')) {
     tools.push(
-      buildDeclarationToolRegistration({
-        toolName: 'goal_complete',
-        label: 'Goal Complete',
-        description:
-          'Declare that the active session goal is completed. Takes only { summary } and applies at end-of-run settlement.',
-        fieldDescription: 'Concise non-empty completion summary for the active session goal.',
+      buildGoalCompleteToolRegistration({
         sink,
         ...(getSecretValues !== undefined ? { getSecretValues } : {}),
       })
@@ -271,7 +369,7 @@ export function createGoalDeclarationTools(params: {
   }
   if (enabledTools.has('goal_blocked')) {
     tools.push(
-      buildDeclarationToolRegistration({
+      buildReasonDeclarationToolRegistration({
         toolName: 'goal_blocked',
         label: 'Goal Blocked',
         description:
@@ -284,7 +382,7 @@ export function createGoalDeclarationTools(params: {
   }
   if (enabledTools.has('goal_wait')) {
     tools.push(
-      buildDeclarationToolRegistration({
+      buildReasonDeclarationToolRegistration({
         toolName: 'goal_wait',
         label: 'Goal Wait',
         description:
@@ -306,11 +404,15 @@ export function createGoalDeclarationTools(params: {
 export function buildGoalDeclarationRulesContent(
   usableTools: readonly GoalDeclarationToolName[]
 ): string {
-  const toolSpecs = usableTools.map((name) => `${name}({${GOAL_TOOL_PARAM_KEY[name]}})`);
+  const toolSpecs = usableTools.map((name) =>
+    name === 'goal_complete'
+      ? 'goal_complete({summary, artifacts?, checks?})'
+      : `${name}({${GOAL_TOOL_PARAM_KEY[name]}})`
+  );
   return [
     `Available goal declaration tool(s): ${toolSpecs.join(', ')}.`,
     'Only call a declaration tool when the active goal genuinely reaches that outcome; plain text never changes goal status.',
-    'Do not pass extra fields (such as goalId, revision, sessionId, or runId), and do not emit multiple or conflicting declarations in the same turn.',
+    'Do not pass extra fields (such as goalId, revision, sessionId, runId, resultId, provenance, or verification), and do not emit multiple or conflicting declarations in the same turn.',
   ].join('\n');
 }
 
@@ -322,7 +424,11 @@ export function freezeGoalSettlement(
 
 type TrackerCandidate =
   | { readonly kind: 'none' }
-  | { readonly kind: 'proposal'; readonly proposal: GoalDeclarationProposal }
+  | {
+      readonly kind: 'proposal';
+      readonly proposal: GoalDeclarationProposal;
+      readonly toolCallId: string;
+    }
   | {
       readonly kind: 'rejected';
       readonly reason: GoalSettlementRejectionReason;
@@ -331,7 +437,11 @@ type TrackerCandidate =
 
 export type GoalTrackerSettlementDecision =
   | { readonly action: 'none' }
-  | { readonly action: 'commit'; readonly proposal: GoalDeclarationProposal }
+  | {
+      readonly action: 'commit';
+      readonly proposal: GoalDeclarationProposal;
+      readonly toolCallId: string;
+    }
   | {
       readonly action: 'reject';
       readonly reason: GoalSettlementRejectionReason;
@@ -609,7 +719,11 @@ export class GoalRunDeclarationTracker {
         };
         return;
       }
-      this.#candidate = { kind: 'proposal', proposal: winner.proposal };
+      this.#candidate = {
+        kind: 'proposal',
+        proposal: winner.proposal,
+        toolCallId: winner.toolCallId,
+      };
       return;
     }
 
@@ -663,7 +777,11 @@ export class GoalRunDeclarationTracker {
       };
     }
 
-    return { action: 'commit', proposal };
+    return {
+      action: 'commit',
+      proposal,
+      toolCallId: this.#candidate.toolCallId,
+    };
   }
 
   buildNonCommittedSettlement(params: {

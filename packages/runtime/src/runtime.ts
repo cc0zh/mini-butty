@@ -795,6 +795,7 @@ export async function createSessionRuntime(
 
     createGoal: goalController.createGoal,
     getGoal: goalController.getGoal,
+    getGoalResult: goalController.getGoalResult,
     listGoals: goalController.listGoals,
     updateGoal: goalController.updateGoal,
     pauseGoal: goalController.pauseGoal,

@@ -178,6 +178,7 @@ describe('[Module Unit] Stage 3.3.2-B.1 GoalRunDeclarationTracker state transiti
       ).toEqual({
         action: 'commit',
         proposal: { targetStatus: 'completed', toolName: 'goal_complete', text: 'done' },
+        toolCallId: 'call_ok|fc_ok',
       });
     }
   );
@@ -213,6 +214,7 @@ describe('[Module Unit] Stage 3.3.2-B.1 GoalRunDeclarationTracker state transiti
     ).toEqual({
       action: 'commit',
       proposal: { targetStatus: 'completed', toolName: 'goal_complete', text: 'resubmitted' },
+      toolCallId: 'call_2|fc_2',
     });
   });
 
@@ -226,6 +228,7 @@ describe('[Module Unit] Stage 3.3.2-B.1 GoalRunDeclarationTracker state transiti
     ).toEqual({
       action: 'commit',
       proposal: { targetStatus: 'completed', toolName: 'goal_complete', text: 'survives' },
+      toolCallId: 'call_ov|fc_ov',
     });
   });
 

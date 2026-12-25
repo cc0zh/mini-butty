@@ -85,7 +85,7 @@ export function validateRuntimeDataDir(rawDataDir: string): string {
 }
 
 export function validateIdentifier(
-  kind: 'projectId' | 'sessionId' | 'goalId',
+  kind: 'projectId' | 'sessionId' | 'goalId' | 'resultId',
   raw: string
 ): string {
   if (

@@ -250,6 +250,7 @@ export interface RuntimeGoalSettlement {
   readonly status: GoalSettlementStatus;
   readonly goalId?: string;
   readonly revision?: number;
+  readonly resultId?: string;
   readonly targetStatus?: 'completed' | 'blocked' | 'waiting';
   readonly toolName?: GoalDeclarationToolName;
   readonly reason?: GoalSettlementRejectionReason;
@@ -598,6 +599,58 @@ export type RuntimeUnsubscribe = () => void;
 export type SessionGoalStatus =
   'active' | 'paused' | 'cancelled' | 'completed' | 'blocked' | 'waiting';
 
+export type GoalResultArtifactKind = 'file' | 'url' | 'note' | 'commit' | 'other';
+
+export interface GoalResultArtifact {
+  readonly kind: GoalResultArtifactKind;
+  readonly ref: string;
+  readonly label?: string;
+}
+
+export type GoalResultCheckOutcome = 'passed' | 'failed' | 'skipped';
+
+export interface GoalResultCheck {
+  readonly name: string;
+  readonly outcome: GoalResultCheckOutcome;
+  readonly detail?: string;
+}
+
+export interface GoalResultClaim {
+  readonly summary: string;
+  readonly artifacts?: readonly GoalResultArtifact[];
+  readonly checks?: readonly GoalResultCheck[];
+}
+
+export interface GoalResultProvenance {
+  readonly runId: string;
+  readonly deliveryId: string;
+  readonly toolCallId: string;
+  readonly recordedAt: string;
+}
+
+export type GoalResultVerificationStatus = 'unverified';
+
+export interface GoalResultVerification {
+  readonly status: GoalResultVerificationStatus;
+}
+
+export interface GoalResult {
+  readonly resultId: string;
+  readonly goalId: string;
+  readonly goalRevision: number;
+  readonly sessionId: string;
+  readonly projectId: string;
+  readonly workspace: string;
+  readonly claim: GoalResultClaim;
+  readonly provenance: GoalResultProvenance;
+  readonly verification: GoalResultVerification;
+}
+
+export interface GetGoalResultOptions extends RuntimeSessionLookup {
+  readonly goalId?: string;
+  readonly resultId?: string;
+}
+
 export interface SessionGoal {
   readonly goalId: string;
   readonly sessionId: string;
@@ -612,17 +665,27 @@ export interface SessionGoal {
   readonly cancelledAt?: string;
   readonly completedAt?: string;
   readonly completionSummary?: string;
+  readonly resultId?: string;
   readonly blockedAt?: string;
   readonly blockedReason?: string;
   readonly waitingAt?: string;
   readonly waitingReason?: string;
 }
 
-export interface RuntimeGoalsFile {
+export interface RuntimeGoalsFileV1 {
   readonly schemaVersion: 1;
   readonly updatedAt: string;
   readonly sessions: Record<string, readonly SessionGoal[]>;
 }
+
+export interface RuntimeGoalsFileV2 {
+  readonly schemaVersion: 2;
+  readonly updatedAt: string;
+  readonly sessions: Record<string, readonly SessionGoal[]>;
+  readonly results: Record<string, GoalResult>;
+}
+
+export type RuntimeGoalsFile = RuntimeGoalsFileV1 | RuntimeGoalsFileV2;
 
 export interface CreateSessionGoalOptions extends RuntimeSessionLookup {
   readonly text: string;
@@ -674,6 +737,7 @@ export interface SessionRuntime {
   readSessionMessage(options: ReadSessionMessageOptions): Promise<RuntimeSessionMessageChunk>;
   createGoal(options: CreateSessionGoalOptions): Promise<SessionGoal>;
   getGoal(options: GetSessionGoalOptions): Promise<SessionGoal | undefined>;
+  getGoalResult(options: GetGoalResultOptions): Promise<GoalResult | undefined>;
   listGoals(filter?: ListSessionGoalsFilter): Promise<readonly SessionGoal[]>;
   updateGoal(options: UpdateSessionGoalOptions): Promise<SessionGoal>;
   pauseGoal(options: TransitionSessionGoalOptions): Promise<SessionGoal>;

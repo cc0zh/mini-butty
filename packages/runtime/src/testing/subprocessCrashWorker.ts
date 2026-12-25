@@ -12,6 +12,7 @@ interface WorkerPayload {
   readonly mode:
     | 'normal-turn'
     | 'goal-lifecycle'
+    | 'goal-result-subproc'
     | 'crash-during-tool'
     | 'seed-then-crash-during-tool'
     | 'crash-mid-stream';
@@ -32,6 +33,28 @@ async function main(): Promise<void> {
   let turn = 0;
   const server = await startMockMagpieServer(async (ctx) => {
     turn += 1;
+    if (payload.mode === 'goal-result-subproc') {
+      const bodyStr = JSON.stringify(ctx.request.body);
+      const hasToolOut = bodyStr.includes('function_call_output');
+      if (!hasToolOut) {
+        await sendWireToolCall(ctx, 'openai-responses', {
+          id: 'call_sub_a',
+          name: 'goal_complete',
+          args: {
+            summary: 'Subprocess goal A completed',
+            artifacts: [
+              { kind: 'file', ref: 'src/a.ts', label: 'Primary artifact' },
+              { kind: 'commit', ref: 'abc1234' },
+            ],
+            checks: [{ name: 'unit', outcome: 'passed', detail: '12 passed' }],
+          },
+        });
+        return;
+      }
+      await sendWireText(ctx, 'openai-responses', ['Subprocess A settled']);
+      return;
+    }
+
     if (payload.mode === 'goal-lifecycle') {
       await sendWireText(ctx, 'openai-completions', ['子进程对话保留']);
       return;
@@ -104,7 +127,7 @@ async function main(): Promise<void> {
     project: { projectId: payload.projectId, workspace: payload.workspace },
     magpie: {
       baseUrl: server.baseUrl,
-      api: 'openai-completions',
+      api: payload.mode === 'goal-result-subproc' ? 'openai-responses' : 'openai-completions',
       modelId: 'mock-model',
       apiKey: 'mock-subproc-key',
     },
@@ -112,7 +135,37 @@ async function main(): Promise<void> {
     policy: {
       allowedTools: payload.mode === 'normal-turn' ? [catalogTool.name] : ['side_effect_op'],
     },
+    ...(payload.mode === 'goal-result-subproc' ? { goalDeclarationTools: true } : {}),
   });
+
+  if (payload.mode === 'goal-result-subproc') {
+    const goalA = await runtime.createGoal({
+      projectId: payload.projectId,
+      sessionId: payload.sessionId,
+      goalId: 'goal-subproc-a',
+      text: 'Complete goal A in child process',
+    });
+    const res = await session.send('Finish A now', {
+      runId: 'shared-reusable-run-id',
+      deliveryId: 'subproc-delivery-a',
+    });
+    if (
+      !res.executed ||
+      res.goalSettlement?.status !== 'committed' ||
+      !res.goalSettlement.resultId
+    ) {
+      throw new Error(
+        `Expected committed goalSettlement with resultId, got ${JSON.stringify(res)}`
+      );
+    }
+    const resultIdA = res.goalSettlement.resultId;
+    await runtime.close();
+    await server.close();
+    process.stdout.write(
+      `GOAL_RESULT_DONE:${JSON.stringify({ goalId: goalA.goalId, resultId: resultIdA })}\n`
+    );
+    return;
+  }
 
   if (payload.mode === 'goal-lifecycle') {
     const chatRes = await session.send('子进程伴随对话');

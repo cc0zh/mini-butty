@@ -2,6 +2,13 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { RuntimeError } from './errors.js';
+import {
+  buildGoalResult,
+  findGoalResultForLookup,
+  generateUniqueResultId,
+  parseStrictIsoTimestampMs,
+  validatePersistedGoalResultRecord,
+} from './goalResults.js';
 import { freezeGoalSettlement, isValidGoalDeclarationFinalText } from './goalTools.js';
 import type { SessionRegistry } from './registry.js';
 import {
@@ -14,8 +21,11 @@ import {
 } from './storage.js';
 import type {
   CreateSessionGoalOptions,
+  GetGoalResultOptions,
   GetSessionGoalOptions,
   GoalDeclarationToolName,
+  GoalResult,
+  GoalResultClaim,
   ListSessionGoalsFilter,
   PersistedSessionRecord,
   RuntimeGoalSettlement,
@@ -28,88 +38,8 @@ import type {
 } from './types.js';
 
 const GOALS_FILENAME = 'goals.json';
-
-const STRICT_ISO_TIMESTAMP_PATTERN =
-  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$/u;
-
-const DAYS_IN_MONTH = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
-
-function isLeapYear(year: number): boolean {
-  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
-}
-
-function getDaysInMonth(year: number, month: number): number {
-  if (month === 2 && isLeapYear(year)) {
-    return 29;
-  }
-  return DAYS_IN_MONTH[month - 1] ?? 0;
-}
-
-/**
- * Parses an explicit-timezone ISO-8601/RFC-3339 timestamp (`YYYY-MM-DDTHH:mm:ss(.fff)?(Z|±HH:MM)`)
- * into UTC epoch milliseconds without allowing JavaScript `Date` to silently normalize invalid
- * calendar dates (such as Feb 30, Apr 31, or non-leap Feb 29).
- */
-function parseStrictIsoTimestampMs(raw: string, context: string): number {
-  if (typeof raw !== 'string') {
-    throw new RuntimeError('GOAL_STORE_CORRUPT', `Invalid ${context} timestamp: expected string.`);
-  }
-  const match = STRICT_ISO_TIMESTAMP_PATTERN.exec(raw);
-  if (!match) {
-    throw new RuntimeError(
-      'GOAL_STORE_CORRUPT',
-      `Invalid ${context} timestamp "${raw}": expected strict ISO-8601 with explicit Z or ±HH:MM timezone.`
-    );
-  }
-
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  const hour = Number(match[4]);
-  const minute = Number(match[5]);
-  const second = Number(match[6]);
-  const frac = match[7] ?? '';
-  const tz = match[8];
-  const tzSign = match[9];
-  const tzHour = match[10] !== undefined ? Number(match[10]) : 0;
-  const tzMinute = match[11] !== undefined ? Number(match[11]) : 0;
-
-  if (month < 1 || month > 12) {
-    throw new RuntimeError('GOAL_STORE_CORRUPT', `Invalid ${context} month in "${raw}".`);
-  }
-  const maxDay = getDaysInMonth(year, month);
-  if (day < 1 || day > maxDay) {
-    throw new RuntimeError('GOAL_STORE_CORRUPT', `Invalid ${context} calendar day in "${raw}".`);
-  }
-  if (hour > 23 || minute > 59 || second > 59) {
-    throw new RuntimeError('GOAL_STORE_CORRUPT', `Invalid ${context} time component in "${raw}".`);
-  }
-  if (tz !== 'Z' && (tzHour > 23 || tzMinute > 59)) {
-    throw new RuntimeError('GOAL_STORE_CORRUPT', `Invalid ${context} timezone offset in "${raw}".`);
-  }
-
-  const ms = frac.length > 0 ? Number(frac.padEnd(3, '0').slice(0, 3)) : 0;
-  const tzOffsetMs = tz === 'Z' ? 0 : (tzSign === '+' ? 1 : -1) * (tzHour * 60 + tzMinute) * 60_000;
-  const utcMs = Date.UTC(year, month - 1, day, hour, minute, second, ms) - tzOffsetMs;
-
-  if (!Number.isSafeInteger(utcMs)) {
-    throw new RuntimeError('GOAL_STORE_CORRUPT', `Out-of-range ${context} timestamp "${raw}".`);
-  }
-
-  const verify = new Date(utcMs + tzOffsetMs);
-  if (
-    verify.getUTCFullYear() !== year ||
-    verify.getUTCMonth() + 1 !== month ||
-    verify.getUTCDate() !== day ||
-    verify.getUTCHours() !== hour ||
-    verify.getUTCMinutes() !== minute ||
-    verify.getUTCSeconds() !== second
-  ) {
-    throw new RuntimeError('GOAL_STORE_CORRUPT', `Normalized ${context} timestamp "${raw}".`);
-  }
-
-  return utcMs;
-}
+const GOALS_V1_TOP_LEVEL_KEYS = new Set(['schemaVersion', 'updatedAt', 'sessions']);
+const GOALS_V2_TOP_LEVEL_KEYS = new Set(['schemaVersion', 'updatedAt', 'sessions', 'results']);
 
 function validateGoalTimestampsAndStatus(params: {
   readonly goalId: string;
@@ -400,6 +330,7 @@ function cloneFrozenGoal(goal: SessionGoal): SessionGoal {
     ...(goal.cancelledAt !== undefined ? { cancelledAt: goal.cancelledAt } : {}),
     ...(goal.completedAt !== undefined ? { completedAt: goal.completedAt } : {}),
     ...(goal.completionSummary !== undefined ? { completionSummary: goal.completionSummary } : {}),
+    ...(goal.resultId !== undefined ? { resultId: goal.resultId } : {}),
     ...(goal.blockedAt !== undefined ? { blockedAt: goal.blockedAt } : {}),
     ...(goal.blockedReason !== undefined ? { blockedReason: goal.blockedReason } : {}),
     ...(goal.waitingAt !== undefined ? { waitingAt: goal.waitingAt } : {}),
@@ -465,7 +396,9 @@ function validatePersistedGoalRecord(
   sessionIdKey: string,
   value: unknown,
   indexRecord: PersistedSessionRecord,
-  seenGoalIds: Set<string>
+  seenGoalIds: Set<string>,
+  schemaVersion: 1 | 2,
+  seenReferencedResultIds: Set<string>
 ): SessionGoal {
   if (!isPlainObject(value)) {
     throw new RuntimeError(
@@ -563,7 +496,47 @@ function validatePersistedGoalRecord(
     'waitingReason',
     goalId
   );
+  let resultId: string | undefined;
+  if (value.resultId !== undefined) {
+    if (typeof value.resultId !== 'string') {
+      throw new RuntimeError(
+        'GOAL_STORE_CORRUPT',
+        `Goal "${goalId}" has non-string resultId in goals store.`
+      );
+    }
+    try {
+      resultId = validateIdentifier('resultId', value.resultId);
+    } catch (error) {
+      throw new RuntimeError(
+        'GOAL_STORE_CORRUPT',
+        `Goal "${goalId}" has invalid resultId "${value.resultId}".`,
+        { cause: error }
+      );
+    }
+  }
   const status = value.status as SessionGoalStatus;
+
+  if (resultId !== undefined) {
+    if (schemaVersion !== 2) {
+      throw new RuntimeError(
+        'GOAL_STORE_CORRUPT',
+        `Goal "${goalId}" carries resultId "${resultId}" in schemaVersion 1 goals store.`
+      );
+    }
+    if (status !== 'completed') {
+      throw new RuntimeError(
+        'GOAL_STORE_CORRUPT',
+        `Goal "${goalId}" with non-completed status "${status}" must not carry resultId.`
+      );
+    }
+    if (seenReferencedResultIds.has(resultId)) {
+      throw new RuntimeError(
+        'GOAL_STORE_CORRUPT',
+        `Duplicate referenced resultId "${resultId}" across goals in goals store.`
+      );
+    }
+    seenReferencedResultIds.add(resultId);
+  }
 
   if (status === 'completed' && completionSummary === undefined) {
     throw new RuntimeError(
@@ -629,6 +602,7 @@ function validatePersistedGoalRecord(
     ...(cancelledAt !== undefined ? { cancelledAt } : {}),
     ...(completedAt !== undefined ? { completedAt } : {}),
     ...(completionSummary !== undefined ? { completionSummary } : {}),
+    ...(resultId !== undefined ? { resultId } : {}),
     ...(blockedAt !== undefined ? { blockedAt } : {}),
     ...(blockedReason !== undefined ? { blockedReason } : {}),
     ...(waitingAt !== undefined ? { waitingAt } : {}),
@@ -682,7 +656,7 @@ export function readAndValidateGoalsFile(
 
   if (
     !isPlainObject(parsed) ||
-    parsed.schemaVersion !== 1 ||
+    (parsed.schemaVersion !== 1 && parsed.schemaVersion !== 2) ||
     typeof parsed.updatedAt !== 'string' ||
     !isPlainObject(parsed.sessions)
   ) {
@@ -691,10 +665,28 @@ export function readAndValidateGoalsFile(
       `Goals store "${goalsPath}" has invalid schema structure.`
     );
   }
+  const schemaVersion = parsed.schemaVersion;
+  const allowedTopKeys = schemaVersion === 2 ? GOALS_V2_TOP_LEVEL_KEYS : GOALS_V1_TOP_LEVEL_KEYS;
+  for (const key of Object.keys(parsed)) {
+    if (!allowedTopKeys.has(key)) {
+      throw new RuntimeError(
+        'GOAL_STORE_CORRUPT',
+        `Goals store "${goalsPath}" has unexpected top-level field "${key}" for schemaVersion ${schemaVersion}.`
+      );
+    }
+  }
+  if (schemaVersion === 2 && !isPlainObject(parsed.results)) {
+    throw new RuntimeError(
+      'GOAL_STORE_CORRUPT',
+      `Goals store "${goalsPath}" schemaVersion 2 requires a plain results map.`
+    );
+  }
   parseStrictIsoTimestampMs(parsed.updatedAt, 'goals store header updatedAt');
 
   const sessions: Record<string, SessionGoal[]> = {};
   const seenGoalIds = new Set<string>();
+  const goalsById = new Map<string, SessionGoal>();
+  const seenReferencedResultIds = new Set<string>();
 
   for (const [sessionIdKey, rawList] of Object.entries(parsed.sessions)) {
     let validKey: string;
@@ -726,7 +718,14 @@ export function readAndValidateGoalsFile(
     const validatedList: SessionGoal[] = [];
     let nonTerminalCount = 0;
     for (const item of rawList) {
-      const goal = validatePersistedGoalRecord(validKey, item, indexRecord, seenGoalIds);
+      const goal = validatePersistedGoalRecord(
+        validKey,
+        item,
+        indexRecord,
+        seenGoalIds,
+        schemaVersion,
+        seenReferencedResultIds
+      );
       if (!isTerminalGoalStatus(goal.status)) {
         nonTerminalCount += 1;
         if (nonTerminalCount > 1) {
@@ -736,6 +735,7 @@ export function readAndValidateGoalsFile(
           );
         }
       }
+      goalsById.set(goal.goalId, goal);
       validatedList.push(goal);
     }
 
@@ -744,10 +744,41 @@ export function readAndValidateGoalsFile(
     }
   }
 
+  if (schemaVersion === 1) {
+    return {
+      schemaVersion: 1,
+      updatedAt: parsed.updatedAt,
+      sessions,
+    };
+  }
+
+  const results: Record<string, GoalResult> = {};
+  for (const [resultIdKey, rawResult] of Object.entries(
+    parsed.results as Record<string, unknown>
+  )) {
+    const validatedResult = validatePersistedGoalResultRecord({
+      resultIdKey,
+      value: rawResult,
+      goalsById,
+      indexSnapshot,
+    });
+    results[validatedResult.resultId] = validatedResult;
+  }
+
+  for (const referencedResultId of seenReferencedResultIds) {
+    if (!Object.hasOwn(results, referencedResultId)) {
+      throw new RuntimeError(
+        'GOAL_STORE_CORRUPT',
+        `Goals store references missing GoalResult "${referencedResultId}".`
+      );
+    }
+  }
+
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     updatedAt: parsed.updatedAt,
     sessions,
+    results,
   };
 }
 
@@ -785,7 +816,10 @@ export class SerializedGoalStore {
   }
 
   async mutate<T>(
-    mutator: (draft: { sessions: Record<string, SessionGoal[]> }, index: RuntimeIndexFile) => T,
+    mutator: (
+      draft: { sessions: Record<string, SessionGoal[]>; results?: Record<string, GoalResult> },
+      index: RuntimeIndexFile
+    ) => T,
     options?: {
       readonly onCommitted?: (result: T, committed: RuntimeGoalsFile) => void;
     }
@@ -801,7 +835,7 @@ export class SerializedGoalStore {
 
   async tryMutate<T>(
     mutator: (
-      draft: { sessions: Record<string, SessionGoal[]> },
+      draft: { sessions: Record<string, SessionGoal[]>; results?: Record<string, GoalResult> },
       index: RuntimeIndexFile
     ) => { readonly commit: boolean; readonly result: T },
     options?: {
@@ -823,9 +857,16 @@ export class SerializedGoalStore {
       for (const [sid, list] of Object.entries(current.sessions)) {
         draftSessions[sid] = [...list];
       }
+      const draft: {
+        sessions: Record<string, SessionGoal[]>;
+        results?: Record<string, GoalResult>;
+      } = {
+        sessions: draftSessions,
+        ...(current.schemaVersion === 2 ? { results: { ...current.results } } : {}),
+      };
 
       const index = this.#getIndexSnapshot();
-      const decision = mutator({ sessions: draftSessions }, index);
+      const decision = mutator(draft, index);
       if (!decision.commit) {
         outcome = decision.result;
         return;
@@ -843,11 +884,32 @@ export class SerializedGoalStore {
           }
         }
       }
-      const next: RuntimeGoalsFile = {
-        schemaVersion: 1,
-        updatedAt: new Date(Math.max(Date.now(), floorMs)).toISOString(),
-        sessions: draftSessions,
-      };
+      if (draft.results !== undefined) {
+        for (const result of Object.values(draft.results)) {
+          const recordedMs = parseStrictIsoTimestampMs(
+            result.provenance.recordedAt,
+            `goalResult "${result.resultId}" recordedAt`
+          );
+          if (recordedMs > floorMs) {
+            floorMs = recordedMs;
+          }
+        }
+      }
+
+      const nextUpdatedAt = new Date(Math.max(Date.now(), floorMs)).toISOString();
+      const next: RuntimeGoalsFile =
+        draft.results !== undefined
+          ? {
+              schemaVersion: 2,
+              updatedAt: nextUpdatedAt,
+              sessions: draftSessions,
+              results: draft.results,
+            }
+          : {
+              schemaVersion: 1,
+              updatedAt: nextUpdatedAt,
+              sessions: draftSessions,
+            };
       writeJsonAtomically(join(this.#dataDir, GOALS_FILENAME), next, 'runtime goals');
       this.#cached = next;
       outcome = decision.result;
@@ -892,6 +954,10 @@ export interface SettleSessionGoalOptions {
   readonly targetStatus: 'completed' | 'blocked' | 'waiting';
   readonly toolName: GoalDeclarationToolName;
   readonly text: string;
+  readonly claim?: GoalResultClaim;
+  readonly runId?: string;
+  readonly deliveryId?: string;
+  readonly toolCallId?: string;
   readonly canCommit: () => boolean;
   readonly isInvalidated?: () => boolean;
 }
@@ -899,6 +965,7 @@ export interface SettleSessionGoalOptions {
 export interface GoalController {
   createGoal(options: CreateSessionGoalOptions): Promise<SessionGoal>;
   getGoal(options: GetSessionGoalOptions): Promise<SessionGoal | undefined>;
+  getGoalResult(options: GetGoalResultOptions): Promise<GoalResult | undefined>;
   listGoals(filter?: ListSessionGoalsFilter): Promise<readonly SessionGoal[]>;
   updateGoal(options: UpdateSessionGoalOptions): Promise<SessionGoal>;
   pauseGoal(options: TransitionSessionGoalOptions): Promise<SessionGoal>;
@@ -1135,6 +1202,54 @@ export function createGoalController(params: {
       }
       const latest = list[list.length - 1];
       return latest ? cloneFrozenGoal(latest) : undefined;
+    },
+
+    async getGoalResult(options: GetGoalResultOptions): Promise<GoalResult | undefined> {
+      assertOpen();
+      const identity = parseLookup(options, 'getGoalResult');
+      const goalId =
+        options.goalId !== undefined ? validateIdentifier('goalId', options.goalId) : undefined;
+      const resultId =
+        options.resultId !== undefined
+          ? validateIdentifier('resultId', options.resultId)
+          : undefined;
+      if (goalId === undefined && resultId === undefined) {
+        throw new RuntimeError(
+          'INVALID_CONFIG',
+          'getGoalResult requires at least one of "goalId" or "resultId".'
+        );
+      }
+
+      const slot = registry.getSlot(identity.sessionId);
+      if (slot) {
+        registry.verifySlotOwnership(
+          slot,
+          identity.sessionId,
+          identity.projectId,
+          identity.workspace
+        );
+      }
+
+      const record = getIndexSnapshot().sessions[identity.sessionId];
+      if (!record) {
+        if (slot?.kind === 'opening') {
+          return undefined;
+        }
+        throw new RuntimeError(
+          'SESSION_NOT_FOUND',
+          `Session "${identity.sessionId}" was not found.`
+        );
+      }
+      verifySessionOwnership(record, identity.projectId, identity.workspace);
+
+      return findGoalResultForLookup({
+        goalsFile: goalStore.getSnapshot(),
+        projectId: identity.projectId,
+        sessionId: identity.sessionId,
+        ...(identity.workspace !== undefined ? { workspace: identity.workspace } : {}),
+        ...(goalId !== undefined ? { goalId } : {}),
+        ...(resultId !== undefined ? { resultId } : {}),
+      });
     },
 
     async listGoals(filter?: ListSessionGoalsFilter): Promise<readonly SessionGoal[]> {
@@ -1467,24 +1582,60 @@ export function createGoalController(params: {
             }
 
             const now = resolveMonotonicGoalTimestamp(existing);
+            const nextRevision = existing.revision + 1;
             const nextBase = {
               goalId: existing.goalId,
               sessionId: existing.sessionId,
               projectId: existing.projectId,
               workspace: existing.workspace,
               text: existing.text,
-              revision: existing.revision + 1,
+              revision: nextRevision,
               createdAt: existing.createdAt,
               updatedAt: now,
             };
 
             let next: SessionGoal;
+            let resultId: string | undefined;
             if (options.targetStatus === 'completed') {
+              if (
+                options.claim === undefined ||
+                options.runId === undefined ||
+                options.deliveryId === undefined ||
+                options.toolCallId === undefined
+              ) {
+                return {
+                  commit: false,
+                  result: freezeGoalSettlement({
+                    status: 'rejected',
+                    reason: 'incomplete_evidence',
+                    goalId: existing.goalId,
+                    targetStatus: options.targetStatus,
+                    toolName: options.toolName,
+                  }),
+                };
+              }
+              const existingResults = draft.results ?? {};
+              resultId = generateUniqueResultId(existingResults);
+              const goalResult = buildGoalResult({
+                resultId,
+                goal: existing,
+                nextRevision,
+                claim: options.claim,
+                runId: options.runId,
+                deliveryId: options.deliveryId,
+                toolCallId: options.toolCallId,
+                recordedAt: now,
+              });
+              draft.results = {
+                ...existingResults,
+                [resultId]: goalResult,
+              };
               next = {
                 ...nextBase,
                 status: 'completed',
                 completedAt: now,
-                completionSummary: options.text,
+                completionSummary: options.claim.summary,
+                resultId,
               };
             } else if (options.targetStatus === 'blocked') {
               next = {
@@ -1511,6 +1662,7 @@ export function createGoalController(params: {
                 status: 'committed',
                 goalId: next.goalId,
                 revision: next.revision,
+                ...(resultId !== undefined ? { resultId } : {}),
                 targetStatus: options.targetStatus,
                 toolName: options.toolName,
               }),

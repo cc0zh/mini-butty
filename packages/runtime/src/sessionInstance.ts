@@ -1396,6 +1396,10 @@ export class RuntimeSessionImpl implements RuntimeSession {
             targetStatus: decision.proposal.targetStatus,
             toolName: decision.proposal.toolName,
             text: decision.proposal.text,
+            ...(decision.proposal.claim !== undefined ? { claim: decision.proposal.claim } : {}),
+            runId: active.runId,
+            ...(active.deliveryId !== undefined ? { deliveryId: active.deliveryId } : {}),
+            toolCallId: decision.toolCallId,
             canCommit: canCommitRun,
             isInvalidated: () => active.goalInvalidated === true,
           });

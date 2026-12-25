@@ -114,4 +114,20 @@
 - **六态持久化与受控恢复/编辑（`src/goals.ts`）**：
   - `completed` 为终态（记录 `completedAt` 与 `completionSummary`），不可变并释放非终态槽位；`blocked` / `waiting`（各自记录 `blockedAt`+`blockedReason` / `waitingAt`+`waitingReason`）占未结束槽位，支持显式 `resumeGoal`（转 `active` 并清除不相容字段，不自动运行）与 `cancelGoal`（转 `cancelled` 并清除不相容字段）；允许 `updateGoal` 编辑 `blocked`/`waiting` 正文并推进 `revision` 与 `updatedAt`，保留原状态、原原因与原进入时间（重载允许 `blockedAt`/`waitingAt` 早于 `updatedAt`），并持续拦截损坏状态组合与非法时间戳。
   - **升级读取兼容（3.3.2-B.1）**：读取端 `readAndValidateGoalsFile` 继续仅校验既有 `completionSummary`/`blockedReason`/`waitingReason` 为非空白且无 NUL 的字符串而不对其套用 `4000` 新写上界，从而无损兼容 `185bd47` 合法写出的脱敏超长记录（不在开库时重写或丢弃，支持编辑旧 `blocked`/`waiting` 正文并保留原原因与进入时间、继续写入其他正常记录及二次重启，且不弱化原有损坏检测与锁释放）。
-  - **范围限制**：本阶段不包含 3.3.2-C、产物证据、`GoalResult`、自动续跑/唤醒、秘书编排或 `runId`→`entryId` 映射。
+  - **范围限制**：本阶段不包含产物证据、`GoalResult`、自动续跑/唤醒、秘书编排或 `runId`→`entryId` 映射。
+
+13. **结构化 GoalResult、同文件原子升级与按 ID 查询（阶段 3.3.2-C）**
+
+- **扩展 `goal_complete` 与载荷边界（`src/goalResults.ts`、`src/goalTools.ts`）**：
+  - 仅扩展内置 `goal_complete`，保留 `{summary}` 最小调用并可选接收 `artifacts`（最多 `8` 项：`{kind:'file'|'url'|'note'|'commit'|'other', ref:1..512, label?:1..200}`）与 `checks`（最多 `8` 项：`{name:1..200, outcome:'passed'|'failed'|'skipped', detail?:1..500}`）；`summary` 必填 `1..4000` UTF-16 码元，所有文本按 UTF-16 码元计数并拒绝纯空白与 NUL，整个 `claim` 序列化 JSON 不超过 `24 KiB` UTF-8；`goal_blocked`/`goal_wait` 仍只接收 `{reason}`。
+  - 在 `prepareArguments` 阶段先于 Pi 类型强转和 `null` 丢弃校验原始嵌套类型、严格数组/普通对象、枚举值与内外层白名单（拒绝未知字段与伪造系统字段）；`execute` 阶段对每个自由文本字段递归执行敏感值脱敏并在原输入与脱敏后复检字段上界及 `24 KiB` 总量，失败不静默截断、不回显敏感参数、不记录有效声明，允许后续回合合法重提。`claim` 仅保存模型自报内容，Runtime 不读盘、不执行检查、不联网验证。
+- **结果构造、来源归因与结算发布（`src/goals.ts`）**：
+  - 仅当真实内置 `goal_complete` 通过回合批次裁决并在 `SerializedGoalStore` 串行队列内复核同一 `active` `goalId` + 绑定 `revision` 后，才在同一次原子写盘中构造并发布不可变 `GoalResult`（即使只传 `{summary}` 也生成）：含 Runtime 生成的唯一稳定 UUID `resultId`、`goalId`、完成后 `goalRevision`、`sessionId`、`projectId`、`workspace`、`claim`、`provenance:{runId, deliveryId, toolCallId, recordedAt}`（保留 Responses 复合 `toolCallId` 全串，`recordedAt` 与单调钳位 `completedAt` 同源）与 `verification:{status:'unverified'}`。
+  - 失败、冲突、撤回、取消、版本变更或 `blocked`/`waiting` 均不生成可见结果；同实例 `deliveryId` 去重命中返回原 `resultId`（不重复结算，不承诺跨实例防重）。保留先 `index.json` 后 `goals.json` 的结算顺序，提交完成后 `run_settled` 及下一条排队运行方可观察到结果与目标终态。
+  - `SessionGoal` 保留 `completionSummary` 并新增轻量 `resultId`；`RuntimeGoalSettlement` 与 `run_settled` 仅新增轻量 `resultId`，列表/历史/队列/工具回填/投递缓存均不传播 `claim`、`toolCallId` 或敏感参数（原版 Pi JSONL 隐私边界不变）。
+- **v1/v2 原子演进、读取校验与降级保护**：
+  - `<dataDir>/goals.json` 读兼容 `schemaVersion: 1` 与 `2`。只读或无结构化结果写入时不主动升版；首次成功写入新 `GoalResult` 时在顶层 `results` 映射写入明细并原子升至 `schemaVersion: 2`，之后所有变更保持 v2 与历史 `results`。
+  - 旧版仅含 `completionSummary` 的已完成目标继续可读且绝不臆造来源/结果，同时保留 3.3.2-B.1 的 `11000` 码元旧记录与时间回拨兼容。读取端严格校验键/ID、会话/项目/工作区归属、目标状态与 `goalRevision`/`recordedAt`、`claim.summary === completionSummary` 与一对一引用完整性，损坏时拒绝覆盖并释放目录锁；旧版（`14246a4`）遇到 v2 时因 `schemaVersion !== 1` 明确以 `GOAL_STORE_CORRUPT` 拒开、不改数据且释放锁，避免静默丢弃 `results`。
+- **受控查询入口与范围边界**：
+  - `runtime.getGoalResult({projectId, sessionId, workspace?, goalId?, resultId?})` 要求 `goalId`/`resultId` 至少提供一个，两者同传须一致匹配；先校验运行时状态、身份合法性与会话/项目/工作区归属（语义同 `getGoal`），对无结果、未完成、旧目标、不匹配或跨会话键返回 `undefined`（绝不回落最新结果），返回深冻结隔离副本且不加载 Host、不读取历史或产物文件。
+  - 发现仍通过 `listGoals` 完成，不提供 `listGoalResults`；不包含 Task、Assignment、attemptId、TaskResult、`reopenGoal`、核验/关单、自动续跑/唤醒、工作流、`runId`→`entryId` 或 SQLite。

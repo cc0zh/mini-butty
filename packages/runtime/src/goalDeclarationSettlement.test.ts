@@ -482,6 +482,7 @@ describe('[Runtime Contract] Stage 3.3.2-B Goal declaration tools, batch adjudic
         status: 'committed',
         goalId: 'g-main',
         revision: 8,
+        resultId: expect.any(String),
         targetStatus: 'completed',
         toolName: 'goal_complete',
       });
@@ -837,6 +838,7 @@ describe('[Runtime Contract] Stage 3.3.2-B Goal declaration tools, batch adjudic
         status: 'committed',
         goalId: g1.goalId,
         revision: 2,
+        resultId: expect.any(String),
         targetStatus: 'completed',
         toolName: 'goal_complete',
       });
@@ -878,6 +880,7 @@ describe('[Runtime Contract] Stage 3.3.2-B Goal declaration tools, batch adjudic
           status: 'committed',
           goalId: g2.goalId,
           revision: 4,
+          resultId: expect.any(String),
           targetStatus: 'completed',
           toolName: 'goal_complete',
         });
@@ -1847,6 +1850,7 @@ describe('[Runtime Contract] Stage 3.3.2-B Goal declaration tools, batch adjudic
         status: 'committed',
         goalId: g1.goalId,
         revision: 2,
+        resultId: expect.any(String),
         targetStatus: 'completed',
         toolName: 'goal_complete',
       });
@@ -2002,6 +2006,7 @@ describe('[Runtime Contract] Stage 3.3.2-B Goal declaration tools, batch adjudic
         status: 'committed',
         goalId: g1.goalId,
         revision: 2,
+        resultId: expect.any(String),
         targetStatus: 'completed',
         toolName: 'goal_complete',
       });
@@ -2234,6 +2239,7 @@ describe('[Runtime Contract] Stage 3.3.2-B Goal declaration tools, batch adjudic
       status: 'committed',
       goalId: g1.goalId,
       revision: 4,
+      resultId: expect.any(String),
       targetStatus: 'completed',
       toolName: 'goal_complete',
     });
@@ -2288,6 +2294,7 @@ describe('[Runtime Contract] Stage 3.3.2-B Goal declaration tools, batch adjudic
       status: 'committed',
       goalId: g2.goalId,
       revision: 2,
+      resultId: expect.any(String),
       targetStatus: 'completed',
       toolName: 'goal_complete',
     });
