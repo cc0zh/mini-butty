@@ -1091,8 +1091,11 @@ export interface RuntimeTracesFile {
 }
 
 export interface GetExecutionTraceOptions extends RuntimeSessionLookup {
-  readonly executionId?: string;
+  /** Required stable execution identity from send/enqueue receipt or runtime event. */
+  readonly executionId: string;
+  /** Optional strict cross-check qualifier; never falls back if executionId does not match. */
   readonly runId?: string;
+  /** Optional strict cross-check qualifier; never falls back if executionId does not match. */
   readonly deliveryId?: string;
 }
 
@@ -1117,8 +1120,11 @@ export interface ListExecutionTracesResult {
 }
 
 export interface ReadExecutionMessagesOptions extends RuntimeSessionLookup {
-  readonly executionId?: string;
+  /** Required stable execution identity from send/enqueue receipt or runtime event. */
+  readonly executionId: string;
+  /** Optional strict cross-check qualifier; never falls back if executionId does not match. */
   readonly runId?: string;
+  /** Optional strict cross-check qualifier; never falls back if executionId does not match. */
   readonly deliveryId?: string;
   /** Maximum Unicode code points per message preview. Default: `2000`, hard max: `20000`. */
   readonly previewMaxChars?: number;
@@ -1162,6 +1168,7 @@ export type ReadExecutionMessagesResult =
       readonly workspace: string;
       readonly offsetUnit: MessageOffsetUnit;
       readonly reason:
+        | 'missing_execution_id'
         | 'execution_not_found'
         | 'boundary_unprovable'
         | 'execution_unsettled'

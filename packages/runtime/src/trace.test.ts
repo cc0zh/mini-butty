@@ -545,31 +545,73 @@ describe('[Contract / Host & Runtime] M3.4 Lightweight Trace & Entry Association
       const rt2 = await createSessionRuntime({ dataDir: env.dataDir });
       runtimes.push(rt2);
 
-      // Querying ambiguous shared runId MUST NOT guess latest!
-      const ambigTrace = await rt2.getExecutionTrace({
+      // Weak keys (runId / deliveryId) are window-filter candidates only; exact APIs require executionId!
+      const listSharedRun = await rt2.listExecutionTraces({
         projectId: project.projectId,
         sessionId: 'sess-assoc',
         runId: 'shared-run',
       });
-      expect(ambigTrace.status).toBe('ambiguous');
-      if (ambigTrace.status === 'ambiguous') {
-        expect(ambigTrace.matchingExecutionIds).toHaveLength(3);
-      }
+      expect(listSharedRun.status).toBe('ok');
+      expect(listSharedRun.traces).toHaveLength(3);
 
-      const ambigMsgs = await rt2.readExecutionMessages({
-        projectId: project.projectId,
-        sessionId: 'sess-assoc',
-        runId: 'shared-run',
-      });
-      expect(ambigMsgs.status).toBe('ambiguous');
-
-      // Querying reused deliveryId after reopen is also ambiguous unless disambiguated by executionId!
-      const ambigDelivery = await rt2.getExecutionTrace({
+      const listReusedDelivery = await rt2.listExecutionTraces({
         projectId: project.projectId,
         sessionId: 'sess-assoc',
         deliveryId: 'd-one-a',
       });
-      expect(ambigDelivery.status).toBe('ambiguous');
+      expect(listReusedDelivery.status).toBe('ok');
+      expect(listReusedDelivery.traces).toHaveLength(2);
+
+      await expect(
+        rt2.getExecutionTrace({
+          projectId: project.projectId,
+          sessionId: 'sess-assoc',
+          runId: 'shared-run',
+        } as unknown as Parameters<typeof rt2.getExecutionTrace>[0])
+      ).rejects.toMatchObject({ code: 'INVALID_CONFIG' });
+
+      const missingExecMsgs = await rt2.readExecutionMessages({
+        projectId: project.projectId,
+        sessionId: 'sess-assoc',
+        runId: 'shared-run',
+      } as unknown as Parameters<typeof rt2.readExecutionMessages>[0]);
+      expect(missingExecMsgs).toMatchObject({
+        status: 'unassociated',
+        reason: 'missing_execution_id',
+        items: [],
+      });
+
+      await expect(
+        rt2.getExecutionTrace({
+          projectId: project.projectId,
+          sessionId: 'sess-assoc',
+          deliveryId: 'd-one-a',
+        } as unknown as Parameters<typeof rt2.getExecutionTrace>[0])
+      ).rejects.toMatchObject({ code: 'INVALID_CONFIG' });
+
+      // Cross-check mismatch never falls back even when executionId itself is valid
+      if (rZero.executed && rZero.executionId) {
+        expect(
+          await rt2.getExecutionTrace({
+            projectId: project.projectId,
+            sessionId: 'sess-assoc',
+            executionId: rZero.executionId,
+            runId: 'wrong-run',
+          })
+        ).toEqual({ status: 'not_found' });
+        expect(
+          await rt2.readExecutionMessages({
+            projectId: project.projectId,
+            sessionId: 'sess-assoc',
+            executionId: rZero.executionId,
+            deliveryId: 'wrong-delivery',
+          })
+        ).toMatchObject({
+          status: 'unassociated',
+          reason: 'execution_not_found',
+          items: [],
+        });
+      }
 
       // Disambiguating by executionId works across compaction & restart for 0, 1, and N replies!
       if (rZero.executed && rZero.executionId) {
@@ -876,9 +918,17 @@ describe('[Contract / Host & Runtime] M3.4 Lightweight Trace & Entry Association
       project,
       magpie,
     });
+    let firstBoundExecId = '';
+    let latestBoundExecId = '';
     for (let i = 0; i < MAX_TRACE_RECORDS_PER_SESSION + 6; i += 1) {
       const r = await sBounded.send(`msg-${i}`, { runId: `r-bound-${i}` });
       expect(r.executed).toBe(true);
+      if (r.executed && r.executionId) {
+        if (i === 0) {
+          firstBoundExecId = r.executionId;
+        }
+        latestBoundExecId = r.executionId;
+      }
     }
     const allListed = await rtBounded.listExecutionTraces({
       projectId: project.projectId,
@@ -892,12 +942,23 @@ describe('[Contract / Host & Runtime] M3.4 Lightweight Trace & Entry Association
       await rtBounded.getExecutionTrace({
         projectId: project.projectId,
         sessionId: 'sess-bounded',
+        executionId: firstBoundExecId,
         runId: 'r-bound-0',
       })
     ).toEqual({ status: 'not_found' });
+    expect(
+      (
+        await rtBounded.listExecutionTraces({
+          projectId: project.projectId,
+          sessionId: 'sess-bounded',
+          runId: 'r-bound-0',
+        })
+      ).traces
+    ).toEqual([]);
     const latestTrace = await rtBounded.getExecutionTrace({
       projectId: project.projectId,
       sessionId: 'sess-bounded',
+      executionId: latestBoundExecId,
       runId: `r-bound-${MAX_TRACE_RECORDS_PER_SESSION + 5}`,
     });
     expect(latestTrace.status).toBe('found');
@@ -1082,9 +1143,11 @@ describe('[Contract / Host & Runtime] M3.4 Lightweight Trace & Entry Association
     setTimeout(() => abortCtrl.abort(), 30);
     const rAbort = await pAbort;
     expect(rAbort.executed && rAbort.outcome).toBe('aborted');
+    const abortExecId = rAbort.executed ? (rAbort.executionId ?? '') : '';
     const abortTrace = await rt.getExecutionTrace({
       projectId: 'proj-A',
       sessionId: 'sess-auto',
+      executionId: abortExecId,
       runId: 'r-abort',
     });
     expect(abortTrace.status === 'found' && abortTrace.trace.reasonCode).toBe(
@@ -1098,9 +1161,11 @@ describe('[Contract / Host & Runtime] M3.4 Lightweight Trace & Entry Association
     }, 30);
     const rSessAbort = await pSessionAbort;
     expect(rSessAbort.executed && rSessAbort.outcome).toBe('aborted');
+    const sessAbortExecId = rSessAbort.executed ? (rSessAbort.executionId ?? '') : '';
     const sessAbortTrace = await rt.getExecutionTrace({
       projectId: 'proj-A',
       sessionId: 'sess-auto',
+      executionId: sessAbortExecId,
       runId: 'r-sess-abort',
     });
     expect(sessAbortTrace.status === 'found' && sessAbortTrace.trace.reasonCode).toBe(
@@ -1109,13 +1174,23 @@ describe('[Contract / Host & Runtime] M3.4 Lightweight Trace & Entry Association
 
     // Ownership, query validation, and closed-runtime checks
     await expect(
-      rt.getExecutionTrace({ projectId: 'proj-A', sessionId: 'sess-auto' })
+      rt.getExecutionTrace({
+        projectId: 'proj-A',
+        sessionId: 'sess-auto',
+      } as unknown as Parameters<typeof rt.getExecutionTrace>[0])
+    ).rejects.toMatchObject({ code: 'INVALID_CONFIG' });
+    await expect(
+      rt.getExecutionTrace({
+        projectId: 'proj-A',
+        sessionId: 'sess-auto',
+        executionId: '   ',
+      })
     ).rejects.toMatchObject({ code: 'INVALID_CONFIG' });
     await expect(
       rt.getExecutionTrace({
         projectId: 'wrong-proj',
         sessionId: 'sess-auto',
-        runId: 'r-abort',
+        executionId: abortExecId,
       })
     ).rejects.toMatchObject({ code: 'PROJECT_MISMATCH' });
     await expect(
@@ -1133,9 +1208,13 @@ describe('[Contract / Host & Runtime] M3.4 Lightweight Trace & Entry Association
     releaseHung.resolve();
     await pHung.catch(() => undefined);
 
+    const hungStarted = allEvents.find((e) => e.type === 'run_started' && e.runId === 'r-hung');
+    const hungExecId =
+      hungStarted && 'executionId' in hungStarted ? (hungStarted.executionId ?? '') : '';
     const hungTrace = await rt.getExecutionTrace({
       projectId: 'proj-B',
       sessionId: 'sess-other',
+      executionId: hungExecId,
       runId: 'r-hung',
     });
     expect(hungTrace.status).toBe('found');
@@ -1156,6 +1235,7 @@ describe('[Contract / Host & Runtime] M3.4 Lightweight Trace & Entry Association
     const hungMsgs = await rt.readExecutionMessages({
       projectId: 'proj-B',
       sessionId: 'sess-other',
+      executionId: hungExecId,
       runId: 'r-hung',
     });
     expect(hungMsgs).toMatchObject({
@@ -1169,8 +1249,172 @@ describe('[Contract / Host & Runtime] M3.4 Lightweight Trace & Entry Association
       rt.getExecutionTrace({
         projectId: 'proj-A',
         sessionId: 'sess-auto',
-        runId: 'r-abort',
+        executionId: abortExecId,
       })
     ).rejects.toMatchObject({ code: 'RUNTIME_CLOSED' });
+  });
+
+  it('rejects weak-key readExecutionMessages/getExecutionTrace after window eviction and reopen instead of returning a newer execution', async () => {
+    const env = createIsolatedEnv('mb-trace-evict-weak-');
+    cleanups.push(() => env.cleanup());
+
+    let seqReply = 0;
+    const server = await startMockMagpieServer(async (ctx) => {
+      const userText = getLastWireUserText(ctx, 'openai-completions');
+      seqReply += 1;
+      await sendWireText(ctx, 'openai-completions', [`REPLY_${userText}_${seqReply}`]);
+    });
+    servers.push(server);
+
+    const magpie = {
+      baseUrl: server.baseUrl,
+      api: 'openai-completions' as const,
+      modelId: 'mock-model',
+      apiKey: 'mock-key-evict',
+    };
+    const project = { projectId: 'proj-evict', workspace: env.root };
+
+    const rt1 = await createSessionRuntime({ dataDir: env.dataDir });
+    runtimes.push(rt1);
+    const s1 = await rt1.createSession({ sessionId: 'sess-evict', project, magpie });
+
+    // #1: shared weak keys runId + deliveryId
+    const res1 = await s1.send('FIRST', {
+      runId: 'shared-evict-run',
+      deliveryId: 'shared-evict-deliv',
+    });
+    expect(res1.executed).toBe(true);
+    const execId1 = res1.executed ? (res1.executionId ?? '') : '';
+    const entryId1 = res1.executed ? (res1.assistantEntryIds?.[0] ?? '') : '';
+    expect(execId1.length).toBeGreaterThan(0);
+    expect(entryId1.length).toBeGreaterThan(0);
+
+    // #2..#67: push #1 out of the 64-entry trace window
+    for (let i = 2; i <= MAX_TRACE_RECORDS_PER_SESSION + 3; i += 1) {
+      const filler = await s1.send(`FILLER_${i}`, { runId: `filler-${i}` });
+      expect(filler.executed).toBe(true);
+    }
+
+    // Unload + reopen in new Runtime, then #68 reuses BOTH runId and deliveryId
+    await rt1.close();
+    const rt2 = await createSessionRuntime({ dataDir: env.dataDir });
+    runtimes.push(rt2);
+    const s2 = await rt2.openSession({ sessionId: 'sess-evict', project, magpie });
+    const res68 = await s2.send('LATEST', {
+      runId: 'shared-evict-run',
+      deliveryId: 'shared-evict-deliv',
+    });
+    expect(res68.executed).toBe(true);
+    const execId68 = res68.executed ? (res68.executionId ?? '') : '';
+    const entryId68 = res68.executed ? (res68.assistantEntryIds?.[0] ?? '') : '';
+    expect(execId68).not.toBe(execId1);
+
+    // 1. Weak-key calls without executionId MUST NOT falsely resolve to #68!
+    const weakRunOnly = await rt2.readExecutionMessages({
+      projectId: project.projectId,
+      sessionId: 'sess-evict',
+      runId: 'shared-evict-run',
+    } as never);
+    expect(weakRunOnly).toMatchObject({
+      status: 'unassociated',
+      reason: 'missing_execution_id',
+      items: [],
+    });
+
+    const weakCombo = await rt2.readExecutionMessages({
+      projectId: project.projectId,
+      sessionId: 'sess-evict',
+      runId: 'shared-evict-run',
+      deliveryId: 'shared-evict-deliv',
+    } as never);
+    expect(weakCombo).toMatchObject({
+      status: 'unassociated',
+      reason: 'missing_execution_id',
+      items: [],
+    });
+
+    await expect(
+      rt2.getExecutionTrace({
+        projectId: project.projectId,
+        sessionId: 'sess-evict',
+        runId: 'shared-evict-run',
+        deliveryId: 'shared-evict-deliv',
+      } as never)
+    ).rejects.toMatchObject({ code: 'INVALID_CONFIG' });
+
+    // 2. Evicted old stable executionId -> explicitly unassociated / not_found (no fallback to #68)
+    expect(
+      await rt2.readExecutionMessages({
+        projectId: project.projectId,
+        sessionId: 'sess-evict',
+        executionId: execId1,
+      })
+    ).toMatchObject({
+      status: 'unassociated',
+      reason: 'execution_not_found',
+      items: [],
+    });
+    expect(
+      await rt2.getExecutionTrace({
+        projectId: project.projectId,
+        sessionId: 'sess-evict',
+        executionId: execId1,
+      })
+    ).toEqual({ status: 'not_found' });
+
+    // 3. Mismatched combination (valid executionId + wrong runId / deliveryId) -> no fallback
+    expect(
+      await rt2.readExecutionMessages({
+        projectId: project.projectId,
+        sessionId: 'sess-evict',
+        executionId: execId68,
+        runId: 'wrong-run',
+      })
+    ).toMatchObject({
+      status: 'unassociated',
+      reason: 'execution_not_found',
+      items: [],
+    });
+    expect(
+      await rt2.getExecutionTrace({
+        projectId: project.projectId,
+        sessionId: 'sess-evict',
+        executionId: execId68,
+        deliveryId: 'wrong-deliv',
+      })
+    ).toEqual({ status: 'not_found' });
+
+    // 4. Current stable executionId + matching combo -> resolves #68 exactly
+    const exact68 = await rt2.readExecutionMessages({
+      projectId: project.projectId,
+      sessionId: 'sess-evict',
+      executionId: execId68,
+      runId: 'shared-evict-run',
+      deliveryId: 'shared-evict-deliv',
+    });
+    expect(exact68.status).toBe('resolved');
+    if (exact68.status === 'resolved') {
+      expect(exact68.items.map((i) => ({ entryId: i.entryId, text: i.text }))).toEqual([
+        { entryId: entryId68, text: 'REPLY_LATEST_68' },
+      ]);
+    }
+
+    // 5. Saved entryId1 anchor still reads #1 from JSONL even after trace eviction + reopen
+    const saved1 = await rt2.readSessionMessage({
+      projectId: project.projectId,
+      sessionId: 'sess-evict',
+      entryId: entryId1,
+    });
+    expect(saved1.text).toBe('REPLY_FIRST_1');
+
+    // 6. listExecutionTraces remains bounded window candidate filter
+    const windowCandidates = await rt2.listExecutionTraces({
+      projectId: project.projectId,
+      sessionId: 'sess-evict',
+      runId: 'shared-evict-run',
+      deliveryId: 'shared-evict-deliv',
+    });
+    expect(windowCandidates.status).toBe('ok');
+    expect(windowCandidates.traces.map((t) => t.executionId)).toEqual([execId68]);
   });
 });

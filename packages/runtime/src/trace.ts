@@ -435,23 +435,16 @@ export class SerializedTraceStore {
     const workspace =
       options.workspace !== undefined ? validateWorkspace(options.workspace) : undefined;
 
-    const executionId =
-      options.executionId !== undefined
-        ? validateNonEmptyQueryParam('executionId', options.executionId)
-        : undefined;
+    if (options.executionId === undefined) {
+      throw new RuntimeError('INVALID_CONFIG', 'getExecutionTrace requires executionId.');
+    }
+    const executionId = validateNonEmptyQueryParam('executionId', options.executionId);
     const runId =
       options.runId !== undefined ? validateNonEmptyQueryParam('runId', options.runId) : undefined;
     const deliveryId =
       options.deliveryId !== undefined
         ? validateNonEmptyQueryParam('deliveryId', options.deliveryId)
         : undefined;
-
-    if (executionId === undefined && runId === undefined && deliveryId === undefined) {
-      throw new RuntimeError(
-        'INVALID_CONFIG',
-        'getExecutionTrace requires at least one of executionId, runId, or deliveryId.'
-      );
-    }
 
     const record = this.#getIndexSnapshot().sessions[sessionId];
     if (!record) {

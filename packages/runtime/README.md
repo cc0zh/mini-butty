@@ -264,20 +264,21 @@ const unsub = runtime.subscribe({ includeExecutionDetails: true }, (event) => {
   }
 });
 
-// 2. 执行后 / 压缩或跨进程重开后，凭 executionId 精确查询 Trace 与该次执行产生的助手回复（0/1/N 条）
+// 2. 从回执或运行事件中保存 executionId（或已取得的 entryId），压缩/重开后凭稳定锚点精确读取
 const sendRes = await session.send('请整理资料并计算税后总额', { runId: 'shared-run' });
-if (sendRes.executed) {
+if (sendRes.executed && sendRes.executionId) {
   const traceLookup = await runtime.getExecutionTrace({
     projectId: 'proj-1',
     sessionId: session.sessionId,
-    executionId: sendRes.executionId, // 若只传复用 runId 且存在多条，明确返回 status: 'ambiguous'
+    executionId: sendRes.executionId, // 必填；可选 runId/deliveryId 仅作严格一致校验，绝不回退
   });
   const replies = await runtime.readExecutionMessages({
     projectId: 'proj-1',
     sessionId: session.sessionId,
     executionId: sendRes.executionId,
   });
-  // replies.status === 'resolved' -> items 为当前活动分支可见助手正文；unavailableEntries 标明被舍弃/旁支/缺失条目
+  // replies.status === 'resolved' -> items 为当前活动分支可见助手正文（可保存 item.entryId 后续直连 readSessionMessage）；unavailableEntries 标明被舍弃/旁支/缺失条目
+  // 若仅持 runId/deliveryId 查看最近 64 条窗口候选，请使用 listExecutionTraces({ projectId, sessionId, runId, deliveryId })
 }
 ```
 
@@ -287,5 +288,9 @@ if (sendRes.executed) {
   - **重开后可查**：`<dataDir>/traces.json`（每会话有界保留最近 **64** 条执行摘要，仅存必需 ID、阶段、结构化原因、用量/缓存、压缩摘要元数据、有界工具边界元数据与 `assistantEntryIds`，绝不写入提示词、回复正文、工具参数/结果、临时上下文或凭据）、`index.json`（含 `activeRun`/`interruption` 及可选 `executionId`）、`goals.json`（含 `GoalResult`）、`approvals.json` 与原版 Pi JSONL 活动分支（通过 `getExecutionTrace`、`listExecutionTraces`、`readExecutionMessages`、`readSessionMessage` 按需冷读，绝不持有已销毁会话引用，不修复 M2 已知 F2）。
 - **容错、兼容与职责边界**：
   - 严格区分四者：**执行身份**（`executionId`/`runId`/`deliveryId`）、**原始可见回复**（`assistantEntryIds` 经 `readExecutionMessages` / `readSessionMessage` 在当前活动分支受控读取）、**GoalResult 自报**（`verification.status === 'unverified'`）与**客观验收**（外部评估程序直接校验磁盘文件等副作用）。
-  - 查询与关联遵循保守原则：`runId` 或重开后复用 `deliveryId` 命中多条时返回 `status: 'ambiguous'` 绝不按时间/相同正文/最新回复猜测；被 `discard-unsettled-turn` / `context_edit(null)` 舍弃、落入旁支、无边界证据（`boundary_unprovable`）或未结算超时（`execution_unsettled`）均明确报告，绝不虚报。
+  - **可靠锚点与旧通知/过期淘汰处理**：外部消费者应保存 `send`/`enqueue`/`compact` 回执或 `run_started`/`run_settled` 事件中的 `executionId`（或已通过 `readExecutionMessages` 取得的 `entryId`，后续可直连 `readSessionMessage({ entryId })` 读取，不受 64 条 Trace 窗口淘汰影响）。`getExecutionTrace` 与 `readExecutionMessages` 均**强制要求 `executionId`**（可选 `runId`/`deliveryId` 仅作严格一致校验，任意一项不匹配绝不回退为弱键匹配）：
+    - 仅凭旧通知弱键（未传 `executionId`）调用：`readExecutionMessages` 返回 `{ status: 'unassociated', reason: 'missing_execution_id' }`（`getExecutionTrace` 抛出 `INVALID_CONFIG`）；
+    - 超过每会话 64 条窗口已淘汰、ID 不存在或 `executionId` 与附加 `runId`/`deliveryId` 错配：返回 `{ status: 'unassociated', reason: 'execution_not_found' }` / `{ status: 'not_found' }`，绝不会把同 `runId`/同 `deliveryId` 的更新执行张冠李戴为当前回复；
+    - `listExecutionTraces({ projectId, sessionId, runId?, deliveryId?, limit? })` 明确仅作**最近 64 条窗口内的候选筛选**，而非全历史唯一定位；
+    - **零条正文 vs 歧义（`ambiguous`）**：该次执行已结算且证明无可见助手回复（`entryAssociation: 'none'`）时 `readExecutionMessages` 正常返回 `{ status: 'resolved', items: [], unavailableEntries: [] }`；仅当多条记录意外共享同一 `executionId` 时才返回 `status: 'ambiguous'`（`getExecutionTrace` 同理）；被 `discard-unsettled-turn` / `context_edit(null)` 舍弃、落入旁支、无边界证据（`boundary_unprovable`）或未结算超时（`execution_unsettled`）均明确报告，绝不虚报。
   - 兼容无 `traces.json` 的旧版 `dataDir`；`traces.json` 写失败或历史文件损坏绝不阻止运行时启动、绝不中断会话或错标 `interrupted`、绝不重放工具或影响 Goal 结算（损坏文件保留原样并在 Trace 查询时显式返回 `trace_store_corrupt`）。不包含全量事件持久化、回放引擎、监控面板、Eval 框架或数据库。

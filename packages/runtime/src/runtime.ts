@@ -865,15 +865,30 @@ export async function createSessionRuntime(
     ): Promise<ReadExecutionMessagesResult> {
       assertOpen();
       const query = parseReadExecutionMessagesQuery(options);
-      const lookup = traceStore.getExecutionTrace(options);
-      const record =
-        indexStore.getSnapshot().sessions[validateIdentifier('sessionId', options.sessionId)];
+      const projectId = validateIdentifier('projectId', options.projectId);
+      const sessionId = validateIdentifier('sessionId', options.sessionId);
+      const workspace =
+        options.workspace !== undefined ? validateWorkspace(options.workspace) : undefined;
+      const record = indexStore.getSnapshot().sessions[sessionId];
       if (!record) {
-        throw new RuntimeError(
-          'SESSION_NOT_FOUND',
-          `Session "${options.sessionId}" was not found.`
-        );
+        throw new RuntimeError('SESSION_NOT_FOUND', `Session "${sessionId}" was not found.`);
       }
+      verifySessionOwnership(record, projectId, workspace);
+
+      if (options.executionId === undefined) {
+        return Object.freeze({
+          status: 'unassociated' as const,
+          sessionId: record.sessionId,
+          projectId: record.projectId,
+          workspace: record.workspace,
+          offsetUnit: 'codePoint' as const,
+          reason: 'missing_execution_id' as const,
+          items: Object.freeze([] as const),
+          unavailableEntries: Object.freeze([] as const),
+        });
+      }
+
+      const lookup = traceStore.getExecutionTrace(options);
 
       if (lookup.status === 'unavailable') {
         return Object.freeze({
