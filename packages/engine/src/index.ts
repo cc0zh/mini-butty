@@ -94,6 +94,18 @@ export {
   type GlossaryLookupParams,
 } from './tools/glossaryLookup.js';
 export {
+  type CreateReadTextFileToolOptions,
+  createReadResourceScope,
+  createReadTextFileTool,
+  DEFAULT_READ_TEXT_FILE_MAX_BYTES,
+  READ_TEXT_FILE_TOOL_NAME,
+  type ReadResourceScope,
+  type ReadResourceScopeOptions,
+  type ReadResourceScopeSnapshot,
+  type ReadTextFileDetails,
+  type ReadTextFileParams,
+} from './tools/readTextFile.js';
+export {
   INTERNAL_CONTINUATION_CUSTOM_TYPE,
   INTERNAL_CONTINUATION_SIGNAL,
 } from './transientContext.js';

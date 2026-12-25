@@ -26,6 +26,7 @@ packages/engine/src/
   host/                      阶段 2.1 Execution Host（工具校验装配、实例级权限与撤权、失败关闭脱敏、幂等回收）
   tools/catalogLookup.ts     无副作用、确定性的内存只读目录查询工具
   tools/glossaryLookup.ts    第二个无副作用合成只读工具（验证无需改动 session.ts 即可接入）
+  tools/readTextFile.ts      M3.1 显式范围受控只读 UTF-8 文本工具与独立资源撤权作用域
   testing/mockMagpieServer.ts 本地 HTTP/1.1 SSE 模拟网关（离线全链路验证，不 mock SDK）
   testing/piGatewayAdapter.ts Pi SDK 1.10.0 模拟网关路由与双协议测试适配层
   testing/syncHelpers.ts     确定性同步原语（Deferred / Barrier / ActionRecorder / 防挂起超时）
@@ -149,7 +150,7 @@ pnpm verify:live
 
 > `getMessages()` 返回的是**当前活跃会话视图**（压缩后由 Pi 会话投影生成，包含 `compactionSummary` 与保留片段，不含已被摘要替换的更早原始消息）。
 
-## 阶段 3.1 Session Runtime（`@mini-butty/runtime`）
+## 阶段 3.1 Session Runtime 与 M3.1 受限资源只读（`@mini-butty/runtime` / `@mini-butty/engine`）
 
 在 `packages/runtime/` 提供阶段 3.1 持久化会话运行时，依赖 `@mini-butty/engine` 公开 Execution Host 能力（Engine 内仅最小适配 Pi 1.10.0 公开 `SessionManager.create` / `SessionManager.open`；未选持久化时仍默认纯内存）：
 
@@ -157,6 +158,7 @@ pnpm verify:live
 - **后台凭据注入与隐私边界**：不拦截改写 `SessionManager.appendMessage`，敏感凭据仅在宿主工具执行端从后台注入，在正常工具返回、报错、摘要与对外读取视图（`getMessages()` / `readSessionHistory()`）中脱敏；原始 JSONL 保留非凭据 `toolCall` 参数，且不承诺对用户任意正文自动脱敏。
 - **内存 FIFO 排队与 `abort()` 清队**：会话忙时默认在内存 FIFO 排队（有界可配置、可选 `reject`），`abort()` 同步停止出队、清空所有待发并中止当前运行或压缩，等待安全收敛后可复用。
 - **重开核权与崩溃对账**：重开时按可信项目/workspace 与当前最新权限重建 Host（默认拒绝，不从历史恢复授权）；异常重启存在未结算 `in_flight` 或无结果 `toolCall` 时仅标为 `interrupted` 并提醒可能存在未知副作用，严禁自动重放，须调用方显式 `resolveInterruption()` 处理后才可继续。
+- **M3.1 受限资源只读**：保持 `project.workspace` 仅作为逻辑身份（允许非目录、绝不隐式授予 `cwd` 权限），通过 `@mini-butty/engine` 的 `createReadResourceScope` + `createReadTextFileTool` 显式授权文件/目录并支持按单份资料独立撤权（详见 [packages/engine/src/host/README.md](packages/engine/src/host/README.md) 第 9 节）。
 
 详细设计与边界见 [packages/runtime/README.md](packages/runtime/README.md)。
 

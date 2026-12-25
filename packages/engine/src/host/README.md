@@ -143,3 +143,38 @@ try {
 - **受控内部续跑（`continueInternal`）**：`EngineSession` 与 `ExecutionHostSession` 提供专用的 `continueInternal(options)` 入口（不接受任意正文或来源覆盖参数），复用与 `prompt()` 完全相同的单次运行锁、权限授权、撤权、工具输出治理、`transientContext` 与事件/用量结算通路；底层通过 Pi 公开 `sendCustomMessage(..., { triggerTurn: true })` 落盘为 `custom_message`（`customType: 'mini_butty_internal_continuation'`, `display: false`），正文仅为固定无业务正文且明确不新增授权的信号 `INTERNAL_CONTINUATION_SIGNAL`。
 - **临时上下文定位与摘要请求实测边界**：`findTransientContextInsertIndex` 同时识别普通 `user` 触发消息与 `mini_butty_internal_continuation` 自定义触发消息，确保 `transientContext`（含目标快照与声明规则）在初次请求与工具回填请求中均准确插入在当次触发消息之前，并在 split-turn 溢出压缩后置于 `compactionSummary` 之后、保留工具调用之前（不入历史、不入摘要、不跨轮残留）。Pi SDK 1.10.0 的 `convertToLlm()` 与 `serializeConversation()` 会将 `custom_message` 在主请求与摘要请求中转换为 `role: 'user'` / `[User]: ...`，因此固定信号必须保持极短、无业务正文并显式声明 `user_authorized=false; grants_permission=none`，由宿主临时注入、Pi 自定义固定信号与模型主动复述三者严格区分。
 - **可证舍弃边界（`readPersistedBranchBaseline` / `resolveInterruptedTranscript`）**：`persistence.ts` 提供 `readPersistedBranchBaseline()` 读取当前持久化分支尾 ID（明确区分已知空历史 `{ kind: 'empty' }` 与既有记录 `{ kind: 'entry', leafId }`），`resolveInterruptedTranscript(..., { strategy: 'discard-unsettled-turn', turnBaseline })` 严格仅舍弃 `turnBaseline` 之后当前活跃分支的可编辑条目；若基线缺失（如混杂历史或已结算尾部的旧记录）、基线不在活跃分支（回退/切换分支）、基线后发生 `compaction`/`branch_summary` 或跨界 `context_edit`，或基线前已存在未配对调用，则以 `UNSETTLED_BOUNDARY_UNPROVABLE` 拒绝破坏性舍弃并完整保留历史（仅无歧义的旧版普通 `user` 未结算尾部维持兼容）。
+
+### 9. 受控资源范围只读能力（M3.1）
+
+在 `packages/engine/src/tools/readTextFile.ts` 提供 `createReadResourceScope` 与单一受限只读工具 `createReadTextFileTool`（`READ_TEXT_FILE_TOOL_NAME = 'read_text_file'`），用于可信宿主显式授权两份资料或指定输入目录的 UTF-8 文本只读访问：
+
+```ts
+import {
+  createExecutionHostSession,
+  createReadResourceScope,
+  createReadTextFileTool,
+  READ_TEXT_FILE_TOOL_NAME,
+} from '@mini-butty/engine';
+
+const scope = createReadResourceScope({
+  files: [fileA, fileB],
+  directories: [inputDir],
+});
+
+const host = await createExecutionHostSession({
+  magpie,
+  tools: [createReadTextFileTool({ scope })],
+  policy: { allowedTools: [READ_TEXT_FILE_TOOL_NAME] },
+});
+
+// 单独收回一份资料权限；另一份授权资料与 read_text_file 工具本身仍可继续使用
+scope.revokeFile(fileA);
+```
+
+- **默认拒绝与零隐式授权**：默认不装配到 `createEngineSession`、`createExecutionHostSession` 或 `@mini-butty/runtime` 会话；即使工具可见，空 `ReadResourceScope` 或未列入范围的路径一律拒绝。Runtime 的 `project.workspace` 保持逻辑身份语义（允许非目录），绝不隐式授予 `cwd` 或 `project.workspace` 读权限；同 `workspace` 的不同会话须各自传入独立 `scope`。
+- **选型说明（未直接复用 Pi `createReadTool`）**：经核对官方 Pi SDK 1.10.0 `createReadTool`（`dist/core/tools/read.js` 与 `path-utils.js`），其在调用 `ReadOperations.access` 前会先执行 `resolveReadPathAsync(path, ctx?.cwd || cwd)`，展开 `~` 并按多变体探测宿主文件系统 `F_OK`，且超长行错误会回显 `${path}` 并提示 `bash: sed`。因此 M3.1 采用基于公开 `defineTool` 的单一最小受限实现，完全杜绝 `~`、`file://`、驱动器相对路径与 `cwd` 回退探测。
+- **元数据校验 vs 实际内容读取**：
+  - 词法越界、`..` 逃逸、相对路径无目录授权、未授权绝对路径与已撤权路径在纯内存阶段直接拒绝（`[RESOURCE_ACCESS_DENIED]` / `[INVALID_PATH]`），零 `lstat`/`realpath`/`open` 系统调用；
+  - 词法命中候选后先执行 `lstat` + `realpath` 校验规范化目标仍在授权文件或授权目录子树内（拦截指向范围外的符号链接与 Windows junction），再经 `open` + `fstat` 校验非常规文件（`[NOT_REGULAR_FILE]`）与体积上限（默认 `1 MiB`，`[FILE_TOO_LARGE]`），分块读取时检测 NUL 字节与无效 UTF-8（`[UNSUPPORTED_BINARY_FILE]`），并在入口、异步 `policy.authorize` 返回后、打开前及读取返回前多次复检最新 `scope` 授权与 `AbortSignal`。
+  - 错误消息与 `details` 均不回显无关宿主路径或文件内容，并受 Execution Host `toolOutput.maxBytes`（默认 32 KiB）与参数脱敏约束。
+- **独立观察与未保证边界**：拒绝时未授权文件内容读取量为零（可在独立脚本或测试中通过包裹/spy `node:fs/promises` 的 `open` 为 0 次调用，以及检验 `tool_call_end`/`getMessages()`/网关请求无未授权哨兵文本与宿主路径独立验证）。本能力为**应用层受控工具边界，不宣称 OS 沙箱**：在无 `O_NOFOLLOW`/目录句柄钉扎（如 Windows）的平台上，不保证防御 `realpath()` 与 `open()` 之间的并发文件系统 TOCTOU 路径替换竞争，也不承诺撤回已向模型提供的内容或已发生的操作。
