@@ -94,8 +94,6 @@ export interface QueuedSendItem {
   readonly settlement: Promise<RuntimeSendResult>;
   cancelled: boolean;
   settled: boolean;
-  runStarted: boolean;
-  terminalEventEmitted: boolean;
   cleanupAbortListener: () => void;
   resolve: (result: RuntimeSendResult) => void;
   reject: (error: unknown) => void;

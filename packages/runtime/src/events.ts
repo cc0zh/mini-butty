@@ -1,7 +1,14 @@
-import { type EngineEvent, EnginePersistenceError } from '@mini-butty/engine';
+import {
+  type EngineEvent,
+  EnginePersistenceError,
+  type EngineRunOutcome,
+} from '@mini-butty/engine';
 import { RuntimeError, type RuntimeErrorCode } from './errors.js';
 import { validateIdentifier } from './storage.js';
 import type {
+  InterruptionReason,
+  PersistedSessionStatus,
+  QueueCancellationReason,
   RuntimeEvent,
   RuntimeEventListener,
   RuntimeEventType,
@@ -218,6 +225,135 @@ export function mapEngineEventToRuntimeEventPayload(params: {
     default:
       return undefined;
   }
+}
+
+export function buildDeliveryTerminalPayload(params: {
+  readonly projectId: string;
+  readonly sessionId: string;
+  readonly deliveryId: string;
+  readonly runId: string;
+  readonly reason: QueueCancellationReason | 'pre_exec_write_failed';
+  readonly errorCode?: RuntimeErrorCode;
+}): RuntimeEventPayload {
+  if (params.reason === 'delivery_withdrawn') {
+    return {
+      type: 'delivery_withdrawn',
+      projectId: params.projectId,
+      sessionId: params.sessionId,
+      deliveryId: params.deliveryId,
+      runId: params.runId,
+      executed: false,
+    };
+  }
+  return {
+    type: 'delivery_cancelled',
+    projectId: params.projectId,
+    sessionId: params.sessionId,
+    deliveryId: params.deliveryId,
+    runId: params.runId,
+    outcome: params.reason === 'pre_exec_write_failed' ? 'failed' : 'aborted',
+    reason: params.reason,
+    executed: false,
+    ...(params.errorCode !== undefined ? { errorCode: params.errorCode } : {}),
+  };
+}
+
+export function buildRunStartedPayload(params: {
+  readonly projectId: string;
+  readonly sessionId: string;
+  readonly kind: 'prompt' | 'compact';
+  readonly runId: string;
+  readonly deliveryId?: string;
+}): RuntimeEventPayload {
+  return {
+    type: 'run_started',
+    projectId: params.projectId,
+    sessionId: params.sessionId,
+    kind: params.kind,
+    runId: params.runId,
+    ...(params.kind === 'prompt' && params.deliveryId !== undefined
+      ? { deliveryId: params.deliveryId }
+      : {}),
+  };
+}
+
+export function buildRunFinishedPayload(params: {
+  readonly projectId: string;
+  readonly sessionId: string;
+  readonly kind: 'prompt' | 'compact';
+  readonly runId: string;
+  readonly deliveryId?: string;
+  readonly outcome: EngineRunOutcome;
+  readonly hostSettled: boolean;
+  readonly durationMs: number;
+  readonly compacted?: boolean;
+  readonly errorCode?: RuntimeErrorCode;
+}): RuntimeEventPayload {
+  return {
+    type: 'run_finished',
+    projectId: params.projectId,
+    sessionId: params.sessionId,
+    kind: params.kind,
+    runId: params.runId,
+    ...(params.kind === 'prompt' && params.deliveryId !== undefined
+      ? { deliveryId: params.deliveryId }
+      : {}),
+    outcome: params.outcome,
+    hostSettled: params.hostSettled,
+    durationMs: params.durationMs,
+    ...(params.compacted !== undefined ? { compacted: params.compacted } : {}),
+    ...(params.errorCode !== undefined ? { errorCode: params.errorCode } : {}),
+  };
+}
+
+export function buildRunSettledPayload(params: {
+  readonly projectId: string;
+  readonly sessionId: string;
+  readonly kind: 'prompt' | 'compact';
+  readonly runId: string;
+  readonly deliveryId?: string;
+  readonly outcome: EngineRunOutcome | 'unknown';
+  readonly settled: boolean;
+  readonly sessionStatus: PersistedSessionStatus;
+  readonly interrupted: boolean;
+  readonly compacted?: boolean;
+  readonly errorCode?: RuntimeErrorCode;
+}): RuntimeEventPayload {
+  return {
+    type: 'run_settled',
+    projectId: params.projectId,
+    sessionId: params.sessionId,
+    kind: params.kind,
+    runId: params.runId,
+    ...(params.kind === 'prompt' && params.deliveryId !== undefined
+      ? { deliveryId: params.deliveryId }
+      : {}),
+    outcome: params.outcome,
+    settled: params.settled,
+    sessionStatus: params.sessionStatus,
+    interrupted: params.interrupted,
+    ...(params.compacted !== undefined ? { compacted: params.compacted } : {}),
+    ...(params.errorCode !== undefined ? { errorCode: params.errorCode } : {}),
+  };
+}
+
+export function buildSessionInterruptedPayload(params: {
+  readonly projectId: string;
+  readonly sessionId: string;
+  readonly reason: InterruptionReason;
+  readonly runId?: string;
+  readonly deliveryId?: string;
+  readonly unpairedToolCallCount?: number;
+}): RuntimeEventPayload {
+  return {
+    type: 'session_interrupted',
+    projectId: params.projectId,
+    sessionId: params.sessionId,
+    reason: params.reason,
+    ...(params.runId !== undefined ? { runId: params.runId } : {}),
+    ...(params.deliveryId !== undefined ? { deliveryId: params.deliveryId } : {}),
+    unpairedToolCallCount: params.unpairedToolCallCount ?? 0,
+  };
 }
 
 interface SubscriptionEntry {

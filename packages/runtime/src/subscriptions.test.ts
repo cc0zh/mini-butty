@@ -1035,4 +1035,329 @@ describe('[Runtime Contract] Stage 3.2.2-C Runtime event subscriptions', () => {
     unsubCb1();
     unsubCb2();
   });
+
+  it('handles synchronous session.unload, runtime.unloadSession, runtime.close, and session.abort inside run_started with zero Host/model/tool requests', async () => {
+    type OpKind = 'send' | 'deliver' | 'compact';
+    type TeardownKind = 'session.unload' | 'runtime.unloadSession' | 'runtime.close';
+    const cases: ReadonlyArray<{ readonly op: OpKind; readonly teardown: TeardownKind }> = [
+      { op: 'send', teardown: 'session.unload' },
+      { op: 'deliver', teardown: 'runtime.unloadSession' },
+      { op: 'send', teardown: 'runtime.close' },
+      { op: 'compact', teardown: 'session.unload' },
+      { op: 'compact', teardown: 'runtime.unloadSession' },
+      { op: 'compact', teardown: 'runtime.close' },
+    ];
+
+    for (const { op, teardown } of cases) {
+      const env = createIsolatedTestEnv(`mini-butty-322c-runstart-${op}-`);
+      cleanups.push(() => env.cleanup());
+
+      let wireRequests = 0;
+      let toolExecutions = 0;
+      const probeTool: HostToolDefinition = {
+        name: 'probe_zero_exec',
+        label: 'Probe Zero Exec',
+        description: 'Must not execute on pre-Host teardown',
+        parameters: Type.Object({ q: Type.String() }),
+        async execute() {
+          toolExecutions += 1;
+          return { content: [{ type: 'text', text: 'unexpected' }], details: {} };
+        },
+      };
+
+      const server = await startMockMagpieServer(async (ctx) => {
+        wireRequests += 1;
+        await sendWireText(ctx, 'openai-completions', [
+          `ok:${getLastWireUserText(ctx, 'openai-completions')}`,
+        ]);
+      });
+
+      const rt = await createSessionRuntime({ dataDir: env.dataDir });
+      runtimes.push(rt);
+      const project = { projectId: 'proj-rs', workspace: '/virtual/proj-rs' };
+      const magpie = {
+        baseUrl: server.baseUrl,
+        api: 'openai-completions' as const,
+        modelId: 'mock-model',
+        apiKey: 'mock-key',
+      };
+
+      try {
+        const session = await rt.createSession({
+          sessionId: 'sess-rs',
+          project,
+          magpie,
+          tools: [probeTool],
+          policy: { allowedTools: ['probe_zero_exec'] },
+        });
+
+        // Seed one turn for compact cases so compaction would have prior history if it ran
+        if (op === 'compact') {
+          await session.send('seed-before-compact', { deliveryId: 'd-seed', runId: 'r-seed' });
+          wireRequests = 0;
+          toolExecutions = 0;
+        }
+
+        const targetRunId = `r-target-${op}`;
+        const observed: RuntimeEvent[] = [];
+        let teardownPromise: Promise<unknown> | undefined;
+
+        rt.subscribe({ projectId: project.projectId, sessionId: 'sess-rs' }, (ev) => {
+          observed.push(ev);
+          if (ev.type === 'run_started' && ev.runId === targetRunId) {
+            if (teardown === 'session.unload') {
+              teardownPromise = session.unload();
+            } else if (teardown === 'runtime.unloadSession') {
+              teardownPromise = rt.unloadSession({
+                projectId: project.projectId,
+                sessionId: 'sess-rs',
+              });
+            } else {
+              teardownPromise = rt.close();
+            }
+          }
+        });
+
+        const opPromise =
+          op === 'send'
+            ? session.send('never-sent', { deliveryId: 'd-target', runId: targetRunId })
+            : op === 'deliver'
+              ? session
+                  .deliver('never-sent', { deliveryId: 'd-target', runId: targetRunId })
+                  .then((rec) => rec.result)
+              : session.compact({ runId: targetRunId });
+
+        const [opResult] = await Promise.all([
+          opPromise,
+          Promise.resolve().then(() => teardownPromise),
+        ]);
+        await teardownPromise;
+        await flushAsyncQueues();
+
+        // Zero outbound model/tool requests occurred
+        expect(wireRequests, `${op}+${teardown} wireRequests`).toBe(0);
+        expect(toolExecutions, `${op}+${teardown} toolExecutions`).toBe(0);
+
+        // Caller Promise settled cleanly as aborted without failing
+        expect(opResult.outcome).toBe('aborted');
+        expect(opResult.settled).toBe(true);
+        if ('executed' in opResult) {
+          expect(opResult.executed).toBe(false);
+        } else {
+          expect(opResult.compacted).toBe(false);
+        }
+
+        // Event sequence: no session_interrupted, single terminal run_settled(aborted, idle), clean session_unloaded(idle)
+        const targetEvents = observed.filter(
+          (e) =>
+            ('runId' in e && e.runId === targetRunId) ||
+            e.type === 'session_unloading' ||
+            e.type === 'session_unloaded' ||
+            e.type === 'session_interrupted'
+        );
+        expect(targetEvents.map((e) => e.type)).toEqual([
+          'run_started',
+          'session_unloading',
+          'run_finished',
+          'run_settled',
+          'session_unloaded',
+        ]);
+        expect(targetEvents[2]).toMatchObject({
+          type: 'run_finished',
+          outcome: 'aborted',
+          hostSettled: true,
+        });
+        expect(targetEvents[3]).toMatchObject({
+          type: 'run_settled',
+          outcome: 'aborted',
+          settled: true,
+          sessionStatus: 'idle',
+          interrupted: false,
+        });
+        expect(targetEvents[4]).toMatchObject({
+          type: 'session_unloaded',
+          status: 'idle',
+        });
+        assertStrictlyIncreasingSeq(observed);
+
+        // No late events emitted after unload/close
+        const countAfterTeardown = observed.length;
+        await flushAsyncQueues();
+        expect(observed.length).toBe(countAfterTeardown);
+
+        // Persisted state is idle and reopening/restarting continues without resolveInterruption
+        if (teardown === 'runtime.close') {
+          const rt2 = await createSessionRuntime({ dataDir: env.dataDir });
+          runtimes.push(rt2);
+          const summary2 = await rt2.getSession({
+            projectId: project.projectId,
+            sessionId: 'sess-rs',
+          });
+          expect(summary2?.status).toBe('idle');
+          expect(summary2?.phase).toBe('unloaded');
+          const reopened = await rt2.openSession({ sessionId: 'sess-rs', project, magpie });
+          const cont = await reopened.send('continue-after-restart');
+          expect(cont.executed && cont.outcome === 'completed').toBe(true);
+          expect(wireRequests).toBe(1);
+          await rt2.close();
+        } else {
+          const summary = await rt.getSession({
+            projectId: project.projectId,
+            sessionId: 'sess-rs',
+          });
+          expect(summary?.status).toBe('idle');
+          expect(summary?.phase).toBe('unloaded');
+          const reopened = await rt.openSession({ sessionId: 'sess-rs', project, magpie });
+          const cont = await reopened.send('continue-after-unload');
+          expect(cont.executed && cont.outcome === 'completed').toBe(true);
+          expect(wireRequests).toBe(1);
+          await rt.close();
+        }
+      } finally {
+        await server.close();
+      }
+    }
+
+    // Also verify session.abort() inside run_started cancels pre-Host cleanly and keeps session reusable
+    const envAbort = createIsolatedTestEnv('mini-butty-322c-runstart-abort-');
+    cleanups.push(() => envAbort.cleanup());
+    let abortWireReqs = 0;
+    const srvAbort = await startMockMagpieServer(async (ctx) => {
+      abortWireReqs += 1;
+      await sendWireText(ctx, 'openai-completions', [
+        `ok:${getLastWireUserText(ctx, 'openai-completions')}`,
+      ]);
+    });
+    servers.push(srvAbort);
+
+    const rtAbort = await createSessionRuntime({ dataDir: envAbort.dataDir });
+    runtimes.push(rtAbort);
+    const projAbort = { projectId: 'proj-ab', workspace: '/virtual/proj-ab' };
+    const sAbort = await rtAbort.createSession({
+      sessionId: 'sess-ab',
+      project: projAbort,
+      magpie: {
+        baseUrl: srvAbort.baseUrl,
+        api: 'openai-completions',
+        modelId: 'mock-model',
+        apiKey: 'mock-key',
+      },
+    });
+    const abortEvents: RuntimeEvent[] = [];
+    let abortPromise: Promise<unknown> | undefined;
+    rtAbort.subscribe({ sessionId: 'sess-ab' }, (ev) => {
+      abortEvents.push(ev);
+      if (ev.type === 'run_started' && ev.deliveryId === 'd-ab-1') {
+        abortPromise = sAbort.abort();
+      }
+    });
+    const resAborted = await sAbort.send('aborted-in-run-started', {
+      deliveryId: 'd-ab-1',
+      runId: 'r-ab-1',
+    });
+    await abortPromise;
+    expect(abortWireReqs).toBe(0);
+    expect(resAborted.executed).toBe(false);
+    expect(resAborted.outcome).toBe('aborted');
+    // Ledger matches aborted terminal status on deduplicated retry
+    const dupAborted = await sAbort.deliver('aborted-in-run-started', {
+      deliveryId: 'd-ab-1',
+      runId: 'r-ab-1',
+    });
+    expect(dupAborted.deduplicated).toBe(true);
+    expect(dupAborted.initialStatus).toBe('aborted');
+    // Session remains idle and reusable
+    const reuseRes = await sAbort.send('reuse-after-prehost-abort');
+    expect(reuseRes.executed && reuseRes.outcome === 'completed').toBe(true);
+    expect(abortWireReqs).toBe(1);
+    expect(abortEvents.filter((e) => e.type === 'session_interrupted')).toHaveLength(0);
+  });
+
+  it('preserves FIFO priority of existing queued deliveries when run_settled appends a new deliver across two subscribers', async () => {
+    const env = createIsolatedTestEnv('mini-butty-322c-settled-queue-prio-');
+    cleanups.push(() => env.cleanup());
+
+    const holdD1 = createDeferred<void>();
+    const d1Arrived = createDeferred<void>();
+    const wireOrder: string[] = [];
+
+    const server = await startMockMagpieServer(async (ctx) => {
+      const txt = getLastWireUserText(ctx, 'openai-completions');
+      wireOrder.push(txt);
+      if (txt === 'msg-d1') {
+        d1Arrived.resolve();
+        await holdD1.promise;
+      }
+      await sendWireText(ctx, 'openai-completions', [`reply:${txt}`]);
+    });
+    servers.push(server);
+
+    const rt = await createSessionRuntime({ dataDir: env.dataDir });
+    runtimes.push(rt);
+    const session = await rt.createSession({
+      sessionId: 'sess-prio',
+      project: { projectId: 'proj-prio', workspace: '/virtual/proj-prio' },
+      magpie: {
+        baseUrl: server.baseUrl,
+        api: 'openai-completions',
+        modelId: 'mock-model',
+        apiKey: 'mock-key',
+      },
+    });
+
+    const sub1Events: RuntimeEvent[] = [];
+    const sub2Events: RuntimeEvent[] = [];
+    let d3ReceiptPromise: ReturnType<typeof session.deliver> | undefined;
+
+    rt.subscribe({ sessionId: 'sess-prio' }, (ev) => {
+      sub1Events.push(ev);
+      if (ev.type === 'run_settled' && ev.deliveryId === 'd1') {
+        d3ReceiptPromise = session.deliver('msg-d3', { deliveryId: 'd3', runId: 'r3' });
+      }
+    });
+    rt.subscribe({ sessionId: 'sess-prio' }, (ev) => {
+      sub2Events.push(ev);
+    });
+
+    const r1 = await session.deliver('msg-d1', { deliveryId: 'd1', runId: 'r1' });
+    await withTimeout(d1Arrived.promise, 5000, 'd1 arrived');
+    const r2 = await session.deliver('msg-d2', { deliveryId: 'd2', runId: 'r2' });
+
+    holdD1.resolve();
+    const [res1, res2] = await Promise.all([r1.result, r2.result]);
+    const rec3 = await d3ReceiptPromise;
+    expect(rec3).toBeDefined();
+    const res3 = await rec3?.result;
+    await flushAsyncQueues();
+
+    expect(res1.executed && res1.outcome === 'completed').toBe(true);
+    expect(res2.executed && res2.outcome === 'completed').toBe(true);
+    expect(res3?.executed && res3.outcome === 'completed').toBe(true);
+
+    // Existing queued d2 MUST execute strictly before newly appended d3
+    expect(wireOrder).toEqual(['msg-d1', 'msg-d2', 'msg-d3']);
+
+    // Two subscribers see identical ordered sequences
+    expect(sub1Events.map((e) => [e.seq, e.type])).toEqual(sub2Events.map((e) => [e.seq, e.type]));
+    assertStrictlyIncreasingSeq(sub2Events);
+
+    // d2 starts before d3 starts; each delivery has exactly one terminal event
+    const runOrder = sub2Events
+      .filter((e) => e.type === 'run_started')
+      .map((e) => ('deliveryId' in e ? e.deliveryId : undefined));
+    expect(runOrder).toEqual(['d1', 'd2', 'd3']);
+
+    for (const dId of ['d1', 'd2', 'd3']) {
+      const terminals = sub2Events.filter(
+        (e) =>
+          (e.type === 'run_settled' ||
+            e.type === 'delivery_cancelled' ||
+            e.type === 'delivery_withdrawn') &&
+          'deliveryId' in e &&
+          e.deliveryId === dId
+      );
+      expect(terminals).toHaveLength(1);
+      expect(terminals[0]?.type).toBe('run_settled');
+    }
+  });
 });

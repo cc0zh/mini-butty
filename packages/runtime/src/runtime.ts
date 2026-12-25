@@ -8,7 +8,7 @@ import {
   readSanitizedPersistedVisibleMessages,
 } from '@mini-butty/engine';
 import { RuntimeError } from './errors.js';
-import { RuntimeEventDispatcher } from './events.js';
+import { buildSessionInterruptedPayload, RuntimeEventDispatcher } from './events.js';
 import { resolveQueueConfig } from './lifecycle.js';
 import {
   buildSessionMessageChunk,
@@ -93,14 +93,15 @@ export async function createSessionRuntime(
     if (!record.interruption) {
       return;
     }
-    eventDispatcher.emit({
-      type: 'session_interrupted',
-      projectId: record.projectId,
-      sessionId: record.sessionId,
-      reason: record.interruption.reason,
-      ...(record.interruption.runId !== undefined ? { runId: record.interruption.runId } : {}),
-      unpairedToolCallCount: record.interruption.unpairedToolCalls.length,
-    });
+    eventDispatcher.emit(
+      buildSessionInterruptedPayload({
+        projectId: record.projectId,
+        sessionId: record.sessionId,
+        reason: record.interruption.reason,
+        ...(record.interruption.runId !== undefined ? { runId: record.interruption.runId } : {}),
+        unpairedToolCallCount: record.interruption.unpairedToolCalls.length,
+      })
+    );
   };
 
   const assertOpen = (): void => {
