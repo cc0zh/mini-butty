@@ -15,7 +15,10 @@ import {
   type HostDisposeResult,
   type HostRedactionOptions,
   type HostToolInput,
+  type HostToolPolicy,
   resolveInterruptedTranscript,
+  type TransientContextInput,
+  type TransientContextItem,
 } from '@mini-butty/engine';
 import {
   buildQueueSnapshot,
@@ -80,7 +83,50 @@ import type {
   RuntimeSendResult,
   RuntimeSession,
   RuntimeWithdrawResult,
+  SessionGoal,
 } from './types.js';
+
+const GOAL_TOOL_NAME_PATTERN = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$/u;
+
+export function normalizeGoalTools(raw: readonly string[] | undefined): ReadonlySet<string> {
+  if (raw === undefined) {
+    return new Set();
+  }
+  if (!Array.isArray(raw)) {
+    throw new RuntimeError('INVALID_CONFIG', 'goalTools must be an array of valid tool names.');
+  }
+  const out = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string' || !GOAL_TOOL_NAME_PATTERN.test(item)) {
+      throw new RuntimeError(
+        'INVALID_CONFIG',
+        `Invalid goalTools entry "${String(item)}": must be a valid host tool name.`
+      );
+    }
+    out.add(item);
+  }
+  return out;
+}
+
+export interface GoalToolAuthorizationGuard {
+  isToolValidForRun?: (toolName: string, runId: string) => boolean;
+}
+
+function buildGoalTransientContextItem(goal: SessionGoal): TransientContextItem {
+  return {
+    label: 'active-session-goal',
+    content: `goalId: ${goal.goalId} (revision ${goal.revision})\n${goal.text}`,
+  };
+}
+
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (
+    (typeof value === 'object' || typeof value === 'function') &&
+    value !== null &&
+    'then' in value &&
+    typeof (value as { then?: unknown }).then === 'function'
+  );
+}
 
 function buildCombinedSecretValues(
   options: RuntimeHostSessionOptions
@@ -111,8 +157,10 @@ export async function createHostForRuntime(params: {
   readonly sessionId: string;
   readonly options: RuntimeHostSessionOptions;
   readonly persistence: EngineSessionPersistenceConfig;
+  readonly goalTools?: ReadonlySet<string>;
+  readonly goalToolGuard?: GoalToolAuthorizationGuard;
 }): Promise<ExecutionHostSession> {
-  const { sessionId, options, persistence } = params;
+  const { sessionId, options, persistence, goalTools, goalToolGuard } = params;
   const resolvedTools: readonly HostToolInput[] =
     typeof options.tools === 'function'
       ? options.tools({
@@ -129,8 +177,45 @@ export async function createHostForRuntime(params: {
         }
       : undefined;
 
+  const userPolicy = options.policy;
+  const effectivePolicy: HostToolPolicy | undefined =
+    userPolicy !== undefined && goalTools && goalTools.size > 0
+      ? {
+          ...userPolicy,
+          authorize: (ctx) => {
+            const isGoalTool = goalTools.has(ctx.toolName);
+            if (
+              isGoalTool &&
+              goalToolGuard?.isToolValidForRun?.(ctx.toolName, ctx.runId) !== true
+            ) {
+              return { allowed: false, code: 'GOAL_INACTIVE' };
+            }
+            const userAuthorize = userPolicy.authorize;
+            if (!userAuthorize) {
+              return { allowed: true };
+            }
+            const rawDecision = userAuthorize(ctx);
+            if (isPromiseLike(rawDecision)) {
+              return Promise.resolve(rawDecision).then((decision) => {
+                if (
+                  isGoalTool &&
+                  typeof decision === 'object' &&
+                  decision !== null &&
+                  decision.allowed === true &&
+                  goalToolGuard?.isToolValidForRun?.(ctx.toolName, ctx.runId) !== true
+                ) {
+                  return { allowed: false, code: 'GOAL_INACTIVE' };
+                }
+                return decision;
+              });
+            }
+            return rawDecision;
+          },
+        }
+      : userPolicy;
+
   try {
-    return await createExecutionHostSession({
+    const host = await createExecutionHostSession({
       magpie: options.magpie,
       sessionId,
       cwd: options.project.workspace,
@@ -140,7 +225,7 @@ export async function createHostForRuntime(params: {
         : {}),
       ...(options.prompt !== undefined ? { prompt: options.prompt } : {}),
       ...(resolvedTools.length > 0 ? { tools: resolvedTools } : {}),
-      ...(options.policy !== undefined ? { policy: options.policy } : {}),
+      ...(effectivePolicy !== undefined ? { policy: effectivePolicy } : {}),
       ...(redaction !== undefined ? { redaction } : {}),
       ...(options.toolOutput !== undefined ? { toolOutput: options.toolOutput } : {}),
       ...(options.compaction !== undefined ? { compaction: options.compaction } : {}),
@@ -149,6 +234,12 @@ export async function createHostForRuntime(params: {
         : {}),
       persistence,
     });
+    if (goalTools && goalTools.size > 0) {
+      for (const toolName of goalTools) {
+        host.setToolVisibility(toolName, false);
+      }
+    }
+    return host;
   } catch (error) {
     mapEnginePersistenceError(error);
   }
@@ -168,6 +259,9 @@ export class RuntimeSessionImpl implements RuntimeSession {
   readonly #hasDetailSubscribers: () => boolean;
   readonly #onUnloading: (promise: Promise<HostDisposeResult>) => void;
   readonly #onUnloaded: () => void;
+  readonly #goalTools: ReadonlySet<string>;
+  readonly #goalToolGuard: GoalToolAuthorizationGuard;
+  readonly #getActiveGoal: () => SessionGoal | undefined;
 
   #hostSession: ExecutionHostSession;
   #record: PersistedSessionRecord;
@@ -183,6 +277,9 @@ export class RuntimeSessionImpl implements RuntimeSession {
     readonly hostSession: ExecutionHostSession;
     readonly hostOptions: RuntimeHostSessionOptions;
     readonly queueConfig: ResolvedQueueConfig;
+    readonly goalTools: ReadonlySet<string>;
+    readonly goalToolGuard: GoalToolAuthorizationGuard;
+    readonly getActiveGoal: () => SessionGoal | undefined;
     readonly isRuntimeClosed: () => boolean;
     readonly emitEvent: (payload: RuntimeEventPayload) => void;
     readonly hasDetailSubscribers: () => boolean;
@@ -198,11 +295,17 @@ export class RuntimeSessionImpl implements RuntimeSession {
     this.#hostSession = params.hostSession;
     this.#hostOptions = params.hostOptions;
     this.#queueConfig = params.queueConfig;
+    this.#goalTools = params.goalTools;
+    this.#goalToolGuard = params.goalToolGuard;
+    this.#getActiveGoal = params.getActiveGoal;
     this.#isRuntimeClosed = params.isRuntimeClosed;
     this.#emitEvent = params.emitEvent;
     this.#hasDetailSubscribers = params.hasDetailSubscribers;
     this.#onUnloading = params.onUnloading;
     this.#onUnloaded = params.onUnloaded;
+
+    this.#goalToolGuard.isToolValidForRun = (toolName, runId) =>
+      this.#isGoalToolValidForRun(toolName, runId);
 
     this.#state =
       params.initialRecord.status === 'interrupted'
@@ -253,6 +356,14 @@ export class RuntimeSessionImpl implements RuntimeSession {
       return [];
     }
     return this.#hostSession.getGrantedTools();
+  }
+
+  getVisibleTools(): readonly string[] {
+    const phase = this.#phase();
+    if (phase === 'unloading' || phase === 'unloaded') {
+      return Object.freeze([]);
+    }
+    return this.#hostSession.getVisibleTools();
   }
 
   isToolGranted(toolName: string): boolean {
@@ -497,6 +608,9 @@ export class RuntimeSessionImpl implements RuntimeSession {
       hostInstance: this.#hostSession,
       abortController,
       executionStage: 'pre_host',
+      goalBound: false,
+      boundGoal: undefined,
+      goalInvalidated: false,
       done: createDeferredSignal<void>(),
     };
     return {
@@ -545,14 +659,100 @@ export class RuntimeSessionImpl implements RuntimeSession {
     return 'session_aborted';
   }
 
+  #isGoalToolValidForRun(toolName: string, runId: string): boolean {
+    if (!this.#goalTools.has(toolName)) {
+      return true;
+    }
+    const state = this.#state;
+    if (state.phase !== 'running' && state.phase !== 'aborting') {
+      return false;
+    }
+    const { active } = state;
+    if (
+      active.kind !== 'prompt' ||
+      active.runId !== runId ||
+      !active.goalBound ||
+      active.boundGoal === undefined ||
+      active.goalInvalidated
+    ) {
+      return false;
+    }
+    const latest = this.#getActiveGoal();
+    return (
+      latest !== undefined &&
+      latest.status === 'active' &&
+      latest.goalId === active.boundGoal.goalId &&
+      latest.revision === active.boundGoal.revision
+    );
+  }
+
+  #syncHostGoalToolsVisibility(host: ExecutionHostSession, visible: boolean): void {
+    for (const toolName of this.#goalTools) {
+      host.setToolVisibility(toolName, visible);
+    }
+  }
+
+  syncIdleGoalToolVisibility(): void {
+    if (this.#goalTools.size === 0) {
+      return;
+    }
+    const phase = this.#phase();
+    if (phase !== 'idle' && phase !== 'interrupted') {
+      return;
+    }
+    const activeGoal = this.#getActiveGoal();
+    this.#syncHostGoalToolsVisibility(
+      this.#hostSession,
+      activeGoal !== undefined && activeGoal.status === 'active'
+    );
+  }
+
+  onGoalCommitted(latestActiveGoal: SessionGoal | undefined): void {
+    if (this.#goalTools.size === 0) {
+      return;
+    }
+    const state = this.#state;
+    if (state.phase === 'unloading' || state.phase === 'unloaded') {
+      return;
+    }
+    if (
+      (state.phase === 'running' || state.phase === 'aborting') &&
+      state.active.kind === 'prompt'
+    ) {
+      const { active } = state;
+      if (!active.goalBound) {
+        return;
+      }
+      if (active.boundGoal === undefined || active.goalInvalidated) {
+        return;
+      }
+      const stillValid =
+        latestActiveGoal !== undefined &&
+        latestActiveGoal.status === 'active' &&
+        latestActiveGoal.goalId === active.boundGoal.goalId &&
+        latestActiveGoal.revision === active.boundGoal.revision;
+      if (!stillValid) {
+        active.goalInvalidated = true;
+        this.#syncHostGoalToolsVisibility(active.hostInstance, false);
+      }
+      return;
+    }
+    this.#syncHostGoalToolsVisibility(
+      this.#hostSession,
+      latestActiveGoal !== undefined && latestActiveGoal.status === 'active'
+    );
+  }
+
   async #runManagedExecution<
     TResult extends { readonly settled: boolean; readonly outcome: EngineRunOutcome },
+    TPrepared = undefined,
   >(params: {
     readonly active: ActiveRunHandle;
     readonly cleanupSignal: () => void;
     readonly isItemCancelled?: () => boolean;
     readonly callerSignalAborted?: () => boolean;
-    readonly runOnHost: () => Promise<TResult>;
+    readonly prepareBeforeHost?: () => TPrepared;
+    readonly runOnHost: (prepared: TPrepared) => Promise<TResult>;
     readonly onPreExecCancelled: (reason: QueueCancellationReason) => TResult;
     readonly onDeliverySettled?: (
       outcome:
@@ -598,6 +798,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
         const phaseNow = this.#phase();
         if (phaseNow === 'running' || phaseNow === 'aborting') {
           this.#state = { phase: 'idle' };
+          this.syncIdleGoalToolVisibility();
         }
       } catch (revertError) {
         const info = this.#enterInterruptedInMemory(active.runId, 'unknown_state');
@@ -712,13 +913,14 @@ export class RuntimeSessionImpl implements RuntimeSession {
         return await settlePreHostCancelled(postStartCancel);
       }
 
-      // 4. Execute on Host and transition executionStage immediately when Host settles/throws.
+      // 4. Bind Goal snapshot (if provided) and execute on Host.
+      const prepared = params.prepareBeforeHost?.() as TPrepared;
       active.executionStage = 'in_host';
       let result: TResult | undefined;
       let hostError: unknown;
       let hasHostError = false;
       try {
-        result = await runOnHost();
+        result = await runOnHost(prepared);
       } catch (err) {
         hasHostError = true;
         hostError = err;
@@ -767,6 +969,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
           const phaseNow = this.#phase();
           if (phaseNow === 'running' || phaseNow === 'aborting') {
             this.#state = { phase: 'idle' };
+            this.syncIdleGoalToolVisibility();
           }
           onDeliverySettled?.({ kind: 'resolved', status: result.outcome, result });
           this.#emitRunSettled(active, {
@@ -911,18 +1114,38 @@ export class RuntimeSessionImpl implements RuntimeSession {
 
     try {
       const observer = item.onEvent;
-      const runResult = await this.#runManagedExecution<EngineRunResult>({
+      const runResult = await this.#runManagedExecution<
+        EngineRunResult,
+        TransientContextInput | undefined
+      >({
         active,
         cleanupSignal,
         isItemCancelled: () => item.cancelled,
         callerSignalAborted: () => item.signal?.aborted === true,
-        runOnHost: () =>
+        prepareBeforeHost: () => {
+          const boundGoal = this.#getActiveGoal();
+          active.boundGoal = boundGoal;
+          active.goalInvalidated = false;
+          active.goalBound = true;
+
+          this.#syncHostGoalToolsVisibility(
+            active.hostInstance,
+            boundGoal !== undefined && boundGoal.status === 'active'
+          );
+
+          if (boundGoal === undefined) {
+            return item.transientContext;
+          }
+          const goalContextItem = buildGoalTransientContextItem(boundGoal);
+          return item.transientContext !== undefined
+            ? [goalContextItem, ...item.transientContext]
+            : goalContextItem;
+        },
+        runOnHost: (transientContext) =>
           active.hostInstance.prompt(item.input, {
             runId: active.runId,
             signal: active.abortController.signal,
-            ...(item.transientContext !== undefined
-              ? { transientContext: item.transientContext }
-              : {}),
+            ...(transientContext !== undefined ? { transientContext } : {}),
             onEvent: (event: EngineEvent) => {
               if (!item.settled && this.#canDeliverEventsFor(active)) {
                 this.#emitHostDetailEvent(active, event);
@@ -1415,6 +1638,8 @@ export class RuntimeSessionImpl implements RuntimeSession {
           sessionId: this.sessionId,
           options: this.#hostOptions,
           persistence,
+          goalTools: this.#goalTools,
+          goalToolGuard: this.#goalToolGuard,
         });
       } catch (error) {
         mapEnginePersistenceError(error);
@@ -1443,6 +1668,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
       this.#record = updated;
       this.#hostSession = candidateHost;
       this.#state = { phase: 'idle' };
+      this.syncIdleGoalToolVisibility();
 
       this.#emit({
         type: 'session_interruption_resolved',

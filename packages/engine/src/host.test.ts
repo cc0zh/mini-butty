@@ -32,6 +32,7 @@ import {
   type RecordedGatewayRequest,
   startMockMagpieServer,
 } from './testing/mockMagpieServer.js';
+import { createDeferred, withTimeout } from './testing/syncHelpers.js';
 import { TRANSIENT_CONTEXT_HEADER } from './transientContext.js';
 
 const PROTOCOLS: readonly MagpieApi[] = ['openai-completions', 'openai-responses'];
@@ -1764,8 +1765,188 @@ describe('Stage 2.2 Execution Host (prompt assembly, virtual cwd, transient cont
         expect(engineOnly.deactivateTool(CATALOG_LOOKUP_TOOL_NAME)).toBe(true);
         expect(engineOnly.activeTools).toEqual([]);
         expect(engineOnly.deactivateTool(CATALOG_LOOKUP_TOOL_NAME)).toBe(false);
+
+        // Restricted setActiveTools only restores pre-registered custom tools and ignores built-in/unknown.
+        expect(
+          engineOnly.setActiveTools(['bash', 'unknown_tool', CATALOG_LOOKUP_TOOL_NAME])
+        ).toEqual([CATALOG_LOOKUP_TOOL_NAME]);
+        expect(engineOnly.activeTools).toEqual([CATALOG_LOOKUP_TOOL_NAME]);
+        expect(engineOnly.setActiveTools(['bash', 'unknown_tool'])).toEqual([]);
+        expect(engineOnly.activeTools).toEqual([]);
       } finally {
         engineOnly.dispose();
+        expect(engineOnly.setActiveTools([CATALOG_LOOKUP_TOOL_NAME])).toEqual([]);
+      }
+    });
+  }
+
+  for (const api of PROTOCOLS) {
+    it(`3.3.2-A (${api}): Host temporary tool visibility toggles pre-granted tools, respects async authorize recheck & hidden revocation, and never leaks or activates ungranted tools`, async () => {
+      const plainCalls: string[] = [];
+      const conditionalCalls: string[] = [];
+      let hostRef: Awaited<ReturnType<typeof createExecutionHostSession>> | undefined;
+
+      const spiedPlain = wrapToolWithSpy<CatalogLookupParams>(
+        createCatalogLookupTool(),
+        (params) => {
+          plainCalls.push(params.id);
+        }
+      );
+      const spiedConditional = wrapToolWithSpy<GlossaryLookupParams>(
+        createGlossaryLookupTool(),
+        (params) => {
+          conditionalCalls.push(params.term);
+        }
+      );
+
+      let allowAsyncAuth = createDeferred<void>();
+      let authEntered = createDeferred<void>();
+      let enableAsyncBarrier = false;
+
+      const wireToolsByRequest: Array<readonly string[] | undefined> = [];
+      const wireSystemTexts: string[] = [];
+
+      const server = await startMockMagpieServer(async (ctx) => {
+        wireToolsByRequest.push(
+          ctx.request.body.tools === undefined ? undefined : getWireToolNames(ctx)
+        );
+        wireSystemTexts.push(JSON.stringify(getWireSystemMessages(ctx.request, api)));
+        const results = getToolResultsSinceLastUser(ctx, api);
+
+        // Run 1: hidden conditional tool called from memory -> Pi short-circuits with [TOOL_HIDDEN], execute=0
+        if (ctx.request.id === 1) {
+          await sendSingleToolCall(ctx, api, {
+            callId: `call_hidden_mem_${api}`,
+            name: GLOSSARY_LOOKUP_TOOL_NAME,
+            argumentsJson: JSON.stringify({
+              term: 'EXECUTION_HOST',
+              contextNote: 'SECRET_HIDDEN_MEM_111',
+            }),
+          });
+          return;
+        }
+        if (ctx.request.id === 2) {
+          await sendTextForApi(ctx, api, [`hidden-mem:${results[0]?.output ?? ''}`]);
+          return;
+        }
+
+        // Run 2: conditional tool visible, hidden DURING async authorize -> post-auth recheck blocks (execute=0)
+        // and next backfill drops conditional tool while keeping plain tool!
+        if (ctx.request.id === 3) {
+          await sendSingleToolCall(ctx, api, {
+            callId: `call_async_hide_${api}`,
+            name: GLOSSARY_LOOKUP_TOOL_NAME,
+            argumentsJson: JSON.stringify({
+              term: 'EXECUTION_HOST',
+              contextNote: 'SECRET_ASYNC_HIDE_222',
+            }),
+          });
+          return;
+        }
+        if (ctx.request.id === 4) {
+          await sendTextForApi(ctx, api, [`async-hidden:${results[0]?.output ?? ''}`]);
+          return;
+        }
+
+        await sendTextForApi(ctx, api, ['ok']);
+      });
+      servers.push(server);
+
+      const ungrantedTool: HostToolDefinition = {
+        name: 'ungranted_probe',
+        label: 'Ungranted Probe',
+        description: 'Must never become visible',
+        parameters: Type.Object({ q: Type.String() }),
+        async execute() {
+          return { content: [{ type: 'text', text: 'never' }], details: {} };
+        },
+      };
+
+      const host = await createExecutionHostSession({
+        sessionId: `host-vis-${api}`,
+        magpie: { baseUrl: server.baseUrl, modelId: 'm-vis', apiKey: 'k-vis', api },
+        tools: [spiedPlain, spiedConditional, ungrantedTool],
+        policy: {
+          allowedTools: [CATALOG_LOOKUP_TOOL_NAME, GLOSSARY_LOOKUP_TOOL_NAME],
+          authorize: async ({ toolName }) => {
+            if (enableAsyncBarrier && toolName === GLOSSARY_LOOKUP_TOOL_NAME) {
+              authEntered.resolve();
+              await allowAsyncAuth.promise;
+            }
+            return { allowed: true };
+          },
+        },
+      });
+      hostRef = host;
+
+      try {
+        // Never activates ungranted, built-in, or unknown tools
+        expect(host.setToolVisibility('bash', true)).toBe(false);
+        expect(host.setToolVisibility('ungranted_probe', true)).toBe(false);
+        expect(host.setToolVisibility('unknown_tool', true)).toBe(false);
+
+        // Hide conditional tool while keeping ordinary tool visible
+        expect(host.setToolVisibility(GLOSSARY_LOOKUP_TOOL_NAME, false)).toBe(true);
+        expect(host.getGrantedTools()).toEqual([
+          CATALOG_LOOKUP_TOOL_NAME,
+          GLOSSARY_LOOKUP_TOOL_NAME,
+        ]);
+        expect(host.getVisibleTools()).toEqual([CATALOG_LOOKUP_TOOL_NAME]);
+
+        const r1 = await host.prompt('try hidden tool from memory');
+        expect(r1.outcome).toBe('completed');
+        expect(wireToolsByRequest[0]).toEqual([CATALOG_LOOKUP_TOOL_NAME]);
+        expect(conditionalCalls).toEqual([]);
+        expect(r1.toolCalls[0]?.isError).toBe(true);
+        expect(r1.toolCalls[0]?.resultText).toContain('TOOL_HIDDEN');
+        expect(r1.toolCalls[0]?.resultText).not.toContain('SECRET_HIDDEN_MEM_111');
+        expect(JSON.stringify(host.getMessages())).not.toContain('SECRET_HIDDEN_MEM_111');
+
+        // Show conditional tool again, then hide it while async authorize is awaiting
+        expect(host.setToolVisibility(GLOSSARY_LOOKUP_TOOL_NAME, true)).toBe(true);
+        expect(host.getVisibleTools()).toEqual([
+          CATALOG_LOOKUP_TOOL_NAME,
+          GLOSSARY_LOOKUP_TOOL_NAME,
+        ]);
+
+        enableAsyncBarrier = true;
+        authEntered = createDeferred<void>();
+        allowAsyncAuth = createDeferred<void>();
+        const p2 = host.prompt('hide during async auth');
+        await withTimeout(authEntered.promise, 5_000, 'async authorize entry');
+        expect(hostRef?.setToolVisibility(GLOSSARY_LOOKUP_TOOL_NAME, false)).toBe(true);
+        allowAsyncAuth.resolve();
+
+        const r2 = await p2;
+        expect(r2.outcome).toBe('completed');
+        expect(wireToolsByRequest[2]).toEqual([
+          CATALOG_LOOKUP_TOOL_NAME,
+          GLOSSARY_LOOKUP_TOOL_NAME,
+        ]);
+        expect(wireToolsByRequest[3]).toEqual([CATALOG_LOOKUP_TOOL_NAME]);
+        expect(conditionalCalls).toEqual([]);
+        expect(r2.toolCalls[0]?.isError).toBe(true);
+        expect(r2.toolCalls[0]?.resultText).toContain('TOOL_HIDDEN');
+        expect(r2.toolCalls[0]?.resultText).not.toContain('SECRET_ASYNC_HIDE_222');
+
+        // System prompt stayed identical across visibility changes
+        expect(new Set(wireSystemTexts).size).toBe(1);
+
+        // Revoking a temporarily hidden tool succeeds and blocks future setToolVisibility(..., true)
+        expect(host.revokeTool(GLOSSARY_LOOKUP_TOOL_NAME)).toBe(true);
+        expect(host.isToolGranted(GLOSSARY_LOOKUP_TOOL_NAME)).toBe(false);
+        expect(host.setToolVisibility(GLOSSARY_LOOKUP_TOOL_NAME, true)).toBe(false);
+        expect(host.getVisibleTools()).toEqual([CATALOG_LOOKUP_TOOL_NAME]);
+
+        // revokeAllTools also revokes remaining visible tools
+        host.revokeAllTools();
+        expect(host.setToolVisibility(CATALOG_LOOKUP_TOOL_NAME, true)).toBe(false);
+        expect(host.getVisibleTools()).toEqual([]);
+        expect(plainCalls).toEqual([]);
+      } finally {
+        await host.dispose();
+        expect(host.setToolVisibility(CATALOG_LOOKUP_TOOL_NAME, true)).toBe(false);
+        expect(host.getVisibleTools()).toEqual([]);
       }
     });
   }

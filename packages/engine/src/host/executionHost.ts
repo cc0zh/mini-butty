@@ -313,6 +313,7 @@ export async function createExecutionHostSession(
 
     const grantedTools = new Set<string>();
     const revokedTools = new Set<string>();
+    const hiddenTools = new Set<string>();
     const assembledEntries: NormalizedToolEntry[] = [];
     for (const entry of normalizedEntries) {
       if (requestedAllowlist.has(entry.name)) {
@@ -382,6 +383,9 @@ export async function createExecutionHostSession(
               revokedTools.has(toolName) ? 'TOOL_REVOKED' : 'TOOL_NOT_GRANTED'
             );
           }
+          if (hiddenTools.has(toolName)) {
+            throw createSafeDenialError(toolName, 'TOOL_HIDDEN');
+          }
 
           const signals: AbortSignal[] = [disposeController.signal];
           if (piSignal) {
@@ -440,6 +444,9 @@ export async function createExecutionHostSession(
               toolName,
               revokedTools.has(toolName) ? 'TOOL_REVOKED' : 'TOOL_NOT_GRANTED'
             );
+          }
+          if (hiddenTools.has(toolName)) {
+            throw createSafeDenialError(toolName, 'TOOL_HIDDEN');
           }
 
           // 4. Execute underlying tool with untouched original validated params.
@@ -511,7 +518,8 @@ export async function createExecutionHostSession(
           scrubValuesByCallId,
           knownSensitiveValues,
           revokedTools,
-          toolOutputLimits.effectiveMaxBytes
+          toolOutputLimits.effectiveMaxBytes,
+          hiddenTools
         );
       },
       sanitizeResult(result) {
@@ -530,6 +538,7 @@ export async function createExecutionHostSession(
         return sanitizeHostToolResultMessage(message, {
           scrubValuesByCallId,
           revokedTools,
+          hiddenTools,
           knownSensitiveValues,
           maxBytes: toolOutputLimits.effectiveMaxBytes,
         });
@@ -564,6 +573,12 @@ export async function createExecutionHostSession(
 
     const assembledTools = Object.freeze([...engineSession.activeTools]);
     const persistenceInfo = Object.freeze({ ...engineSession.persistenceInfo });
+    const syncEngineActiveTools = (): void => {
+      const visibleNames = assembledTools.filter(
+        (name) => grantedTools.has(name) && !hiddenTools.has(name)
+      );
+      engineSession.setActiveTools(visibleNames);
+    };
 
     return {
       get sessionId(): string {
@@ -590,6 +605,28 @@ export async function createExecutionHostSession(
         }
         return [...grantedTools];
       },
+      getVisibleTools(): readonly string[] {
+        if (disposed) {
+          return Object.freeze([]);
+        }
+        return Object.freeze([...engineSession.activeTools]);
+      },
+      setToolVisibility(toolName: string, visible: boolean): boolean {
+        if (disposed || !grantedTools.has(toolName)) {
+          return false;
+        }
+        if (visible) {
+          if (hiddenTools.delete(toolName)) {
+            syncEngineActiveTools();
+          }
+          return true;
+        }
+        if (!hiddenTools.has(toolName)) {
+          hiddenTools.add(toolName);
+          syncEngineActiveTools();
+        }
+        return true;
+      },
       isToolGranted(toolName: string): boolean {
         return !disposed && grantedTools.has(toolName);
       },
@@ -599,6 +636,7 @@ export async function createExecutionHostSession(
         }
         grantedTools.delete(toolName);
         revokedTools.add(toolName);
+        hiddenTools.delete(toolName);
         engineSession.deactivateTool(toolName);
         return true;
       },
@@ -607,6 +645,7 @@ export async function createExecutionHostSession(
           revokedTools.add(name);
         }
         grantedTools.clear();
+        hiddenTools.clear();
         engineSession.deactivateAllTools();
       },
       async prompt(input: string, promptOptions?: EnginePromptOptions): Promise<EngineRunResult> {
@@ -669,7 +708,8 @@ export async function createExecutionHostSession(
                     scrubValuesByCallId,
                     revokedTools,
                     knownSensitiveValues,
-                    toolOutputLimits.effectiveMaxBytes
+                    toolOutputLimits.effectiveMaxBytes,
+                    hiddenTools
                   );
                   notifyHostObserver(promptOptions.onEvent, safeEvent);
                 }
@@ -682,7 +722,8 @@ export async function createExecutionHostSession(
               scrubValuesByCallId,
               revokedTools,
               knownSensitiveValues,
-              toolOutputLimits.effectiveMaxBytes
+              toolOutputLimits.effectiveMaxBytes,
+              hiddenTools
             );
           } finally {
             externalSignal?.removeEventListener('abort', onExternalAbort);
@@ -754,7 +795,8 @@ export async function createExecutionHostSession(
                         scrubValuesByCallId,
                         revokedTools,
                         knownSensitiveValues,
-                        toolOutputLimits.effectiveMaxBytes
+                        toolOutputLimits.effectiveMaxBytes,
+                        hiddenTools
                       );
                       notifyHostObserver(compactOnEvent, safeEvent);
                     },
@@ -768,7 +810,8 @@ export async function createExecutionHostSession(
               scrubValuesByCallId,
               revokedTools,
               knownSensitiveValues,
-              toolOutputLimits.effectiveMaxBytes
+              toolOutputLimits.effectiveMaxBytes,
+              hiddenTools
             );
           } finally {
             externalSignal?.removeEventListener('abort', onExternalAbort);
@@ -804,7 +847,8 @@ export async function createExecutionHostSession(
           scrubValuesByCallId,
           revokedTools,
           knownSensitiveValues,
-          toolOutputLimits.effectiveMaxBytes
+          toolOutputLimits.effectiveMaxBytes,
+          hiddenTools
         );
       },
       dispose(): Promise<HostDisposeResult> {
@@ -817,6 +861,7 @@ export async function createExecutionHostSession(
           revokedTools.add(name);
         }
         grantedTools.clear();
+        hiddenTools.clear();
         engineSession.deactivateAllTools();
         activeRunAbortController?.abort();
         activeCompactAbortController?.abort();

@@ -543,6 +543,18 @@ export function readAndValidateGoalsFile(
   };
 }
 
+export function getActiveGoalFromSnapshot(
+  goalsFile: RuntimeGoalsFile,
+  sessionId: string
+): SessionGoal | undefined {
+  const list = goalsFile.sessions[sessionId];
+  if (!list || list.length === 0) {
+    return undefined;
+  }
+  const active = list.find((g) => g.status === 'active');
+  return active ? cloneFrozenGoal(active) : undefined;
+}
+
 export class SerializedGoalStore {
   readonly #dataDir: string;
   readonly #getIndexSnapshot: () => RuntimeIndexFile;
@@ -560,8 +572,15 @@ export class SerializedGoalStore {
     return structuredClone(this.#cached);
   }
 
+  getActiveGoalForSession(sessionId: string): SessionGoal | undefined {
+    return getActiveGoalFromSnapshot(this.#cached, sessionId);
+  }
+
   async mutate<T>(
-    mutator: (draft: { sessions: Record<string, SessionGoal[]> }, index: RuntimeIndexFile) => T
+    mutator: (draft: { sessions: Record<string, SessionGoal[]> }, index: RuntimeIndexFile) => T,
+    options?: {
+      readonly onCommitted?: (result: T, committed: RuntimeGoalsFile) => void;
+    }
   ): Promise<T> {
     if (this.#closed) {
       throw new RuntimeError('RUNTIME_CLOSED', 'SessionRuntime has been closed.');
@@ -601,6 +620,7 @@ export class SerializedGoalStore {
       writeJsonAtomically(join(this.#dataDir, GOALS_FILENAME), next, 'runtime goals');
       this.#cached = next;
       outcome = result;
+      options?.onCommitted?.(result, next);
     });
 
     this.#tail = run.then(
@@ -649,8 +669,12 @@ export function createGoalController(params: {
   readonly getIndexSnapshot: () => RuntimeIndexFile;
   readonly registry: SessionRegistry;
   readonly assertOpen: () => void;
+  readonly onSessionGoalCommitted?: (
+    sessionId: string,
+    activeGoal: SessionGoal | undefined
+  ) => void;
 }): GoalController {
-  const { goalStore, getIndexSnapshot, registry, assertOpen } = params;
+  const { goalStore, getIndexSnapshot, registry, assertOpen, onSessionGoalCommitted } = params;
 
   function parseLookup(
     raw: unknown,
@@ -712,35 +736,45 @@ export function createGoalController(params: {
   }): Promise<SessionGoal> {
     requirePersistedSession(getIndexSnapshot(), params.identity);
 
-    return goalStore.mutate((draft, index) => {
-      requirePersistedSession(index, params.identity);
-      const list = draft.sessions[params.identity.sessionId];
-      const idx = list ? list.findIndex((g) => g.goalId === params.goalId) : -1;
-      if (!list || idx < 0) {
-        throw new RuntimeError(
-          'GOAL_NOT_FOUND',
-          `Goal "${params.goalId}" was not found on session "${params.identity.sessionId}".`
-        );
-      }
-      const existing = list[idx];
-      if (!existing) {
-        throw new RuntimeError(
-          'GOAL_NOT_FOUND',
-          `Goal "${params.goalId}" was not found on session "${params.identity.sessionId}".`
-        );
-      }
-      if (existing.revision !== params.expectedRevision) {
-        throw new RuntimeError(
-          'GOAL_CONFLICT',
-          `Goal "${params.goalId}" revision conflict in ${params.operation}: expected ${params.expectedRevision}, current is ${existing.revision}.`
-        );
-      }
+    return goalStore.mutate(
+      (draft, index) => {
+        requirePersistedSession(index, params.identity);
+        const list = draft.sessions[params.identity.sessionId];
+        const idx = list ? list.findIndex((g) => g.goalId === params.goalId) : -1;
+        if (!list || idx < 0) {
+          throw new RuntimeError(
+            'GOAL_NOT_FOUND',
+            `Goal "${params.goalId}" was not found on session "${params.identity.sessionId}".`
+          );
+        }
+        const existing = list[idx];
+        if (!existing) {
+          throw new RuntimeError(
+            'GOAL_NOT_FOUND',
+            `Goal "${params.goalId}" was not found on session "${params.identity.sessionId}".`
+          );
+        }
+        if (existing.revision !== params.expectedRevision) {
+          throw new RuntimeError(
+            'GOAL_CONFLICT',
+            `Goal "${params.goalId}" revision conflict in ${params.operation}: expected ${params.expectedRevision}, current is ${existing.revision}.`
+          );
+        }
 
-      const next = params.apply(existing, resolveMonotonicGoalTimestamp(existing));
-      validateGoalTimestampsAndStatus(next);
-      list[idx] = next;
-      return cloneFrozenGoal(next);
-    });
+        const next = params.apply(existing, resolveMonotonicGoalTimestamp(existing));
+        validateGoalTimestampsAndStatus(next);
+        list[idx] = next;
+        return cloneFrozenGoal(next);
+      },
+      {
+        onCommitted: (_res, committed) => {
+          onSessionGoalCommitted?.(
+            params.identity.sessionId,
+            getActiveGoalFromSnapshot(committed, params.identity.sessionId)
+          );
+        },
+      }
+    );
   }
 
   return {
@@ -753,40 +787,50 @@ export function createGoalController(params: {
 
       requirePersistedSession(getIndexSnapshot(), identity);
 
-      return goalStore.mutate((draft, index) => {
-        const record = requirePersistedSession(index, identity);
-        const existingList = draft.sessions[identity.sessionId] ?? [];
-        const openGoal = existingList.find((g) => !isTerminalGoalStatus(g.status));
-        if (openGoal) {
-          throw new RuntimeError(
-            'GOAL_ALREADY_EXISTS',
-            `Session "${identity.sessionId}" already has non-terminal goal "${openGoal.goalId}" (${openGoal.status}).`
-          );
-        }
+      return goalStore.mutate(
+        (draft, index) => {
+          const record = requirePersistedSession(index, identity);
+          const existingList = draft.sessions[identity.sessionId] ?? [];
+          const openGoal = existingList.find((g) => !isTerminalGoalStatus(g.status));
+          if (openGoal) {
+            throw new RuntimeError(
+              'GOAL_ALREADY_EXISTS',
+              `Session "${identity.sessionId}" already has non-terminal goal "${openGoal.goalId}" (${openGoal.status}).`
+            );
+          }
 
-        const goalId = requestedGoalId ?? randomUUID();
-        if (hasGoalIdAnywhere(draft.sessions, goalId)) {
-          throw new RuntimeError(
-            'GOAL_ALREADY_EXISTS',
-            `Goal ID "${goalId}" already exists and cannot be reused.`
-          );
-        }
+          const goalId = requestedGoalId ?? randomUUID();
+          if (hasGoalIdAnywhere(draft.sessions, goalId)) {
+            throw new RuntimeError(
+              'GOAL_ALREADY_EXISTS',
+              `Goal ID "${goalId}" already exists and cannot be reused.`
+            );
+          }
 
-        const now = new Date().toISOString();
-        const created: SessionGoal = {
-          goalId,
-          sessionId: record.sessionId,
-          projectId: record.projectId,
-          workspace: record.workspace,
-          text,
-          status: 'active',
-          revision: 1,
-          createdAt: now,
-          updatedAt: now,
-        };
-        draft.sessions[identity.sessionId] = [...existingList, created];
-        return cloneFrozenGoal(created);
-      });
+          const now = new Date().toISOString();
+          const created: SessionGoal = {
+            goalId,
+            sessionId: record.sessionId,
+            projectId: record.projectId,
+            workspace: record.workspace,
+            text,
+            status: 'active',
+            revision: 1,
+            createdAt: now,
+            updatedAt: now,
+          };
+          draft.sessions[identity.sessionId] = [...existingList, created];
+          return cloneFrozenGoal(created);
+        },
+        {
+          onCommitted: (_res, committed) => {
+            onSessionGoalCommitted?.(
+              identity.sessionId,
+              getActiveGoalFromSnapshot(committed, identity.sessionId)
+            );
+          },
+        }
+      );
     },
 
     async getGoal(options: GetSessionGoalOptions): Promise<SessionGoal | undefined> {

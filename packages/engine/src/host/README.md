@@ -82,14 +82,14 @@ try {
   - run 结算（正常完成、失败、取消或销毁）后立即清空，下一次 `prompt()` 无残留；并发会话实例完全隔离。
 - **边界说明**：宿主仅保证临时上下文不进入持久历史且在模型请求中与用户原文区分；**不承诺控制模型自身在回复中复述临时上下文内容**。
 
-### 3. 工具装配、权限与撤权声明同步（阶段 2.1 + 2.2）
+### 3. 工具装配、权限、临时可见性与撤权声明同步（阶段 2.1 + 2.2 + 3.3.2-A）
 
 - **工具名校验与选择性装配**：对全部传入工具（含未授权工具）严格校验名称（`/^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$/`）与唯一性；仅装配 `policy.allowedTools` 明确授权的包装器，绝不修改共享 `ToolDefinition`，不暴露原始 `EngineSession` 或 `AgentSession`。
-- **撤权后顶层 `tools` 声明同步**：`EngineSession` 提供最小单调收缩接口 `deactivateTool` / `deactivateAllTools`（底层调用 Pi 公开 `AgentSession.setActiveToolsByName`，**永不可用于开通未授权或内置工具**）。调用 `host.revokeTool` / `host.revokeAllTools` 后，**下一次实际模型请求（含同一 prompt 的工具回填后续请求）顶层 `tools` 不再声明被撤工具**，全撤后默认配置下无任何可调用声明。
+- **受限激活与临时可见性同步**：`EngineSession` 提供受限的 `setActiveTools`（底层调用 Pi 公开 `AgentSession.setActiveToolsByName`，**严格限定在创建时预注册 `customTools` 集合内，永不可激活内置、未知或未注册工具**）与 `deactivateTool` / `deactivateAllTools`。`ExecutionHostSession` 提供 `getVisibleTools()` 与 `setToolVisibility(toolName, visible)`（仅对仍在 `grantedTools` 中、未被永久撤销的工具生效；`revokeTool` / `revokeAllTools` 对临时隐藏中的工具同样生效，且撤销后永不可再恢复显示）。调用 `host.revokeTool` / `host.revokeAllTools` 或 `host.setToolVisibility(..., false)` 后，**下一次实际模型请求（含同一 prompt 的工具回填后续请求）顶层 `tools` 立即同步摘除该工具**。
 - **实际执行语义与错误码兼容**：
-  - 保留 2.1 的全部执行入口校验（销毁、取消、撤权、`policy.authorize` 失败关闭及异步等待后复检）、脱敏与清理。
-  - **已移除声明后模型凭记忆回调**：由于工具已从 `AgentSession` 活动集合移除，Pi SDK 在进入工具包装器前就会在 `prepareToolCall` 直接短路返回 `Tool <name> not found`（真实 `execute` 执行 **0 次**，无参数回显）；Execution Host 在内部 `message_end` 治理及对外事件、`EngineRunResult` 与 `getMessages()` 中仅对已撤工具集合内的该短路错误兼容映射为 `[TOOL_REVOKED]` 拒绝语义并受 `toolOutput.maxBytes` 约束（绝不为此重新暴露工具或弱化授权；从未授权的幻觉工具保持原样拒绝）。
-  - **同轮或异步授权期间撤权**：仍处于当轮工具集合中的调用由 2.1 包装器直接拦截并抛出 `[TOOL_REVOKED]`（真实 `execute` 执行 **0 次**）。
+  - 保留 2.1 的全部执行入口校验（销毁、取消、撤权、临时隐藏检查、`policy.authorize` 失败关闭及异步等待后复检）、脱敏与清理。
+  - **已移除声明后模型凭记忆回调**：由于工具已从 `AgentSession` 活动集合移除，Pi SDK 在进入工具包装器前就会在 `prepareToolCall` 直接短路返回 `Tool <name> not found`（真实 `execute` 执行 **0 次**，无参数回显）；Execution Host 在内部 `message_end` 治理及对外事件、`EngineRunResult` 与 `getMessages()` 中按永久撤销优先于临时隐藏的规则兼容映射为 `[TOOL_REVOKED]` / `[TOOL_HIDDEN]` 拒绝语义并受 `toolOutput.maxBytes` 约束（绝不为此重新暴露工具或弱化授权；从未授权的幻觉工具保持原样拒绝）。
+  - **同轮或异步授权期间撤权或隐藏**：仍处于当轮工具集合中的调用由 2.1 包装器在授权前后直接拦截并抛出 `[TOOL_REVOKED]` / `[TOOL_HIDDEN]`（真实 `execute` 执行 **0 次**）。
   - 已在途请求不会被修改；已进入真实 `execute` 的动作不能保证回滚（仅传递 `AbortSignal`）。
 
 ### 4. 默认安全脱敏与生命周期（阶段 2.1）

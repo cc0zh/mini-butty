@@ -777,7 +777,8 @@ export async function createEngineSessionInternal(
 
   const customTools = options.customTools ? [...options.customTools] : [];
   const customToolNames = customTools.map((tool) => tool.name);
-  const remainingActiveTools = new Set<string>(customToolNames);
+  const registeredCustomToolNames = new Set<string>(customToolNames);
+  const activeCustomTools = new Set<string>(customToolNames);
 
   const sessionStart = performance.now();
   const { session } = await createAgentSession({
@@ -812,6 +813,11 @@ export async function createEngineSessionInternal(
       }
     : { mode: 'memory' };
 
+  const syncPiActiveTools = (): void => {
+    const orderedActive = customToolNames.filter((name) => activeCustomTools.has(name));
+    session.setActiveToolsByName(orderedActive);
+  };
+
   return {
     get sessionId(): string {
       return session.sessionId;
@@ -828,19 +834,41 @@ export async function createEngineSessionInternal(
     get isIdle(): boolean {
       return session.isIdle;
     },
+    setActiveTools(toolNames: readonly string[]): readonly string[] {
+      if (disposed) {
+        return [];
+      }
+      const nextActive = new Set<string>();
+      for (const name of toolNames) {
+        if (registeredCustomToolNames.has(name)) {
+          nextActive.add(name);
+        }
+      }
+      const unchanged =
+        nextActive.size === activeCustomTools.size &&
+        [...nextActive].every((name) => activeCustomTools.has(name));
+      if (!unchanged) {
+        activeCustomTools.clear();
+        for (const name of nextActive) {
+          activeCustomTools.add(name);
+        }
+        syncPiActiveTools();
+      }
+      return session.getActiveToolNames();
+    },
     deactivateTool(toolName: string): boolean {
-      if (disposed || !remainingActiveTools.has(toolName)) {
+      if (disposed || !activeCustomTools.has(toolName)) {
         return false;
       }
-      remainingActiveTools.delete(toolName);
-      session.setActiveToolsByName([...remainingActiveTools]);
+      activeCustomTools.delete(toolName);
+      syncPiActiveTools();
       return true;
     },
     deactivateAllTools(): void {
-      if (disposed || remainingActiveTools.size === 0) {
+      if (disposed || activeCustomTools.size === 0) {
         return;
       }
-      remainingActiveTools.clear();
+      activeCustomTools.clear();
       session.setActiveToolsByName([]);
     },
     async prompt(input: string, promptOptions?: EnginePromptOptions): Promise<EngineRunResult> {
@@ -1667,7 +1695,7 @@ export async function createEngineSessionInternal(
       pendingGuardFailure = undefined;
       currentTurnSawRawUsage = false;
       currentTurnCacheReadReported = undefined;
-      remainingActiveTools.clear();
+      activeCustomTools.clear();
       if (activeRun && !activeRun.settled) {
         activeRun.disposedWhileActive = true;
       }

@@ -239,6 +239,12 @@ export interface RuntimeHostSessionOptions {
   readonly tools?: RuntimeToolsInput;
   /** Fresh default-deny tool policy applied to this host instance (never restored from history). */
   readonly policy?: HostToolPolicy;
+  /**
+   * Optional names of granted tools that require an active Goal bound to the current Run to be
+   * visible and executable. Tools not listed here remain ordinary tools unaffected by Goal changes.
+   * Never grants tools omitted from `tools` or `policy.allowedTools`.
+   */
+  readonly goalTools?: readonly string[];
   /** Optional background credentials injected strictly on host tool execution side. */
   readonly credentials?: RuntimeCredentialStore;
   readonly redaction?: HostRedactionOptions;
@@ -364,6 +370,8 @@ export interface RuntimeSession {
   readonly startupMetrics: EngineStartupMetrics;
 
   getGrantedTools(): readonly string[];
+  /** Snapshot of granted tools currently visible to the model (empty when unloading/unloaded). */
+  getVisibleTools(): readonly string[];
   isToolGranted(toolName: string): boolean;
   revokeTool(toolName: string): boolean;
   revokeAllTools(): void;

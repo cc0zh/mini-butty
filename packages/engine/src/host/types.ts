@@ -21,6 +21,7 @@ export type ToolArgRedactionMode = 'redact-all' | 'sensitive-only';
 export type ToolPolicyDenyCode =
   | 'TOOL_NOT_GRANTED'
   | 'TOOL_REVOKED'
+  | 'TOOL_HIDDEN'
   | 'POLICY_DENIED'
   | 'POLICY_ERROR'
   | 'SESSION_DISPOSED'
@@ -200,6 +201,13 @@ export interface ExecutionHostSession {
   readonly isDisposed: boolean;
   /** Snapshot of tool names currently granted by host policy (empty once disposed). */
   getGrantedTools(): readonly string[];
+  /** Snapshot of granted tool names currently visible/declared to the model (empty once disposed). */
+  getVisibleTools(): readonly string[];
+  /**
+   * Temporarily shows or hides a policy-granted tool without altering permanent grants or revocations.
+   * Returns `false` if disposed, never granted, or already revoked (never activates ungranted/built-in tools).
+   */
+  setToolVisibility(toolName: string, visible: boolean): boolean;
   /** Returns `true` iff `toolName` is currently granted and the host session is not disposed. */
   isToolGranted(toolName: string): boolean;
   /** Revokes a granted tool for future calls on this host session. */

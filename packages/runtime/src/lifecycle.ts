@@ -12,6 +12,7 @@ import type {
   RuntimeActiveRunInfo,
   RuntimeSendResult,
   SessionBusyPolicy,
+  SessionGoal,
   SessionQueueConfig,
 } from './types.js';
 
@@ -67,6 +68,9 @@ export interface ActiveRunHandle {
   readonly hostInstance: ExecutionHostSession;
   readonly abortController: AbortController;
   executionStage: ActiveExecutionStage;
+  goalBound?: boolean;
+  boundGoal?: SessionGoal | undefined;
+  goalInvalidated?: boolean;
   /** Resolved once pre-host cancellation or host execution + index settlement complete. */
   readonly done: DeferredSignal<void>;
 }

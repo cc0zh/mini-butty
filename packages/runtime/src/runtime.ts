@@ -24,7 +24,12 @@ import {
   toSessionSummary,
 } from './reconcile.js';
 import { type RegistrySlot, SessionRegistry } from './registry.js';
-import { createHostForRuntime, RuntimeSessionImpl } from './sessionInstance.js';
+import {
+  createHostForRuntime,
+  type GoalToolAuthorizationGuard,
+  normalizeGoalTools,
+  RuntimeSessionImpl,
+} from './sessionInstance.js';
 import {
   acquireDataDirLock,
   computeProjectDirKey,
@@ -103,6 +108,9 @@ export async function createSessionRuntime(
     getIndexSnapshot: () => indexStore.getSnapshot(),
     registry,
     assertOpen,
+    onSessionGoalCommitted: (sessionId, activeGoal) => {
+      registry.getLoadedInstance(sessionId)?.onGoalCommitted(activeGoal);
+    },
   });
 
   const emitReconciledInterruption = (record: PersistedSessionRecord): void => {
@@ -304,6 +312,8 @@ export async function createSessionRuntime(
           ? validateIdentifier('sessionId', createOptions.sessionId)
           : randomUUID();
       const queueConfig = resolveQueueConfig(createOptions.queue, defaultQueue);
+      const goalTools = normalizeGoalTools(createOptions.goalTools);
+      const goalToolGuard: GoalToolAuthorizationGuard = {};
 
       const snapshot = indexStore.getSnapshot();
       if (snapshot.sessions[sessionId]) {
@@ -341,6 +351,8 @@ export async function createSessionRuntime(
             mode: 'create',
             sessionDir: absSessionsDir,
           },
+          goalTools,
+          goalToolGuard,
         });
 
         const plannedSessionFile = hostSession.persistenceInfo.sessionFile;
@@ -399,6 +411,9 @@ export async function createSessionRuntime(
             project: { projectId, workspace },
           },
           queueConfig,
+          goalTools,
+          goalToolGuard,
+          getActiveGoal: () => goalStore.getActiveGoalForSession(sessionId),
           isRuntimeClosed: () => closed,
           emitEvent: (payload) => eventDispatcher.emit(payload),
           hasDetailSubscribers: () => eventDispatcher.hasDetailSubscribers(),
@@ -410,6 +425,7 @@ export async function createSessionRuntime(
           },
         });
         registry.promoteToLoaded(sessionId, token, instance);
+        instance.syncIdleGoalToolVisibility();
         resolveReservation(instance);
         eventDispatcher.emit({
           type: 'session_opened',
@@ -432,6 +448,8 @@ export async function createSessionRuntime(
       const workspace = validateWorkspace(openOptions.project?.workspace);
       const sessionId = validateIdentifier('sessionId', openOptions.sessionId);
       const queueConfig = resolveQueueConfig(openOptions.queue, defaultQueue);
+      const goalTools = normalizeGoalTools(openOptions.goalTools);
+      const goalToolGuard: GoalToolAuthorizationGuard = {};
 
       const snapshot = indexStore.getSnapshot();
       const initial = snapshot.sessions[sessionId];
@@ -484,6 +502,8 @@ export async function createSessionRuntime(
             project: { projectId, workspace },
           },
           persistence,
+          goalTools,
+          goalToolGuard,
         });
 
         const activeSessionFile = hostSession.persistenceInfo.sessionFile;
@@ -523,6 +543,9 @@ export async function createSessionRuntime(
             project: { projectId, workspace },
           },
           queueConfig,
+          goalTools,
+          goalToolGuard,
+          getActiveGoal: () => goalStore.getActiveGoalForSession(sessionId),
           isRuntimeClosed: () => closed,
           emitEvent: (payload) => eventDispatcher.emit(payload),
           hasDetailSubscribers: () => eventDispatcher.hasDetailSubscribers(),
@@ -534,6 +557,7 @@ export async function createSessionRuntime(
           },
         });
         registry.promoteToLoaded(sessionId, token, instance);
+        instance.syncIdleGoalToolVisibility();
         resolveReservation(instance);
         eventDispatcher.emit({
           type: 'session_opened',

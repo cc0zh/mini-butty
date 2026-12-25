@@ -82,3 +82,16 @@
   - 所有变更操作（`updateGoal` / `pauseGoal` / `resumeGoal` / `cancelGoal`）均强制要求精确 `goalId` 与正整数 `expectedRevision`：修订号不匹配抛出 `GOAL_CONFLICT`，旧 `goalId` 在新目标建立后无法误改新目标；状态不允许或重复转换（如重复暂停/恢复/取消、修改已取消目标）抛出 `GOAL_INVALID_TRANSITION`；目标正文拒绝空白与 NUL 字符（`INVALID_CONFIG`），保留原始合法文本（含单字符与多行中文/emoji）；输入在进入异步队列前同步提取，所有返回值均返回冻结快照（`Object.freeze`），外部修改不污染内部状态。
   - 全部操作通过 `indexStore` 与 `registry` 验证真实会话与 `projectId` / `workspace` 归属（复用 `workspacesEqual` 规范化），未知会话无法创建孤立目标（`SESSION_NOT_FOUND`）。
 - **独立原子存储**：仅在发生 Goal 写入时于显式 `dataDir` 下维护 `<dataDir>/goals.json`（沿用同目录临时文件 + `fsync` + 原子重命名与串行队列 `SerializedGoalStore`），不修改 `index.json` 或 Pi JSONL；普通无 Goal 会话不生成 `goals.json` 或无意义记录。写失败（`WRITE_FAILED`）绝不提前公布内存状态；损坏或与 `index.json` 矛盾的 `goals.json` 在启动时抛出 `GOAL_STORE_CORRUPT` 并拒绝静默覆盖；`runtime.close()` 等待在途 Goal 写盘完成后再释放目录锁，关闭后任何旧引用均被拒绝（`RUNTIME_CLOSED`）。
+
+11. **目标感知与受控工具可见性（阶段 3.3.2-A）**
+
+- **分层职责与最小契约**：
+  - `EngineSession.setActiveTools(toolNames)` 仅在创建时预注册的 `customTools` 集合内通过官方 Pi `AgentSession.setActiveToolsByName` 同步可见工具（永不可启用内置、未知或未注册工具）。
+  - `ExecutionHostSession` 提供 `getVisibleTools()` 与 `setToolVisibility(toolName, visible)`（仅对仍在 `grantedTools` 且未被永久撤销的工具生效；隐藏状态不阻断 `revokeTool`/`revokeAllTools`，且在 `execute` 入口与异步 `authorize` 返回后均复检，短期短路与拒绝统一脱敏为 `[TOOL_HIDDEN]` / `[TOOL_REVOKED]`），不感知 Goal 业务概念。
+  - `RuntimeHostSessionOptions.goalTools?: readonly string[]` 显式声明需绑定有效 Goal 的已授权工具（不按工具名前缀猜测，不授予额外权限，不误伤普通工具）；`RuntimeSession.getVisibleTools()` 提供只读可见视图（不暴露任意工具激活权限）。
+- **每轮绑定与隔离注入**：
+  - 每次 `prompt` 实际出队进入 Host 前绑定当时已成功提交的 `active` Goal 不可变快照（`goalId` + `revision` + `text`）；未设置、暂停或已取消时不注入 Goal 且隐藏 `goalTools`。
+  - 通过现有 `transientContext` 通道（label `active-session-goal`）与用户显式 `transientContext` 合并注入：首请求与同轮工具回填各出现一次，稳定系统提示词不抖动，绝不写入模型历史/JSONL、压缩请求或摘要；动态 Goal 不进入投递 `payloadDigest`，不破坏同 `deliveryId` 去重重试（模型主动复述除外）。
+- **同轮只缩不扩与严格 `(goalId, revision)` 校验**：
+  - Goal 写入成功后（写盘失败不发布）按精确会话实例同步可见性；若本轮已绑定 Goal 且最新 committed 状态不再满足 `status === 'active' && goalId === bound.goalId && revision === bound.revision`（含同 ID 改版、不同 ID 同版、暂停/取消、暂停再恢复），立即在当前实例隐藏 `goalTools` 使后续未发出的同轮回填请求立即摘除，并在执行前及异步 `authorize` 挂起返回后复检拦截（未开始的过期调用真实 `execute = 0`）；本轮目标正文快照保持固定，首次启用、暂停再恢复或换目标均在下一 Run 生效（无需 `unload + open`）。
+- **范围限制**：本阶段不包含 `goal_complete` / `goal_blocked` / `goal_wait`、完成裁决、`GoalResult`、自动续跑、工作流或消息关联。

@@ -366,9 +366,15 @@ export interface EngineSession {
   readonly persistenceInfo: EngineSessionPersistenceInfo;
   readonly isIdle: boolean;
   /**
-   * Monotonically deactivates an originally assembled custom tool for subsequent model requests
+   * Synchronizes active custom tools to the subset of `toolNames` that was pre-registered in
+   * `options.customTools` when creating this session, using Pi's public `setActiveToolsByName`.
+   * Built-in, unknown, or unregistered tool names are strictly ignored (never activated).
+   */
+  setActiveTools(toolNames: readonly string[]): readonly string[];
+  /**
+   * Deactivates a currently active custom tool for subsequent model requests
    * (including same-run tool-backfill follow-up requests) using Pi's public `setActiveToolsByName`.
-   * Never enables built-in, unknown, or previously deactivated tools.
+   * Never enables built-in, unknown, or unregistered tools.
    */
   deactivateTool(toolName: string): boolean;
   /** Deactivates all active custom tool declarations for subsequent model requests. */
