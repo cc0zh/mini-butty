@@ -964,6 +964,7 @@ export interface SettleSessionGoalOptions {
   readonly toolName: GoalDeclarationToolName;
   readonly text: string;
   readonly claim?: GoalResultClaim;
+  readonly executionId?: string;
   readonly runId?: string;
   readonly deliveryId?: string;
   readonly toolCallId?: string;
@@ -1740,6 +1741,7 @@ export function createGoalController(params: {
                 goal: existing,
                 nextRevision,
                 claim: options.claim,
+                ...(options.executionId !== undefined ? { executionId: options.executionId } : {}),
                 runId: options.runId,
                 deliveryId: options.deliveryId,
                 toolCallId: options.toolCallId,

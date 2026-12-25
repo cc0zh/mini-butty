@@ -1,9 +1,16 @@
 import { createHash } from 'node:crypto';
-import type { PersistedVisibleMessageRecord } from '@mini-butty/engine';
+import type {
+  PersistedAssistantEntryLookupResult,
+  PersistedVisibleMessageRecord,
+} from '@mini-butty/engine';
 import { RuntimeError } from './errors.js';
 import type {
+  ExecutionUnavailableEntry,
+  ReadExecutionMessagesOptions,
+  ReadExecutionMessagesResult,
   ReadSessionMessageOptions,
   ReadSessionMessagesOptions,
+  RuntimeExecutionTrace,
   RuntimeSessionMessageChunk,
   RuntimeSessionMessageItem,
   RuntimeSessionMessagesPage,
@@ -315,5 +322,93 @@ export function buildSessionMessageChunk(params: {
     hasMore,
     ...(nextOffset !== undefined ? { nextOffset } : {}),
     contentHash,
+  });
+}
+
+export interface ParsedExecutionMessagesQuery {
+  readonly previewMaxChars: number;
+  readonly pageMaxChars: number;
+}
+
+export function parseReadExecutionMessagesQuery(
+  options: ReadExecutionMessagesOptions
+): ParsedExecutionMessagesQuery {
+  if (!options || typeof options !== 'object') {
+    throw new RuntimeError('INVALID_CONFIG', 'readExecutionMessages options object is required.');
+  }
+  return {
+    previewMaxChars: validateBoundedPositiveInt(
+      'previewMaxChars',
+      options.previewMaxChars,
+      DEFAULT_MESSAGE_PREVIEW_MAX_CHARS,
+      MAX_MESSAGE_PREVIEW_MAX_CHARS
+    ),
+    pageMaxChars: validateBoundedPositiveInt(
+      'pageMaxChars',
+      options.pageMaxChars,
+      DEFAULT_MESSAGE_PAGE_MAX_CHARS,
+      MAX_MESSAGE_PAGE_MAX_CHARS
+    ),
+  };
+}
+
+export function buildResolvedExecutionMessagesResult(params: {
+  readonly sessionId: string;
+  readonly projectId: string;
+  readonly workspace: string;
+  readonly trace: RuntimeExecutionTrace;
+  readonly lookups: readonly PersistedAssistantEntryLookupResult[];
+  readonly query: ParsedExecutionMessagesQuery;
+}): ReadExecutionMessagesResult {
+  const { sessionId, projectId, workspace, trace, lookups, query } = params;
+  const items: RuntimeSessionMessageItem[] = [];
+  const unavailableEntries: ExecutionUnavailableEntry[] = [];
+  let usedChars = 0;
+
+  for (const entry of lookups) {
+    if (entry.status !== 'visible' || entry.text === undefined) {
+      unavailableEntries.push(
+        Object.freeze({
+          entryId: entry.entryId,
+          reason: entry.status === 'visible' ? 'not_visible_assistant' : entry.status,
+        })
+      );
+      continue;
+    }
+
+    const totalChars = countCodePoints(entry.text);
+    const contentHash = computeContentHash(entry.text);
+    const remainingBudget = query.pageMaxChars - usedChars;
+    if (items.length > 0 && remainingBudget <= 0) {
+      break;
+    }
+    const cap =
+      items.length === 0
+        ? Math.max(1, Math.min(query.previewMaxChars, query.pageMaxChars))
+        : Math.min(query.previewMaxChars, remainingBudget);
+    const sliced = sliceCodePoints(entry.text, 0, cap);
+    usedChars += sliced.taken;
+    items.push(
+      Object.freeze({
+        entryId: entry.entryId,
+        role: 'assistant',
+        ...(entry.timestamp !== undefined ? { timestamp: entry.timestamp } : {}),
+        text: sliced.text,
+        totalChars,
+        truncated: sliced.taken < totalChars,
+        contentHash,
+      })
+    );
+  }
+
+  return Object.freeze({
+    status: 'resolved' as const,
+    sessionId,
+    projectId,
+    workspace,
+    offsetUnit: 'codePoint' as const,
+    trace,
+    items: Object.freeze(items),
+    unavailableEntries: Object.freeze(unavailableEntries),
   });
 }

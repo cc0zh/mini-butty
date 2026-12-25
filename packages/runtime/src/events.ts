@@ -2,6 +2,8 @@ import {
   type EngineEvent,
   EnginePersistenceError,
   type EngineRunOutcome,
+  type EngineRunResult,
+  type RunInputCacheStats,
 } from '@mini-butty/engine';
 import { RuntimeError, type RuntimeErrorCode } from './errors.js';
 import { validateIdentifier } from './storage.js';
@@ -10,12 +12,15 @@ import type {
   InterruptionReason,
   PersistedSessionStatus,
   QueueCancellationReason,
+  RuntimeEntryAssociationStatus,
   RuntimeEvent,
   RuntimeEventListener,
   RuntimeEventType,
   RuntimeExecutionDetailEventType,
   RuntimeGoalSettlement,
   RuntimeRunAutoContinuationStatus,
+  RuntimeRunOrigin,
+  RuntimeRunStage,
   RuntimeSubscribeOptions,
   RuntimeUnsubscribe,
 } from './types.js';
@@ -160,11 +165,13 @@ export function sanitizeRuntimeErrorCode(error: unknown): RuntimeErrorCode | und
 export function mapEngineEventToRuntimeEventPayload(params: {
   readonly projectId: string;
   readonly sessionId: string;
+  readonly executionId?: string;
   readonly runId: string;
   readonly deliveryId?: string;
   readonly event: EngineEvent;
 }): RuntimeEventPayload | undefined {
-  const { projectId, sessionId, runId, deliveryId, event } = params;
+  const { projectId, sessionId, executionId, runId, deliveryId, event } = params;
+  const executionField = executionId !== undefined ? { executionId } : {};
   const deliveryField = deliveryId !== undefined ? { deliveryId } : {};
 
   switch (event.type) {
@@ -173,6 +180,7 @@ export function mapEngineEventToRuntimeEventPayload(params: {
         type: 'tool_started',
         projectId,
         sessionId,
+        ...executionField,
         runId,
         ...deliveryField,
         toolCallId: event.toolCallId,
@@ -183,12 +191,18 @@ export function mapEngineEventToRuntimeEventPayload(params: {
         type: 'tool_finished',
         projectId,
         sessionId,
+        ...executionField,
         runId,
         ...deliveryField,
         toolCallId: event.toolCallId,
         toolName: event.toolName,
         isError: event.isError,
         outcome: event.isError ? 'failed' : 'succeeded',
+        ...(event.enteredExecution !== undefined
+          ? { enteredExecution: event.enteredExecution }
+          : {}),
+        ...(event.executionStage !== undefined ? { stage: event.executionStage } : {}),
+        ...(event.reasonCode !== undefined ? { reasonCode: event.reasonCode } : {}),
         ...(typeof event.durationMs === 'number' && Number.isFinite(event.durationMs)
           ? { durationMs: event.durationMs }
           : {}),
@@ -199,6 +213,7 @@ export function mapEngineEventToRuntimeEventPayload(params: {
         type: 'compaction_started',
         projectId,
         sessionId,
+        ...executionField,
         runId,
         ...(mode === 'auto' ? deliveryField : {}),
         mode,
@@ -211,6 +226,7 @@ export function mapEngineEventToRuntimeEventPayload(params: {
         type: 'compaction_finished',
         projectId,
         sessionId,
+        ...executionField,
         runId,
         ...(mode === 'auto' ? deliveryField : {}),
         mode,
@@ -267,6 +283,8 @@ export function buildRunStartedPayload(params: {
   readonly projectId: string;
   readonly sessionId: string;
   readonly kind: 'prompt' | 'compact';
+  readonly executionId?: string;
+  readonly origin?: RuntimeRunOrigin;
   readonly runId: string;
   readonly deliveryId?: string;
 }): RuntimeEventPayload {
@@ -275,6 +293,8 @@ export function buildRunStartedPayload(params: {
     projectId: params.projectId,
     sessionId: params.sessionId,
     kind: params.kind,
+    ...(params.executionId !== undefined ? { executionId: params.executionId } : {}),
+    ...(params.kind === 'prompt' && params.origin !== undefined ? { origin: params.origin } : {}),
     runId: params.runId,
     ...(params.kind === 'prompt' && params.deliveryId !== undefined
       ? { deliveryId: params.deliveryId }
@@ -286,11 +306,14 @@ export function buildRunFinishedPayload(params: {
   readonly projectId: string;
   readonly sessionId: string;
   readonly kind: 'prompt' | 'compact';
+  readonly executionId?: string;
+  readonly origin?: RuntimeRunOrigin;
   readonly runId: string;
   readonly deliveryId?: string;
   readonly outcome: EngineRunOutcome;
   readonly hostSettled: boolean;
   readonly durationMs: number;
+  readonly stopReason?: EngineRunResult['stopReason'];
   readonly compacted?: boolean;
   readonly errorCode?: RuntimeErrorCode;
 }): RuntimeEventPayload {
@@ -299,6 +322,8 @@ export function buildRunFinishedPayload(params: {
     projectId: params.projectId,
     sessionId: params.sessionId,
     kind: params.kind,
+    ...(params.executionId !== undefined ? { executionId: params.executionId } : {}),
+    ...(params.kind === 'prompt' && params.origin !== undefined ? { origin: params.origin } : {}),
     runId: params.runId,
     ...(params.kind === 'prompt' && params.deliveryId !== undefined
       ? { deliveryId: params.deliveryId }
@@ -306,6 +331,7 @@ export function buildRunFinishedPayload(params: {
     outcome: params.outcome,
     hostSettled: params.hostSettled,
     durationMs: params.durationMs,
+    ...(params.stopReason !== undefined ? { stopReason: params.stopReason } : {}),
     ...(params.compacted !== undefined ? { compacted: params.compacted } : {}),
     ...(params.errorCode !== undefined ? { errorCode: params.errorCode } : {}),
   };
@@ -316,6 +342,8 @@ export type BuildRunSettledPayloadParams =
       readonly projectId: string;
       readonly sessionId: string;
       readonly kind: 'prompt';
+      readonly executionId?: string;
+      readonly origin?: RuntimeRunOrigin;
       readonly runId: string;
       readonly deliveryId?: string;
       readonly executed: boolean;
@@ -323,6 +351,16 @@ export type BuildRunSettledPayloadParams =
       readonly settled: boolean;
       readonly sessionStatus: PersistedSessionStatus;
       readonly interrupted: boolean;
+      readonly stage?: RuntimeRunStage;
+      readonly reasonCode?: string;
+      readonly stopReason?: EngineRunResult['stopReason'];
+      readonly durationMs?: number;
+      readonly usage?: EngineRunResult['usage'];
+      readonly compactionUsage?: EngineRunResult['compactionUsage'];
+      readonly inputCache?: RunInputCacheStats;
+      readonly assistantEntryIds?: readonly string[];
+      readonly entryAssociation?: RuntimeEntryAssociationStatus;
+      readonly traceRecorded?: boolean;
       readonly errorCode?: RuntimeErrorCode;
       readonly goalSettlement?: RuntimeGoalSettlement;
       readonly autoContinuation?: RuntimeRunAutoContinuationStatus;
@@ -331,12 +369,18 @@ export type BuildRunSettledPayloadParams =
       readonly projectId: string;
       readonly sessionId: string;
       readonly kind: 'compact';
+      readonly executionId?: string;
       readonly runId: string;
       readonly outcome: EngineRunOutcome | 'unknown';
       readonly settled: boolean;
       readonly sessionStatus: PersistedSessionStatus;
       readonly interrupted: boolean;
+      readonly stage?: RuntimeRunStage;
+      readonly reasonCode?: string;
+      readonly durationMs?: number;
+      readonly usage?: EngineRunResult['usage'];
       readonly compacted?: boolean;
+      readonly traceRecorded?: boolean;
       readonly errorCode?: RuntimeErrorCode;
     };
 
@@ -347,6 +391,8 @@ export function buildRunSettledPayload(params: BuildRunSettledPayloadParams): Ru
       projectId: params.projectId,
       sessionId: params.sessionId,
       kind: 'prompt',
+      ...(params.executionId !== undefined ? { executionId: params.executionId } : {}),
+      ...(params.origin !== undefined ? { origin: params.origin } : {}),
       runId: params.runId,
       ...(params.deliveryId !== undefined ? { deliveryId: params.deliveryId } : {}),
       executed: params.executed,
@@ -354,6 +400,24 @@ export function buildRunSettledPayload(params: BuildRunSettledPayloadParams): Ru
       settled: params.settled,
       sessionStatus: params.sessionStatus,
       interrupted: params.interrupted,
+      ...(params.stage !== undefined ? { stage: params.stage } : {}),
+      ...(params.reasonCode !== undefined ? { reasonCode: params.reasonCode } : {}),
+      ...(params.stopReason !== undefined ? { stopReason: params.stopReason } : {}),
+      ...(params.durationMs !== undefined ? { durationMs: params.durationMs } : {}),
+      ...(params.usage !== undefined ? { usage: structuredClone(params.usage) } : {}),
+      ...(params.compactionUsage !== undefined
+        ? { compactionUsage: structuredClone(params.compactionUsage) }
+        : {}),
+      ...(params.inputCache !== undefined
+        ? { inputCache: structuredClone(params.inputCache) }
+        : {}),
+      ...(params.assistantEntryIds !== undefined
+        ? { assistantEntryIds: Object.freeze([...params.assistantEntryIds]) }
+        : {}),
+      ...(params.entryAssociation !== undefined
+        ? { entryAssociation: params.entryAssociation }
+        : {}),
+      ...(params.traceRecorded !== undefined ? { traceRecorded: params.traceRecorded } : {}),
       ...(params.errorCode !== undefined ? { errorCode: params.errorCode } : {}),
       ...(params.goalSettlement !== undefined
         ? { goalSettlement: Object.freeze({ ...params.goalSettlement }) }
@@ -368,12 +432,18 @@ export function buildRunSettledPayload(params: BuildRunSettledPayloadParams): Ru
     projectId: params.projectId,
     sessionId: params.sessionId,
     kind: 'compact',
+    ...(params.executionId !== undefined ? { executionId: params.executionId } : {}),
     runId: params.runId,
     outcome: params.outcome,
     settled: params.settled,
     sessionStatus: params.sessionStatus,
     interrupted: params.interrupted,
+    ...(params.stage !== undefined ? { stage: params.stage } : {}),
+    ...(params.reasonCode !== undefined ? { reasonCode: params.reasonCode } : {}),
+    ...(params.durationMs !== undefined ? { durationMs: params.durationMs } : {}),
+    ...(params.usage !== undefined ? { usage: structuredClone(params.usage) } : {}),
     ...(params.compacted !== undefined ? { compacted: params.compacted } : {}),
+    ...(params.traceRecorded !== undefined ? { traceRecorded: params.traceRecorded } : {}),
     ...(params.errorCode !== undefined ? { errorCode: params.errorCode } : {}),
   };
 }
@@ -401,6 +471,7 @@ export function buildSessionInterruptedPayload(params: {
   readonly projectId: string;
   readonly sessionId: string;
   readonly reason: InterruptionReason;
+  readonly executionId?: string;
   readonly runId?: string;
   readonly deliveryId?: string;
   readonly unpairedToolCallCount?: number;
@@ -410,6 +481,7 @@ export function buildSessionInterruptedPayload(params: {
     projectId: params.projectId,
     sessionId: params.sessionId,
     reason: params.reason,
+    ...(params.executionId !== undefined ? { executionId: params.executionId } : {}),
     ...(params.runId !== undefined ? { runId: params.runId } : {}),
     ...(params.deliveryId !== undefined ? { deliveryId: params.deliveryId } : {}),
     unpairedToolCallCount: params.unpairedToolCallCount ?? 0,

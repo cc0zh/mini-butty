@@ -17,6 +17,8 @@ import type {
   EngineSession,
   EngineSessionPersistenceInfo,
   EngineStartupMetrics,
+  ObservedToolCall,
+  ToolExecutionStage,
 } from '../types.js';
 import { getToolApprovalInspector } from './approvalInspector.js';
 import { assembleHostSystemPrompt } from './promptAssembly.js';
@@ -123,6 +125,23 @@ function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
     'then' in value &&
     typeof (value as { then?: unknown }).then === 'function'
   );
+}
+
+interface ToolCallBoundaryState {
+  enteredExecution: boolean;
+  stage: ToolExecutionStage;
+  reasonCode?: string;
+}
+
+const LEADING_BRACKET_CODE_PATTERN = /^\[([A-Z][A-Z0-9_]{1,47})\]/u;
+
+function extractSafeToolErrorCode(error: unknown, fallback: string): string {
+  const msg = formatSafeError(error);
+  const match = LEADING_BRACKET_CODE_PATTERN.exec(msg.trimStart());
+  if (match?.[1]) {
+    return match[1];
+  }
+  return fallback;
 }
 
 function notifyHostObserver(onEvent: (event: EngineEvent) => void, event: EngineEvent): void {
@@ -356,6 +375,7 @@ export async function createExecutionHostSession(
 
     const inFlightToolExecutions = new Set<Promise<unknown>>();
     const activeToolWaiters = new Map<string, Set<() => void>>();
+    let activeToolBoundaries: Map<string, ToolCallBoundaryState> | undefined;
     const scrubValuesByCallId = new Map<string, readonly string[]>();
     const knownSensitiveValues = new Set<string>();
     const registeredSecretSource = options.redaction?.secretValues;
@@ -409,6 +429,12 @@ export async function createExecutionHostSession(
       return {
         ...originalTool,
         async execute(toolCallId, params, piSignal, onUpdate, ctx) {
+          const boundaryMap = activeToolBoundaries;
+          let boundary = boundaryMap?.get(toolCallId);
+          if (!boundary) {
+            boundary = { enteredExecution: false, stage: 'pre_check' };
+            boundaryMap?.set(toolCallId, boundary);
+          }
           const runSignal = activeRunAbortController?.signal;
           const resolveSignalDenialCode = (): ToolPolicyDenyCode => {
             if (disposed) {
@@ -426,9 +452,15 @@ export async function createExecutionHostSession(
             return 'EXECUTION_ABORTED';
           };
 
+          const createBoundaryDenialError = (stage: ToolExecutionStage, code: string): Error => {
+            boundary.stage = stage;
+            boundary.reasonCode = code;
+            return createSafeDenialError(toolName, code);
+          };
+
           const assertToolUsable = (activeSignal?: AbortSignal): void => {
             if (disposed) {
-              throw createSafeDenialError(toolName, 'SESSION_DISPOSED');
+              throw createBoundaryDenialError('pre_check', 'SESSION_DISPOSED');
             }
             if (
               activeSignal?.aborted ||
@@ -436,16 +468,16 @@ export async function createExecutionHostSession(
               runSignal?.aborted ||
               disposeController.signal.aborted
             ) {
-              throw createSafeDenialError(toolName, 'EXECUTION_ABORTED');
+              throw createBoundaryDenialError('pre_check', 'EXECUTION_ABORTED');
             }
             if (!grantedTools.has(toolName)) {
-              throw createSafeDenialError(
-                toolName,
+              throw createBoundaryDenialError(
+                'pre_check',
                 revokedTools.has(toolName) ? 'TOOL_REVOKED' : 'TOOL_NOT_GRANTED'
               );
             }
             if (hiddenTools.has(toolName)) {
-              throw createSafeDenialError(toolName, 'TOOL_HIDDEN');
+              throw createBoundaryDenialError('pre_check', 'TOOL_HIDDEN');
             }
           };
 
@@ -454,6 +486,7 @@ export async function createExecutionHostSession(
             if (!authorize) {
               return;
             }
+            boundary.stage = 'policy';
             let decision: ToolPolicyDecision;
             try {
               const rawDecision = authorize({
@@ -469,12 +502,12 @@ export async function createExecutionHostSession(
                 : rawDecision;
             } catch {
               if (disposed) {
-                throw createSafeDenialError(toolName, 'SESSION_DISPOSED');
+                throw createBoundaryDenialError('policy', 'SESSION_DISPOSED');
               }
               if (combinedSignal.aborted) {
-                throw createSafeDenialError(toolName, 'EXECUTION_ABORTED');
+                throw createBoundaryDenialError('policy', 'EXECUTION_ABORTED');
               }
-              throw createSafeDenialError(toolName, 'POLICY_ERROR');
+              throw createBoundaryDenialError('policy', 'POLICY_ERROR');
             }
 
             if (typeof decision !== 'object' || decision === null || decision.allowed !== true) {
@@ -482,17 +515,23 @@ export async function createExecutionHostSession(
                 typeof decision === 'object' && decision !== null ? decision.code : undefined,
                 'POLICY_DENIED'
               );
-              throw createSafeDenialError(toolName, code);
+              throw createBoundaryDenialError('policy', code);
             }
           };
 
-          const governFailure = (error: unknown): never => {
+          const governFailure = (
+            error: unknown,
+            stage: ToolExecutionStage,
+            fallbackCode: string
+          ): never => {
             if (disposed) {
-              throw createSafeDenialError(toolName, 'SESSION_DISPOSED');
+              throw createBoundaryDenialError(stage, 'SESSION_DISPOSED');
             }
             if (combinedSignal.aborted) {
-              throw createSafeDenialError(toolName, 'EXECUTION_ABORTED');
+              throw createBoundaryDenialError(stage, 'EXECUTION_ABORTED');
             }
+            boundary.stage = stage;
+            boundary.reasonCode = extractSafeToolErrorCode(error, fallbackCode);
             syncRegisteredSecrets();
             const scrubValues =
               scrubValuesByCallId.get(toolCallId) ??
@@ -528,6 +567,7 @@ export async function createExecutionHostSession(
           // 4. Optional trusted target inspection & approval gate (only when configured).
           let inspection: HostToolTargetInspection | undefined;
           if (options.approval) {
+            boundary.stage = 'approval';
             if (entry.approvalInspector) {
               try {
                 inspection = await awaitWithAbort(
@@ -535,7 +575,7 @@ export async function createExecutionHostSession(
                   combinedSignal
                 );
               } catch (error) {
-                governFailure(error);
+                governFailure(error, 'binding_check', 'INSPECTION_FAILED');
               }
               assertToolUsable(combinedSignal);
             }
@@ -594,9 +634,9 @@ export async function createExecutionHostSession(
               );
             } catch {
               if (toolWaitController.signal.aborted) {
-                throw createSafeDenialError(toolName, resolveSignalDenialCode());
+                throw createBoundaryDenialError('approval', resolveSignalDenialCode());
               }
-              throw createSafeDenialError(toolName, 'POLICY_ERROR');
+              throw createBoundaryDenialError('approval', 'POLICY_ERROR');
             } finally {
               combinedSignal.removeEventListener('abort', onCombinedAbort);
               waiterSet.delete(onToolStateInvalidated);
@@ -616,7 +656,7 @@ export async function createExecutionHostSession(
                   : undefined,
                 'APPROVAL_DENIED'
               );
-              throw createSafeDenialError(toolName, code);
+              throw createBoundaryDenialError('approval', code);
             }
 
             // Re-verify lifecycle, grants, dynamic policy (if waited), and target binding before real execute.
@@ -626,19 +666,22 @@ export async function createExecutionHostSession(
               assertToolUsable(combinedSignal);
             }
             if (inspection) {
+              boundary.stage = 'binding_check';
               try {
                 await awaitWithAbort(
                   Promise.resolve(inspection.verifyBinding(combinedSignal)),
                   combinedSignal
                 );
               } catch (error) {
-                governFailure(error);
+                governFailure(error, 'binding_check', 'TARGET_BINDING_CHANGED');
               }
               assertToolUsable(combinedSignal);
             }
           }
 
           // 5. Execute underlying tool with untouched original validated params.
+          boundary.stage = 'execution';
+          boundary.enteredExecution = true;
           syncRegisteredSecrets();
           recordSensitiveValues(toolName, params);
           const execPromise = (async () => {
@@ -661,10 +704,21 @@ export async function createExecutionHostSession(
                 knownSensitiveValues.size > 0
                   ? scrubToolResultSecrets(rawResult, knownSensitiveValues).result
                   : rawResult;
-              return limitToolResultOutput(scrubbedResult, toolOutputLimits.effectiveMaxBytes)
-                .result as Awaited<ReturnType<HostToolDefinition['execute']>>;
+              const limited = limitToolResultOutput(
+                scrubbedResult,
+                toolOutputLimits.effectiveMaxBytes
+              ).result as Awaited<ReturnType<HostToolDefinition['execute']>>;
+              if (
+                typeof limited === 'object' &&
+                limited !== null &&
+                'isError' in limited &&
+                (limited as { readonly isError?: unknown }).isError === true
+              ) {
+                boundary.reasonCode = 'TOOL_RETURNED_ERROR';
+              }
+              return limited;
             } catch (error) {
-              return governFailure(error);
+              return governFailure(error, 'execution', 'TOOL_EXECUTION_ERROR');
             }
           })();
 
@@ -800,6 +854,56 @@ export async function createExecutionHostSession(
       }
 
       let runPromise: Promise<EngineRunResult> | undefined;
+      const runBoundaries = new Map<string, ToolCallBoundaryState>();
+      activeToolBoundaries = runBoundaries;
+
+      const resolveToolCallBoundary = (
+        toolCallId: string,
+        toolName: string,
+        isError: boolean
+      ): {
+        readonly enteredExecution: boolean;
+        readonly executionStage: ToolExecutionStage;
+        readonly reasonCode?: string;
+      } => {
+        const boundary = runBoundaries.get(toolCallId);
+        if (!boundary) {
+          return {
+            enteredExecution: false,
+            executionStage: 'preparation',
+            ...(isError
+              ? {
+                  reasonCode: !grantedTools.has(toolName)
+                    ? revokedTools.has(toolName)
+                      ? 'TOOL_REVOKED'
+                      : 'TOOL_NOT_GRANTED'
+                    : hiddenTools.has(toolName)
+                      ? 'TOOL_HIDDEN'
+                      : 'PREPARATION_REJECTED',
+                }
+              : {}),
+          };
+        }
+        if (boundary.stage === 'preparation' && isError && boundary.reasonCode === undefined) {
+          return {
+            enteredExecution: false,
+            executionStage: 'preparation',
+            reasonCode: !grantedTools.has(toolName)
+              ? revokedTools.has(toolName)
+                ? 'TOOL_REVOKED'
+                : 'TOOL_NOT_GRANTED'
+              : hiddenTools.has(toolName)
+                ? 'TOOL_HIDDEN'
+                : 'PREPARATION_REJECTED',
+          };
+        }
+        return {
+          enteredExecution: boundary.enteredExecution,
+          executionStage: boundary.stage,
+          ...(boundary.reasonCode !== undefined ? { reasonCode: boundary.reasonCode } : {}),
+        };
+      };
+
       runPromise = (async () => {
         try {
           const runOptions: EnginePromptOptions = {
@@ -810,6 +914,10 @@ export async function createExecutionHostSession(
               : {}),
             onEvent: (event: EngineEvent) => {
               if (event.type === 'tool_call_start') {
+                runBoundaries.set(event.toolCallId, {
+                  enteredExecution: false,
+                  stage: 'preparation',
+                });
                 scrubValuesByCallId.set(
                   event.toolCallId,
                   extractScrubValues(event.toolName, event.args, redactorConfig)
@@ -826,7 +934,18 @@ export async function createExecutionHostSession(
                   toolOutputLimits.effectiveMaxBytes,
                   hiddenTools
                 );
-                notifyHostObserver(promptOptions.onEvent, safeEvent);
+                const enrichedEvent: EngineEvent =
+                  safeEvent.type === 'tool_call_end'
+                    ? {
+                        ...safeEvent,
+                        ...resolveToolCallBoundary(
+                          safeEvent.toolCallId,
+                          safeEvent.toolName,
+                          safeEvent.isError
+                        ),
+                      }
+                    : safeEvent;
+                notifyHostObserver(promptOptions.onEvent, enrichedEvent);
               }
             },
           };
@@ -835,7 +954,7 @@ export async function createExecutionHostSession(
               ? await engineSession.prompt(trigger.input, runOptions)
               : await engineSession.continueInternal(runOptions);
 
-          return sanitizeEngineRunResult(
+          const sanitizedResult = sanitizeEngineRunResult(
             rawResult,
             redactorConfig,
             scrubValuesByCallId,
@@ -844,7 +963,26 @@ export async function createExecutionHostSession(
             toolOutputLimits.effectiveMaxBytes,
             hiddenTools
           );
+          const enrichObservedCall = (call: ObservedToolCall): ObservedToolCall => ({
+            ...call,
+            ...resolveToolCallBoundary(call.toolCallId, call.toolName, call.isError),
+          });
+          return {
+            ...sanitizedResult,
+            events: sanitizedResult.events.map((ev) =>
+              ev.type === 'tool_call_end'
+                ? {
+                    ...ev,
+                    ...resolveToolCallBoundary(ev.toolCallId, ev.toolName, ev.isError),
+                  }
+                : ev
+            ),
+            toolCalls: sanitizedResult.toolCalls.map(enrichObservedCall),
+          };
         } finally {
+          if (activeToolBoundaries === runBoundaries) {
+            activeToolBoundaries = undefined;
+          }
           externalSignal?.removeEventListener('abort', onExternalAbort);
           disposeController.signal.removeEventListener('abort', onDisposeAbort);
           if (activeRunAbortController === runAbortController) {

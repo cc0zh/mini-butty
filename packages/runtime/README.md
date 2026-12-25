@@ -233,4 +233,59 @@ if (rules[0]) {
   - 仅当配置明确允许记忆、非 `always_confirm` / `highRisk`、且可信检查器能安全界定范围时才提供 `allow_always`；禁止记忆的场景伪造 `allow_always` 或伪造 `scopeId` 均直接抛错拒绝（`APPROVAL_DECISION_FORBIDDEN` / `APPROVAL_SCOPE_INVALID`）。
   - 可选范围事先在 `allowAlwaysOptions` 明确列出（如精确单个文件或明确选定的已授权目录，绝不从单文件默认扩到父目录，不按工具名单独匹配）；匹配严格依据可信规范化身份，不跨会话、项目、workspace、操作或同名不同目录目标。
   - 持久规则保存在 `<dataDir>/approvals.json`（沿用串行原子写入，不写原始参数、正文或凭据；不存待决项）。重开或跨进程重启后记住的仅是免重复请示，每次仍照常校验 Host 策略与当前 `ReadResourceScope` / Workspace 权限；文件损坏或写失败（`APPROVAL_STORE_CORRUPT` / `WRITE_FAILED`）均失败关闭，绝不悄悄放行或虚报保存/撤销成功；在途撤回/中止竞态不会在磁盘留下失效新规则。
-  - **已知限制**：不提供 RBAC、跨用户策略、UI、Gateway、秘书编排、独立 Trace、M3.3 工具或 F2 修复；在途已开始执行的工具副作用不承诺回滚。
+  - **已知限制**：不提供 RBAC、跨用户策略、UI、Gateway、秘书编排、独立全量事件数据库或 F2 修复；在途已开始执行的工具副作用不承诺回滚。
+
+18. **M3.4 轻量 Trace、执行消歧与助手 `entryId` 可靠关联（`src/trace.ts`）**
+
+- **最小排障与评估用法**：
+
+```ts
+// 1. 通过订阅实时区分同会话复用 runId / 跨会话 / 用户 vs 自动续跑 / 工具真实门控
+const unsub = runtime.subscribe({ includeExecutionDetails: true }, (event) => {
+  if (event.type === 'tool_finished') {
+    // tool_started 早于授权；仅 enteredExecution === true 表示真正进入工具 execute()
+    console.log(
+      event.executionId,
+      event.toolName,
+      event.enteredExecution,
+      event.stage,
+      event.reasonCode
+    );
+  }
+  if (event.type === 'run_settled') {
+    console.log(
+      event.executionId,
+      event.origin,
+      event.outcome,
+      event.stage,
+      event.reasonCode,
+      event.assistantEntryIds
+    );
+  }
+});
+
+// 2. 执行后 / 压缩或跨进程重开后，凭 executionId 精确查询 Trace 与该次执行产生的助手回复（0/1/N 条）
+const sendRes = await session.send('请整理资料并计算税后总额', { runId: 'shared-run' });
+if (sendRes.executed) {
+  const traceLookup = await runtime.getExecutionTrace({
+    projectId: 'proj-1',
+    sessionId: session.sessionId,
+    executionId: sendRes.executionId, // 若只传复用 runId 且存在多条，明确返回 status: 'ambiguous'
+  });
+  const replies = await runtime.readExecutionMessages({
+    projectId: 'proj-1',
+    sessionId: session.sessionId,
+    executionId: sendRes.executionId,
+  });
+  // replies.status === 'resolved' -> items 为当前活动分支可见助手正文；unavailableEntries 标明被舍弃/旁支/缺失条目
+}
+```
+
+- **唯一执行标识与阶段语义**：每次实际调度执行（含 `prompt` 用户输入 / `internal_continuation` 自动续跑与手动 `compact`）分配独立 UUID `executionId`，透传至 `RuntimeActiveRunInfo`、`RuntimeDeliveryReceipt`（即时进入运行时）、`RuntimePendingApproval`、`RuntimeEvent`、`RuntimeSendResult` 与 `GoalResult.provenance`；同会话复用 `runId`、卸载重开后复用 `deliveryId` 均产生不同 `executionId`。`run_settled` 与 Trace 记录复用已有耗时、`usage`、`compactionUsage`、`inputCache`、`compactions` 与安全 `stage`（`pre_host` | `run_started` | `in_host` | `host_finished` | `post_host_settlement` | `unload_timeout`）及结构化 `reasonCode`（缺失用量/缓存保持 `undefined` 或 `'missing'`，绝不伪造 `0`）。
+- **实例内可查 vs 重开后可查**：
+  - **仅实例内可查**：未进队列或队列中撤回/取消的投递明细、内存 `DeliveryLedger`（最多 128 条已结算投递去重缓存）、`getQueueSnapshot()`、`getPendingApprovals()`、实时 `subscribe` 流（含未进入 Host 的 `delivery_queued`/`delivery_withdrawn`/`delivery_cancelled`）。
+  - **重开后可查**：`<dataDir>/traces.json`（每会话有界保留最近 **64** 条执行摘要，仅存必需 ID、阶段、结构化原因、用量/缓存、压缩摘要元数据、有界工具边界元数据与 `assistantEntryIds`，绝不写入提示词、回复正文、工具参数/结果、临时上下文或凭据）、`index.json`（含 `activeRun`/`interruption` 及可选 `executionId`）、`goals.json`（含 `GoalResult`）、`approvals.json` 与原版 Pi JSONL 活动分支（通过 `getExecutionTrace`、`listExecutionTraces`、`readExecutionMessages`、`readSessionMessage` 按需冷读，绝不持有已销毁会话引用，不修复 M2 已知 F2）。
+- **容错、兼容与职责边界**：
+  - 严格区分四者：**执行身份**（`executionId`/`runId`/`deliveryId`）、**原始可见回复**（`assistantEntryIds` 经 `readExecutionMessages` / `readSessionMessage` 在当前活动分支受控读取）、**GoalResult 自报**（`verification.status === 'unverified'`）与**客观验收**（外部评估程序直接校验磁盘文件等副作用）。
+  - 查询与关联遵循保守原则：`runId` 或重开后复用 `deliveryId` 命中多条时返回 `status: 'ambiguous'` 绝不按时间/相同正文/最新回复猜测；被 `discard-unsettled-turn` / `context_edit(null)` 舍弃、落入旁支、无边界证据（`boundary_unprovable`）或未结算超时（`execution_unsettled`）均明确报告，绝不虚报。
+  - 兼容无 `traces.json` 的旧版 `dataDir`；`traces.json` 写失败或历史文件损坏绝不阻止运行时启动、绝不中断会话或错标 `interrupted`、绝不重放工具或影响 Goal 结算（损坏文件保留原样并在 Trace 查询时显式返回 `trace_store_corrupt`）。不包含全量事件持久化、回放引擎、监控面板、Eval 框架或数据库。

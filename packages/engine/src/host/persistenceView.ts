@@ -1,6 +1,11 @@
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { buildSessionProjection } from '@earendil-works/pi-coding-agent';
-import { readPersistedBranchMessages, readValidatedTranscriptEntries } from '../persistence.js';
+import {
+  inspectPersistedBranchAssistantEntries,
+  type PersistedEntryLookupStatus,
+  readPersistedBranchMessages,
+  readValidatedTranscriptEntries,
+} from '../persistence.js';
 import { normalizeExplicitCwd, projectSystemMessageCwd } from '../session.js';
 import {
   buildRedactorConfig,
@@ -20,6 +25,22 @@ export interface PersistedVisibleMessageRecord {
 export interface ReadSanitizedPersistedVisibleMessagesOptions {
   readonly sessionDir: string;
   readonly sessionFile: string;
+  readonly expectedSessionId?: string;
+  readonly expectedCwd?: string;
+}
+
+export interface PersistedAssistantEntryLookupResult {
+  readonly entryId: string;
+  readonly status: PersistedEntryLookupStatus;
+  readonly role?: 'assistant';
+  readonly timestamp?: string;
+  readonly text?: string;
+}
+
+export interface ReadSanitizedPersistedAssistantEntriesOptions {
+  readonly sessionDir: string;
+  readonly sessionFile: string;
+  readonly entryIds: readonly string[];
   readonly expectedSessionId?: string;
   readonly expectedCwd?: string;
 }
@@ -119,7 +140,7 @@ export function readSanitizedPersistedMessages(
   );
 }
 
-function extractReadableTextFromMessage(message: AgentMessage): string | undefined {
+export function extractReadableTextFromMessage(message: AgentMessage): string | undefined {
   if (typeof message !== 'object' || message === null || !('role' in message)) {
     return undefined;
   }
@@ -197,4 +218,59 @@ export function readSanitizedPersistedVisibleMessages(
   }
 
   return out;
+}
+
+/**
+ * Resolves specific `entryId`s from a persisted Pi JSONL transcript strictly in read-only mode
+ * with Host outward sanitization, distinguishing visible active-branch assistant replies from
+ * discarded/omitted, side-branch, non-visible, and missing entries.
+ */
+export function readSanitizedPersistedAssistantEntriesByIds(
+  options: ReadSanitizedPersistedAssistantEntriesOptions
+): readonly PersistedAssistantEntryLookupResult[] {
+  if (options.entryIds.length === 0) {
+    return [];
+  }
+  const inspection = inspectPersistedBranchAssistantEntries({
+    sessionDir: options.sessionDir,
+    sessionFile: options.sessionFile,
+    entryIds: options.entryIds,
+    ...(options.expectedSessionId !== undefined
+      ? { expectedSessionId: options.expectedSessionId }
+      : {}),
+    ...(options.expectedCwd !== undefined ? { expectedCwd: options.expectedCwd } : {}),
+  });
+
+  const redactorConfig = buildRedactorConfig(undefined, new Map());
+  const emptyScrubMap = new Map<string, readonly string[]>();
+
+  return inspection.results.map((item) => {
+    if (item.status !== 'visible' || !item.message) {
+      return {
+        entryId: item.entryId,
+        status: item.status,
+      };
+    }
+    const [sanitized] = sanitizeEngineMessages([item.message], redactorConfig, emptyScrubMap);
+    if (!sanitized) {
+      return {
+        entryId: item.entryId,
+        status: 'not_visible_assistant',
+      };
+    }
+    const text = extractReadableTextFromMessage(sanitized);
+    if (text === undefined) {
+      return {
+        entryId: item.entryId,
+        status: 'not_visible_assistant',
+      };
+    }
+    return {
+      entryId: item.entryId,
+      status: 'visible',
+      role: 'assistant',
+      ...(item.timestamp !== undefined ? { timestamp: item.timestamp } : {}),
+      text,
+    };
+  });
 }

@@ -28,7 +28,10 @@ import {
   type TurnInputCacheStats,
 } from './inputCache.js';
 import { createMagpieRegistration } from './magpie.js';
-import { createConfiguredSessionManager } from './persistence.js';
+import {
+  collectAssistantEntryIdsAfterLeaf,
+  createConfiguredSessionManager,
+} from './persistence.js';
 import { HeadlessResourceLoader } from './resourceLoader.js';
 import {
   formatTransientContext,
@@ -172,6 +175,16 @@ function extractTextFromAssistantMessage(message: AssistantMessage | undefined):
     .filter((block): block is { type: 'text'; text: string } => block.type === 'text')
     .map((block) => block.text)
     .join('');
+}
+
+function isReadableAssistantMessage(message: AgentMessage): boolean {
+  if (!isAssistantMessage(message) || !Array.isArray(message.content)) {
+    return false;
+  }
+  return message.content.some(
+    (block) =>
+      block.type === 'text' && typeof block.text === 'string' && block.text.trim().length > 0
+  );
 }
 
 function extractToolResultText(result: unknown): string {
@@ -921,9 +934,13 @@ export async function createEngineSessionInternal(
           toolCalls: [],
           events,
           inputCache: summarizeRunInputCacheStats([]),
+          assistantEntryIds: [],
+          entryAssociation: 'none',
           durationMs,
         };
       }
+
+      const preRunLeafId = sessionManager.getLeafId();
 
       const formattedTransient = formatTransientContext(promptOptions?.transientContext);
       const runStartedAtMs = Date.now();
@@ -1269,6 +1286,11 @@ export async function createEngineSessionInternal(
         aggregatedCompactionUsage !== undefined ? cloneUsage(aggregatedCompactionUsage) : undefined;
       const inputCache = cloneRunInputCacheStats(summarizeRunInputCacheStats(turnInputCacheStats));
       const isSettled = runControl.settled && session.isIdle;
+      const { assistantEntryIds, entryAssociation } = collectAssistantEntryIdsAfterLeaf({
+        branch: sessionManager.getBranch(),
+        preRunLeafId,
+        isReadableAssistantMessage,
+      });
 
       emit({
         ...nextBase(),
@@ -1289,6 +1311,8 @@ export async function createEngineSessionInternal(
         toolCalls,
         events,
         inputCache,
+        assistantEntryIds,
+        entryAssociation,
         durationMs,
         ...(stopReason !== undefined ? { stopReason } : {}),
         ...(errorMessage !== undefined ? { errorMessage } : {}),

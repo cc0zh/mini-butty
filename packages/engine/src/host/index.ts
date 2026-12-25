@@ -1,8 +1,11 @@
 export { createExecutionHostSession } from './executionHost.js';
 export {
+  type PersistedAssistantEntryLookupResult,
   type PersistedVisibleMessageRecord,
+  type ReadSanitizedPersistedAssistantEntriesOptions,
   type ReadSanitizedPersistedMessagesOptions,
   type ReadSanitizedPersistedVisibleMessagesOptions,
+  readSanitizedPersistedAssistantEntriesByIds,
   readSanitizedPersistedMessages,
   readSanitizedPersistedVisibleMessages,
 } from './persistenceView.js';

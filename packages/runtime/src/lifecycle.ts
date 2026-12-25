@@ -12,6 +12,7 @@ import type {
   PersistedInterruptionInfo,
   QueueCancellationReason,
   RuntimeActiveRunInfo,
+  RuntimeRunOrigin,
   RuntimeSendResult,
   SessionBusyPolicy,
   SessionGoal,
@@ -68,9 +69,11 @@ export interface ContinuationGoalTarget {
 }
 
 export interface ActiveRunHandle {
+  readonly executionId?: string;
   readonly runId: string;
   readonly deliveryId?: string;
   readonly kind: 'prompt' | 'compact';
+  readonly origin?: RuntimeRunOrigin;
   readonly startedAt: string;
   readonly hostInstance: ExecutionHostSession;
   readonly abortController: AbortController;
@@ -85,6 +88,7 @@ export interface ActiveRunHandle {
   goalTracker?: GoalRunDeclarationTracker;
   preemptedByUser?: boolean;
   userAborted?: boolean;
+  sessionAborted?: boolean;
   toolCallCount?: number;
   toolCallLimitExceeded?: boolean;
   approvalRejectedInRun?: boolean;
@@ -163,8 +167,10 @@ export function extractActiveRunInfo(
   }
   const { active } = state;
   return {
+    ...(active.executionId !== undefined ? { executionId: active.executionId } : {}),
     runId: active.runId,
     kind: active.kind,
+    ...(active.kind === 'prompt' && active.origin !== undefined ? { origin: active.origin } : {}),
     startedAt: active.startedAt,
     ...(active.kind === 'prompt' && active.deliveryId !== undefined
       ? { deliveryId: active.deliveryId }

@@ -46,6 +46,7 @@ export function mapEnginePersistenceError(error: unknown): never {
 
 export function buildInterruptionInfo(params: {
   readonly reason: InterruptionReason;
+  readonly executionId?: string;
   readonly runId?: string;
   readonly baseline?: PersistedTurnBaseline;
   readonly unpairedToolCalls: PersistedInterruptionInfo['unpairedToolCalls'];
@@ -55,6 +56,7 @@ export function buildInterruptionInfo(params: {
     status: 'interrupted',
     reason: params.reason,
     detectedAt: params.detectedAt ?? new Date().toISOString(),
+    ...(params.executionId !== undefined ? { executionId: params.executionId } : {}),
     ...(params.runId !== undefined ? { runId: params.runId } : {}),
     ...(params.baseline !== undefined ? { baseline: structuredClone(params.baseline) } : {}),
     unpairedToolCalls: params.unpairedToolCalls,
@@ -131,8 +133,14 @@ export function toSessionSummary(
   const interruption = overlay.interruption ?? record.interruption;
   const activeRun = overlay.activeRun
     ? {
+        ...(overlay.activeRun.executionId !== undefined
+          ? { executionId: overlay.activeRun.executionId }
+          : {}),
         runId: overlay.activeRun.runId,
         kind: overlay.activeRun.kind,
+        ...(overlay.activeRun.kind === 'prompt' && overlay.activeRun.origin !== undefined
+          ? { origin: overlay.activeRun.origin }
+          : {}),
         startedAt: overlay.activeRun.startedAt,
         ...(overlay.activeRun.kind === 'prompt' && overlay.activeRun.deliveryId !== undefined
           ? { deliveryId: overlay.activeRun.deliveryId }
@@ -268,6 +276,9 @@ export async function reconcileSessionRecord(params: {
       current.interruption ??
       buildInterruptionInfo({
         reason: current.status === 'in_flight' ? 'unsettled_run' : 'unknown_state',
+        ...(current.activeRun?.executionId !== undefined
+          ? { executionId: current.activeRun.executionId }
+          : {}),
         ...(current.activeRun?.runId !== undefined ? { runId: current.activeRun.runId } : {}),
         ...(baseline !== undefined ? { baseline } : {}),
         unpairedToolCalls: [],
@@ -335,6 +346,11 @@ export async function reconcileSessionRecord(params: {
     const baseline = current.activeRun?.baseline ?? current.interruption?.baseline;
     const interruption = buildInterruptionInfo({
       reason,
+      ...(current.activeRun?.executionId !== undefined
+        ? { executionId: current.activeRun.executionId }
+        : current.interruption?.executionId !== undefined
+          ? { executionId: current.interruption.executionId }
+          : {}),
       ...(current.activeRun?.runId !== undefined
         ? { runId: current.activeRun.runId }
         : current.interruption?.runId !== undefined

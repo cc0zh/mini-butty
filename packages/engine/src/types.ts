@@ -74,6 +74,11 @@ export interface CatalogEntry {
 
 export type EngineRunOutcome = 'completed' | 'aborted' | 'failed';
 
+export type ToolExecutionStage =
+  'preparation' | 'pre_check' | 'policy' | 'approval' | 'binding_check' | 'execution';
+
+export type EntryAssociationStatus = 'associated' | 'none' | 'unprovable';
+
 export type CompactionReason = 'manual' | 'threshold' | 'overflow';
 
 export type CompactionOutcome = 'completed' | 'aborted' | 'failed';
@@ -173,6 +178,12 @@ export type EngineEvent =
       readonly isError: boolean;
       readonly resultText: string;
       readonly durationMs?: number;
+      /** True only when the underlying tool execute implementation was actually entered. */
+      readonly enteredExecution?: boolean;
+      /** Furthest host/SDK gate stage reached or failed at for this tool call. */
+      readonly executionStage?: ToolExecutionStage;
+      /** Safe machine-readable reason code (never parsed from scrubbed error text). */
+      readonly reasonCode?: string;
     })
   | (EngineEventBase & {
       readonly type: 'turn_end';
@@ -226,6 +237,9 @@ export interface ObservedToolCall {
   readonly isError: boolean;
   readonly resultText: string;
   readonly durationMs?: number;
+  readonly enteredExecution?: boolean;
+  readonly executionStage?: ToolExecutionStage;
+  readonly reasonCode?: string;
 }
 
 export interface EngineStartupMetrics {
@@ -273,6 +287,10 @@ export interface EngineRunResult extends TraceIds {
   readonly compactions?: readonly CompactionSummaryRecord[];
   /** Aggregated usage across compaction summarization calls in this run alone (strictly separate from `usage` and `inputCache`). */
   readonly compactionUsage?: Usage;
+  /** Visible assistant SessionEntry.id values created during this run on the active branch (0, 1, or N). */
+  readonly assistantEntryIds?: readonly string[];
+  /** Provenance status for `assistantEntryIds` association. */
+  readonly entryAssociation?: EntryAssociationStatus;
   readonly durationMs: number;
 }
 

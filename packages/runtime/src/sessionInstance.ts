@@ -104,6 +104,7 @@ import {
   toRelativeDataPath,
   validateIdentifier,
 } from './storage.js';
+import { buildCompactToolTraces, type RecordTraceOutcome } from './trace.js';
 import type {
   GoalAutoContinuationStopReason,
   GoalDeclarationToolName,
@@ -118,6 +119,8 @@ import type {
   RuntimeAbortResult,
   RuntimeDeliveryReceipt,
   RuntimeDeliveryStatus,
+  RuntimeEntryAssociationStatus,
+  RuntimeExecutionTrace,
   RuntimeGoalSettlement,
   RuntimeHostSessionOptions,
   RuntimePendingApproval,
@@ -125,6 +128,7 @@ import type {
   RuntimeResolveApprovalResult,
   RuntimeRunAutoContinuationStatus,
   RuntimeRunOrigin,
+  RuntimeRunStage,
   RuntimeSendOptions,
   RuntimeSendResult,
   RuntimeSession,
@@ -133,6 +137,31 @@ import type {
 } from './types.js';
 
 const GOAL_TOOL_NAME_PATTERN = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$/u;
+
+function mapQueueCancelToReasonCode(
+  reason: QueueCancellationReason | 'pre_exec_write_failed'
+): string {
+  switch (reason) {
+    case 'session_aborted':
+      return 'SESSION_ABORTED';
+    case 'caller_signal_aborted':
+      return 'CALLER_SIGNAL_ABORTED';
+    case 'session_unloaded':
+      return 'SESSION_UNLOADED';
+    case 'runtime_closed':
+      return 'RUNTIME_CLOSED';
+    case 'session_interrupted':
+      return 'SESSION_INTERRUPTED';
+    case 'delivery_withdrawn':
+      return 'DELIVERY_WITHDRAWN';
+    case 'goal_stale':
+      return 'GOAL_STALE';
+    case 'user_preempted':
+      return 'USER_PREEMPTED';
+    case 'pre_exec_write_failed':
+      return 'PRE_EXEC_WRITE_FAILED';
+  }
+}
 
 export interface InternalContinuationOptions {
   readonly expectedGoalId: string;
@@ -439,6 +468,9 @@ export class RuntimeSessionImpl implements RuntimeSession {
   readonly #getGoalById: (goalId: string) => SessionGoal | undefined;
   readonly #settleGoal: (options: SettleSessionGoalOptions) => Promise<RuntimeGoalSettlement>;
   readonly #pauseGoalIfMatch: (options: PauseGoalIfMatchOptions) => Promise<PauseGoalIfMatchResult>;
+  readonly #recordTrace:
+    | ((trace: RuntimeExecutionTrace) => Promise<RecordTraceOutcome>)
+    | undefined;
   readonly #approvalGate?: RuntimeApprovalGateSink;
   readonly #approvalCoordinator?: SessionApprovalCoordinator;
 
@@ -493,6 +525,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
     readonly pauseGoalIfMatch?: (
       options: PauseGoalIfMatchOptions
     ) => Promise<PauseGoalIfMatchResult>;
+    readonly recordTrace?: (trace: RuntimeExecutionTrace) => Promise<RecordTraceOutcome>;
     readonly isRuntimeClosed: () => boolean;
     readonly emitEvent: (payload: RuntimeEventPayload) => void;
     readonly hasDetailSubscribers: () => boolean;
@@ -523,6 +556,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
     this.#pauseGoalIfMatch =
       params.pauseGoalIfMatch ??
       (async () => ({ status: 'skipped', reason: 'goal_not_found' }) as const);
+    this.#recordTrace = params.recordTrace;
     this.#isRuntimeClosed = params.isRuntimeClosed;
     this.#emitEvent = params.emitEvent;
     this.#hasDetailSubscribers = params.hasDetailSubscribers;
@@ -548,6 +582,15 @@ export class RuntimeSessionImpl implements RuntimeSession {
         isSessionRunning: () => this.#phase() === 'running',
         isSessionUnloaded: () => this.#phase() === 'unloading' || this.#phase() === 'unloaded',
         isRuntimeClosed: () => this.#isRuntimeClosed(),
+        getExecutionIdForRun: (runId) => {
+          if (
+            (this.#state.phase === 'running' || this.#state.phase === 'aborting') &&
+            this.#state.active.runId === runId
+          ) {
+            return this.#state.active.executionId;
+          }
+          return undefined;
+        },
         getDeliveryIdForRun: (runId) => {
           if (
             (this.#state.phase === 'running' || this.#state.phase === 'aborting') &&
@@ -768,6 +811,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
     const payload = mapEngineEventToRuntimeEventPayload({
       projectId: this.projectId,
       sessionId: this.sessionId,
+      ...(active.executionId !== undefined ? { executionId: active.executionId } : {}),
       runId: active.runId,
       ...(active.kind === 'prompt' && active.deliveryId !== undefined
         ? { deliveryId: active.deliveryId }
@@ -779,12 +823,18 @@ export class RuntimeSessionImpl implements RuntimeSession {
     }
   }
 
-  #emitSessionInterrupted(reason: InterruptionReason, runId?: string, deliveryId?: string): void {
+  #emitSessionInterrupted(
+    reason: InterruptionReason,
+    executionId?: string,
+    runId?: string,
+    deliveryId?: string
+  ): void {
     this.#emit(
       buildSessionInterruptedPayload({
         projectId: this.projectId,
         sessionId: this.sessionId,
         reason,
+        ...(executionId !== undefined ? { executionId } : {}),
         ...(runId !== undefined ? { runId } : {}),
         ...(deliveryId !== undefined ? { deliveryId } : {}),
       })
@@ -798,6 +848,16 @@ export class RuntimeSessionImpl implements RuntimeSession {
       readonly settled: boolean;
       readonly sessionStatus: PersistedSessionStatus;
       readonly interrupted: boolean;
+      readonly stage?: RuntimeRunStage;
+      readonly reasonCode?: string;
+      readonly stopReason?: EngineRunResult['stopReason'];
+      readonly durationMs?: number;
+      readonly usage?: EngineRunResult['usage'];
+      readonly compactionUsage?: EngineRunResult['compactionUsage'];
+      readonly inputCache?: EngineRunResult['inputCache'];
+      readonly assistantEntryIds?: readonly string[];
+      readonly entryAssociation?: RuntimeEntryAssociationStatus;
+      readonly traceRecorded?: boolean;
       readonly compacted?: boolean;
       readonly errorCode?: RuntimeErrorCode;
       readonly goalSettlement?: RuntimeGoalSettlement;
@@ -810,6 +870,8 @@ export class RuntimeSessionImpl implements RuntimeSession {
           projectId: this.projectId,
           sessionId: this.sessionId,
           kind: 'prompt',
+          ...(active.executionId !== undefined ? { executionId: active.executionId } : {}),
+          ...(active.origin !== undefined ? { origin: active.origin } : {}),
           runId: active.runId,
           ...(active.deliveryId !== undefined ? { deliveryId: active.deliveryId } : {}),
           executed: hasEnteredHostExecution(active.executionStage),
@@ -817,6 +879,22 @@ export class RuntimeSessionImpl implements RuntimeSession {
           settled: fields.settled,
           sessionStatus: fields.sessionStatus,
           interrupted: fields.interrupted,
+          ...(fields.stage !== undefined ? { stage: fields.stage } : {}),
+          ...(fields.reasonCode !== undefined ? { reasonCode: fields.reasonCode } : {}),
+          ...(fields.stopReason !== undefined ? { stopReason: fields.stopReason } : {}),
+          ...(fields.durationMs !== undefined ? { durationMs: fields.durationMs } : {}),
+          ...(fields.usage !== undefined ? { usage: fields.usage } : {}),
+          ...(fields.compactionUsage !== undefined
+            ? { compactionUsage: fields.compactionUsage }
+            : {}),
+          ...(fields.inputCache !== undefined ? { inputCache: fields.inputCache } : {}),
+          ...(fields.assistantEntryIds !== undefined
+            ? { assistantEntryIds: fields.assistantEntryIds }
+            : {}),
+          ...(fields.entryAssociation !== undefined
+            ? { entryAssociation: fields.entryAssociation }
+            : {}),
+          ...(fields.traceRecorded !== undefined ? { traceRecorded: fields.traceRecorded } : {}),
           ...(fields.errorCode !== undefined ? { errorCode: fields.errorCode } : {}),
           ...(fields.goalSettlement !== undefined ? { goalSettlement: fields.goalSettlement } : {}),
           ...(fields.autoContinuation !== undefined
@@ -831,11 +909,17 @@ export class RuntimeSessionImpl implements RuntimeSession {
         projectId: this.projectId,
         sessionId: this.sessionId,
         kind: 'compact',
+        ...(active.executionId !== undefined ? { executionId: active.executionId } : {}),
         runId: active.runId,
         outcome: fields.outcome,
         settled: fields.settled,
         sessionStatus: fields.sessionStatus,
         interrupted: fields.interrupted,
+        ...(fields.stage !== undefined ? { stage: fields.stage } : {}),
+        ...(fields.reasonCode !== undefined ? { reasonCode: fields.reasonCode } : {}),
+        ...(fields.durationMs !== undefined ? { durationMs: fields.durationMs } : {}),
+        ...(fields.usage !== undefined ? { usage: fields.usage } : {}),
+        ...(fields.traceRecorded !== undefined ? { traceRecorded: fields.traceRecorded } : {}),
         ...(fields.compacted !== undefined ? { compacted: fields.compacted } : {}),
         ...(fields.errorCode !== undefined ? { errorCode: fields.errorCode } : {}),
       })
@@ -898,12 +982,14 @@ export class RuntimeSessionImpl implements RuntimeSession {
   }
 
   #enterInterruptedInMemory(
+    executionId: string | undefined,
     runId: string,
     reason: InterruptionReason,
     baseline?: PersistedTurnBaseline
   ): PersistedInterruptionInfo {
     const info = buildInterruptionInfo({
       reason,
+      ...(executionId !== undefined ? { executionId } : {}),
       runId,
       ...(baseline !== undefined ? { baseline } : {}),
       unpairedToolCalls: [],
@@ -925,6 +1011,13 @@ export class RuntimeSessionImpl implements RuntimeSession {
     autoContinuationDepth?: number,
     noProgressCorrection?: boolean
   ): { readonly handle: ActiveRunHandle; readonly cleanupSignal: () => void } {
+    const executionId = randomUUID();
+    const origin: RuntimeRunOrigin | undefined =
+      kind === 'prompt'
+        ? continuationTarget !== undefined
+          ? 'internal_continuation'
+          : 'user'
+        : undefined;
     const abortController = new AbortController();
     const onExternalAbort = (): void => {
       handle.userAborted = true;
@@ -933,9 +1026,11 @@ export class RuntimeSessionImpl implements RuntimeSession {
     externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
 
     const handle: ActiveRunHandle = {
+      executionId,
       runId,
       ...(deliveryId !== undefined ? { deliveryId } : {}),
       kind,
+      ...(origin !== undefined ? { origin } : {}),
       startedAt: new Date().toISOString(),
       hostInstance: this.#hostSession,
       abortController,
@@ -1364,16 +1459,140 @@ export class RuntimeSessionImpl implements RuntimeSession {
       projectId: this.projectId,
       sessionId: this.sessionId,
       kind: active.kind,
+      ...(active.executionId !== undefined ? { executionId: active.executionId } : {}),
+      ...(active.kind === 'prompt' && active.origin !== undefined ? { origin: active.origin } : {}),
       runId: active.runId,
       ...(deliveryId !== undefined ? { deliveryId } : {}),
     } as const;
     const compactFallbackFlag = active.kind === 'compact' ? { compacted: false } : {};
+
+    const persistRunTrace = async (traceParams: {
+      readonly executed: boolean;
+      readonly outcome: EngineRunOutcome | 'unknown';
+      readonly settled: boolean;
+      readonly interrupted: boolean;
+      readonly stage: RuntimeRunStage;
+      readonly reasonCode: string;
+      readonly durationMs?: number;
+      readonly compacted?: boolean;
+      readonly errorCode?: RuntimeErrorCode;
+      readonly rawResult?: TResult;
+      readonly goalSettlement?: RuntimeGoalSettlement;
+      readonly autoContinuation?: RuntimeRunAutoContinuationStatus;
+    }): Promise<{
+      readonly stopReason?: EngineRunResult['stopReason'];
+      readonly durationMs?: number;
+      readonly usage?: EngineRunResult['usage'];
+      readonly compactionUsage?: EngineRunResult['compactionUsage'];
+      readonly inputCache?: EngineRunResult['inputCache'];
+      readonly assistantEntryIds: readonly string[];
+      readonly entryAssociation: RuntimeEntryAssociationStatus;
+      readonly traceRecorded: boolean;
+    }> => {
+      const promptResult =
+        active.kind === 'prompt'
+          ? (traceParams.rawResult as unknown as EngineRunResult | undefined)
+          : undefined;
+      const compactResult =
+        active.kind === 'compact'
+          ? (traceParams.rawResult as unknown as EngineCompactResult | undefined)
+          : undefined;
+      const stopReason = promptResult?.stopReason;
+      const durationMs =
+        traceParams.durationMs ?? promptResult?.durationMs ?? compactResult?.durationMs;
+      const usage = promptResult?.usage ?? compactResult?.usage;
+      const compactionUsage = promptResult?.compactionUsage;
+      const inputCache = promptResult?.inputCache;
+      const compactions = promptResult?.compactions;
+      const toolTraces = promptResult?.toolCalls
+        ? buildCompactToolTraces(promptResult.toolCalls)
+        : {};
+      const assistantEntryIds: readonly string[] =
+        active.kind === 'compact' || !traceParams.executed
+          ? []
+          : promptResult?.assistantEntryIds !== undefined
+            ? promptResult.assistantEntryIds
+            : [];
+      const entryAssociation: RuntimeEntryAssociationStatus =
+        active.kind === 'compact' || !traceParams.executed
+          ? 'none'
+          : promptResult?.entryAssociation !== undefined
+            ? promptResult.entryAssociation
+            : 'unknown';
+
+      let traceRecorded = true;
+      if (this.#recordTrace && active.executionId !== undefined) {
+        const traceRecord: RuntimeExecutionTrace = {
+          executionId: active.executionId,
+          sessionId: this.sessionId,
+          projectId: this.projectId,
+          workspace: this.workspace,
+          kind: active.kind,
+          ...(active.kind === 'prompt' && active.origin !== undefined
+            ? { origin: active.origin }
+            : {}),
+          runId: active.runId,
+          ...(deliveryId !== undefined ? { deliveryId } : {}),
+          executed: traceParams.executed,
+          outcome: traceParams.outcome,
+          settled: traceParams.settled,
+          interrupted: traceParams.interrupted,
+          stage: traceParams.stage,
+          reasonCode: traceParams.reasonCode,
+          ...(stopReason !== undefined ? { stopReason } : {}),
+          ...(traceParams.errorCode !== undefined ? { errorCode: traceParams.errorCode } : {}),
+          startedAt: active.startedAt,
+          settledAt: new Date().toISOString(),
+          ...(durationMs !== undefined ? { durationMs } : {}),
+          ...(traceParams.compacted !== undefined ? { compacted: traceParams.compacted } : {}),
+          ...(usage !== undefined ? { usage: structuredClone(usage) } : {}),
+          ...(compactionUsage !== undefined
+            ? { compactionUsage: structuredClone(compactionUsage) }
+            : {}),
+          ...(inputCache !== undefined ? { inputCache: structuredClone(inputCache) } : {}),
+          ...(compactions !== undefined && compactions.length > 0
+            ? { compactions: structuredClone(compactions) }
+            : {}),
+          ...toolTraces,
+          assistantEntryIds: Object.freeze([...assistantEntryIds]),
+          entryAssociation,
+          ...(active.boundGoal !== undefined
+            ? { goalId: active.boundGoal.goalId, goalRevision: active.boundGoal.revision }
+            : active.continuationTarget !== undefined
+              ? {
+                  goalId: active.continuationTarget.goalId,
+                  goalRevision: active.continuationTarget.revision,
+                }
+              : {}),
+          ...(traceParams.goalSettlement !== undefined
+            ? { goalSettlement: Object.freeze({ ...traceParams.goalSettlement }) }
+            : {}),
+          ...(traceParams.autoContinuation !== undefined
+            ? { autoContinuation: Object.freeze({ ...traceParams.autoContinuation }) }
+            : {}),
+        };
+        const recordOutcome = await this.#recordTrace(traceRecord);
+        traceRecorded = recordOutcome.recorded;
+      }
+
+      return {
+        ...(stopReason !== undefined ? { stopReason } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
+        ...(usage !== undefined ? { usage } : {}),
+        ...(compactionUsage !== undefined ? { compactionUsage } : {}),
+        ...(inputCache !== undefined ? { inputCache } : {}),
+        assistantEntryIds,
+        entryAssociation,
+        traceRecorded,
+      };
+    };
 
     const settlePreHostCancelled = async (reason: QueueCancellationReason): Promise<TResult> => {
       if (this.#phase() === 'unloaded' || this.#eventsClosed) {
         return onPreExecCancelled(reason);
       }
       const hadEmittedRunStarted = active.executionStage === 'run_started';
+      const cancelStage: RuntimeRunStage = hadEmittedRunStarted ? 'run_started' : 'pre_host';
       if (hadEmittedRunStarted) {
         this.#emit(
           buildRunFinishedPayload({
@@ -1394,18 +1613,42 @@ export class RuntimeSessionImpl implements RuntimeSession {
           this.syncIdleGoalToolVisibility();
         }
       } catch (revertError) {
-        const info = this.#enterInterruptedInMemory(active.runId, 'unknown_state', active.baseline);
+        const info = this.#enterInterruptedInMemory(
+          active.executionId,
+          active.runId,
+          'unknown_state',
+          active.baseline
+        );
         this.#record = buildInterruptedSessionRecord(this.#record, transcriptCreated, info);
         const errorCode = sanitizeRuntimeErrorCode(revertError) ?? 'WRITE_FAILED';
+        const autoContinuation = hadEmittedRunStarted
+          ? params.buildPreHostStoppedAutoContinuation?.('pre_exec_write_failed')
+          : undefined;
+        const traceInfo = await persistRunTrace({
+          executed: false,
+          outcome: 'failed',
+          settled: false,
+          interrupted: true,
+          stage: cancelStage,
+          reasonCode: errorCode,
+          durationMs: 0,
+          ...compactFallbackFlag,
+          errorCode,
+          ...(autoContinuation !== undefined ? { autoContinuation } : {}),
+        });
         onDeliverySettled?.({ kind: 'rejected', error: revertError });
         if (hadEmittedRunStarted) {
-          const autoContinuation =
-            params.buildPreHostStoppedAutoContinuation?.('pre_exec_write_failed');
           this.#emitRunSettled(active, {
             outcome: 'failed',
             settled: false,
             sessionStatus: 'interrupted',
             interrupted: true,
+            stage: cancelStage,
+            reasonCode: errorCode,
+            durationMs: 0,
+            assistantEntryIds: traceInfo.assistantEntryIds,
+            entryAssociation: traceInfo.entryAssociation,
+            ...(traceInfo.traceRecorded === false ? { traceRecorded: false } : {}),
             ...compactFallbackFlag,
             errorCode,
             ...(autoContinuation !== undefined ? { autoContinuation } : {}),
@@ -1425,19 +1668,39 @@ export class RuntimeSessionImpl implements RuntimeSession {
             );
           }
         }
-        this.#emitSessionInterrupted('unknown_state', active.runId, deliveryId);
+        this.#emitSessionInterrupted('unknown_state', active.executionId, active.runId, deliveryId);
         throw revertError;
       }
 
       const cancelledResult = onPreExecCancelled(reason);
+      const cancelReasonCode = mapQueueCancelToReasonCode(reason);
+      const autoContinuation = hadEmittedRunStarted
+        ? params.buildPreHostStoppedAutoContinuation?.(reason)
+        : undefined;
+      const traceInfo = await persistRunTrace({
+        executed: false,
+        outcome: 'aborted',
+        settled: true,
+        interrupted: false,
+        stage: cancelStage,
+        reasonCode: cancelReasonCode,
+        durationMs: 0,
+        ...compactFallbackFlag,
+        ...(autoContinuation !== undefined ? { autoContinuation } : {}),
+      });
       onDeliverySettled?.({ kind: 'resolved', status: 'aborted', result: cancelledResult });
       if (hadEmittedRunStarted) {
-        const autoContinuation = params.buildPreHostStoppedAutoContinuation?.(reason);
         this.#emitRunSettled(active, {
           outcome: 'aborted',
           settled: true,
           sessionStatus: 'idle',
           interrupted: false,
+          stage: cancelStage,
+          reasonCode: cancelReasonCode,
+          durationMs: 0,
+          assistantEntryIds: traceInfo.assistantEntryIds,
+          entryAssociation: traceInfo.entryAssociation,
+          ...(traceInfo.traceRecorded === false ? { traceRecorded: false } : {}),
           ...compactFallbackFlag,
           ...(autoContinuation !== undefined ? { autoContinuation } : {}),
         });
@@ -1480,6 +1743,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
           ...current,
           status: 'in_flight',
           activeRun: {
+            ...(active.executionId !== undefined ? { executionId: active.executionId } : {}),
             runId: active.runId,
             kind: active.kind,
             startedAt: active.startedAt,
@@ -1492,10 +1756,21 @@ export class RuntimeSessionImpl implements RuntimeSession {
         if (phase === 'running' || phase === 'aborting') {
           this.#state = { phase: 'idle' };
         }
+        const errorCode = sanitizeRuntimeErrorCode(preExecWriteError);
+        await persistRunTrace({
+          executed: false,
+          outcome: 'failed',
+          settled: false,
+          interrupted: false,
+          stage: 'pre_host',
+          reasonCode: errorCode ?? 'PRE_EXEC_WRITE_FAILED',
+          durationMs: 0,
+          ...compactFallbackFlag,
+          ...(errorCode !== undefined ? { errorCode } : {}),
+        });
         onDeliverySettled?.({ kind: 'rejected', error: preExecWriteError });
         params.onPreHostCancelledStoppedAutoContinuation?.('pre_exec_write_failed');
         if (deliveryId !== undefined) {
-          const errorCode = sanitizeRuntimeErrorCode(preExecWriteError);
           this.#emit(
             buildDeliveryTerminalPayload({
               projectId: this.projectId,
@@ -1570,6 +1845,10 @@ export class RuntimeSessionImpl implements RuntimeSession {
           ? (result as { readonly durationMs: number }).durationMs
           : Math.max(0, Date.now() - Date.parse(active.startedAt));
       const hostErrorCode = hasHostError ? sanitizeRuntimeErrorCode(hostError) : undefined;
+      const hostStopReason =
+        active.kind === 'prompt' && !hasHostError && result
+          ? (result as unknown as EngineRunResult).stopReason
+          : undefined;
 
       this.#emit(
         buildRunFinishedPayload({
@@ -1577,6 +1856,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
           outcome: !hasHostError && result ? result.outcome : 'failed',
           hostSettled: !hasHostError && result ? result.settled : false,
           durationMs: finishedDurationMs,
+          ...(hostStopReason !== undefined ? { stopReason: hostStopReason } : {}),
           ...compactedField,
           ...(hostErrorCode !== undefined ? { errorCode: hostErrorCode } : {}),
         })
@@ -1630,11 +1910,50 @@ export class RuntimeSessionImpl implements RuntimeSession {
               };
             }
           }
+          const settledReasonCode =
+            result.outcome === 'completed'
+              ? 'COMPLETED'
+              : result.outcome === 'aborted'
+                ? active.toolCallLimitExceeded
+                  ? 'MAX_TOOL_CALLS_PER_RUN'
+                  : active.sessionAborted
+                    ? 'SESSION_ABORTED'
+                    : params.callerSignalAborted?.()
+                      ? 'CALLER_SIGNAL_ABORTED'
+                      : 'EXECUTION_ABORTED'
+                : hostStopReason === 'error'
+                  ? 'MODEL_OR_GATEWAY_ERROR'
+                  : 'EXECUTION_FAILED';
+          const traceInfo = await persistRunTrace({
+            executed: true,
+            outcome: result.outcome,
+            settled: true,
+            interrupted: false,
+            stage: 'in_host',
+            reasonCode: settledReasonCode,
+            durationMs: finishedDurationMs,
+            ...compactedField,
+            rawResult: finalResult,
+            ...(goalSettlement !== undefined ? { goalSettlement } : {}),
+            ...(autoContinuation !== undefined ? { autoContinuation } : {}),
+          });
           this.#emitRunSettled(active, {
             outcome: result.outcome,
             settled: true,
             sessionStatus: 'idle',
             interrupted: false,
+            stage: 'in_host',
+            reasonCode: settledReasonCode,
+            ...(traceInfo.stopReason !== undefined ? { stopReason: traceInfo.stopReason } : {}),
+            durationMs: finishedDurationMs,
+            ...(traceInfo.usage !== undefined ? { usage: traceInfo.usage } : {}),
+            ...(traceInfo.compactionUsage !== undefined
+              ? { compactionUsage: traceInfo.compactionUsage }
+              : {}),
+            ...(traceInfo.inputCache !== undefined ? { inputCache: traceInfo.inputCache } : {}),
+            assistantEntryIds: traceInfo.assistantEntryIds,
+            entryAssociation: traceInfo.entryAssociation,
+            ...(traceInfo.traceRecorded === false ? { traceRecorded: false } : {}),
             ...compactedField,
             ...(goalSettlement !== undefined ? { goalSettlement } : {}),
             ...(autoContinuation !== undefined ? { autoContinuation } : {}),
@@ -1643,6 +1962,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
         } catch (settlementWriteError) {
           // Post-execution settlement failed while disk remains in_flight -> force blocking interrupted state.
           const info = this.#enterInterruptedInMemory(
+            active.executionId,
             active.runId,
             'unknown_state',
             active.baseline
@@ -1650,24 +1970,61 @@ export class RuntimeSessionImpl implements RuntimeSession {
           this.#record = buildInterruptedSessionRecord(this.#record, transcriptCreated, info);
           const goalSettlement = params.finalizeNonCommittedGoal?.(result);
           const autoContinuation = params.buildStoppedAutoContinuation?.('session_interrupted');
+          const settleErrorCode = sanitizeRuntimeErrorCode(settlementWriteError) ?? 'WRITE_FAILED';
+          const traceInfo = await persistRunTrace({
+            executed: true,
+            outcome: 'failed',
+            settled: false,
+            interrupted: true,
+            stage: 'post_host_settlement',
+            reasonCode: settleErrorCode,
+            durationMs: finishedDurationMs,
+            ...compactedField,
+            errorCode: settleErrorCode,
+            rawResult: result,
+            ...(goalSettlement !== undefined ? { goalSettlement } : {}),
+            ...(autoContinuation !== undefined ? { autoContinuation } : {}),
+          });
           onDeliverySettled?.({ kind: 'rejected', error: settlementWriteError });
           this.#emitRunSettled(active, {
             outcome: 'failed',
             settled: false,
             sessionStatus: 'interrupted',
             interrupted: true,
+            stage: 'post_host_settlement',
+            reasonCode: settleErrorCode,
+            ...(traceInfo.stopReason !== undefined ? { stopReason: traceInfo.stopReason } : {}),
+            durationMs: finishedDurationMs,
+            ...(traceInfo.usage !== undefined ? { usage: traceInfo.usage } : {}),
+            ...(traceInfo.compactionUsage !== undefined
+              ? { compactionUsage: traceInfo.compactionUsage }
+              : {}),
+            ...(traceInfo.inputCache !== undefined ? { inputCache: traceInfo.inputCache } : {}),
+            assistantEntryIds: traceInfo.assistantEntryIds,
+            entryAssociation: traceInfo.entryAssociation,
+            ...(traceInfo.traceRecorded === false ? { traceRecorded: false } : {}),
             ...compactedField,
-            errorCode: sanitizeRuntimeErrorCode(settlementWriteError) ?? 'WRITE_FAILED',
+            errorCode: settleErrorCode,
             ...(goalSettlement !== undefined ? { goalSettlement } : {}),
             ...(autoContinuation !== undefined ? { autoContinuation } : {}),
           });
-          this.#emitSessionInterrupted('unknown_state', active.runId, deliveryId);
+          this.#emitSessionInterrupted(
+            'unknown_state',
+            active.executionId,
+            active.runId,
+            deliveryId
+          );
           throw settlementWriteError;
         }
       }
 
       const interruptReason: InterruptionReason = hasHostError ? 'unknown_state' : 'unsettled_run';
-      const info = this.#enterInterruptedInMemory(active.runId, interruptReason, active.baseline);
+      const info = this.#enterInterruptedInMemory(
+        active.executionId,
+        active.runId,
+        interruptReason,
+        active.baseline
+      );
       this.#record = buildInterruptedSessionRecord(this.#record, transcriptCreated, info);
       await this.#mutateRecord((current) =>
         buildInterruptedSessionRecord(current, transcriptCreated, info)
@@ -1684,6 +2041,24 @@ export class RuntimeSessionImpl implements RuntimeSession {
           ? ({ ...result, goalSettlement: nonCommittedGoal } as TResult)
           : result;
 
+      const unsettledReasonCode = hostErrorCode ?? 'UNSETTLED_RUN';
+      const traceInfo = await persistRunTrace({
+        executed: true,
+        outcome: 'failed',
+        settled: false,
+        interrupted: true,
+        stage: 'in_host',
+        reasonCode: unsettledReasonCode,
+        durationMs: finishedDurationMs,
+        ...compactedField,
+        ...(hostErrorCode !== undefined ? { errorCode: hostErrorCode } : {}),
+        ...(hasHostError || finalUnsettledResult === undefined
+          ? {}
+          : { rawResult: finalUnsettledResult }),
+        ...(nonCommittedGoal !== undefined ? { goalSettlement: nonCommittedGoal } : {}),
+        ...(autoContinuation !== undefined ? { autoContinuation } : {}),
+      });
+
       if (hasHostError) {
         onDeliverySettled?.({ kind: 'rejected', error: hostError });
       } else if (finalUnsettledResult) {
@@ -1698,12 +2073,24 @@ export class RuntimeSessionImpl implements RuntimeSession {
         settled: false,
         sessionStatus: 'interrupted',
         interrupted: true,
+        stage: 'in_host',
+        reasonCode: unsettledReasonCode,
+        ...(traceInfo.stopReason !== undefined ? { stopReason: traceInfo.stopReason } : {}),
+        durationMs: finishedDurationMs,
+        ...(traceInfo.usage !== undefined ? { usage: traceInfo.usage } : {}),
+        ...(traceInfo.compactionUsage !== undefined
+          ? { compactionUsage: traceInfo.compactionUsage }
+          : {}),
+        ...(traceInfo.inputCache !== undefined ? { inputCache: traceInfo.inputCache } : {}),
+        assistantEntryIds: traceInfo.assistantEntryIds,
+        entryAssociation: traceInfo.entryAssociation,
+        ...(traceInfo.traceRecorded === false ? { traceRecorded: false } : {}),
         ...compactedField,
         ...(hostErrorCode !== undefined ? { errorCode: hostErrorCode } : {}),
         ...(nonCommittedGoal !== undefined ? { goalSettlement: nonCommittedGoal } : {}),
         ...(autoContinuation !== undefined ? { autoContinuation } : {}),
       });
-      this.#emitSessionInterrupted(interruptReason, active.runId, deliveryId);
+      this.#emitSessionInterrupted(interruptReason, active.executionId, active.runId, deliveryId);
 
       if (hasHostError) {
         throw hostError;
@@ -1754,7 +2141,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
         next.autoContinuationDepth,
         next.noProgressCorrection
       );
-      this.#deliveryLedger.markRunning(next.deliveryId);
+      this.#deliveryLedger.markRunning(next.deliveryId, handle.executionId);
       this.#state = { phase: 'running', active: handle };
       void this.#executePromptItem(next, handle, cleanupSignal);
       return;
@@ -1772,15 +2159,23 @@ export class RuntimeSessionImpl implements RuntimeSession {
       hasEnteredHostExecution(active.executionStage)
         ? {
             ...runResult,
+            executionId: active.executionId ?? randomUUID(),
             deliveryId: item.deliveryId,
+            origin: active.origin ?? 'user',
             executed: true,
+            assistantEntryIds: runResult.assistantEntryIds ?? [],
+            entryAssociation: runResult.entryAssociation ?? 'none',
           }
-        : makeCancelledSendResult(
-            this.sessionId,
-            item.deliveryId,
-            active.runId,
-            preExecCancellationReason ?? 'session_aborted'
-          );
+        : {
+            ...makeCancelledSendResult(
+              this.sessionId,
+              item.deliveryId,
+              active.runId,
+              preExecCancellationReason ?? 'session_aborted'
+            ),
+            ...(active.executionId !== undefined ? { executionId: active.executionId } : {}),
+            ...(active.origin !== undefined ? { origin: active.origin } : {}),
+          };
     const commitDeliverySettlement = (
       outcome:
         | {
@@ -1946,6 +2341,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
             toolName: decision.proposal.toolName,
             text: decision.proposal.text,
             ...(decision.proposal.claim !== undefined ? { claim: decision.proposal.claim } : {}),
+            ...(active.executionId !== undefined ? { executionId: active.executionId } : {}),
             runId: active.runId,
             ...(active.deliveryId !== undefined ? { deliveryId: active.deliveryId } : {}),
             toolCallId: decision.toolCallId,
@@ -2569,6 +2965,12 @@ export class RuntimeSessionImpl implements RuntimeSession {
 
     const queueIndex = this.#queue.indexOf(item);
     const initialStatus: RuntimeDeliveryStatus = queueIndex >= 0 ? 'queued' : 'running';
+    const runningExecutionId =
+      initialStatus === 'running' &&
+      this.#state.phase === 'running' &&
+      this.#state.active.deliveryId === deliveryId
+        ? this.#state.active.executionId
+        : undefined;
     if (initialStatus === 'queued') {
       this.#emit({
         type: 'delivery_queued',
@@ -2584,6 +2986,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
       sessionId: this.sessionId,
       deliveryId,
       runId,
+      ...(runningExecutionId !== undefined ? { executionId: runningExecutionId } : {}),
       acceptedAt,
       initialStatus,
       deduplicated: false,
@@ -2731,6 +3134,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
 
     const active = state.active;
     active.userAborted = true;
+    active.sessionAborted = true;
     if (state.phase === 'running') {
       this.#state = { phase: 'aborting', active };
     }
@@ -2904,6 +3308,9 @@ export class RuntimeSessionImpl implements RuntimeSession {
         sessionId: this.sessionId,
         strategy,
         previousReason: previousInfo.reason,
+        ...(previousInfo.executionId !== undefined
+          ? { executionId: previousInfo.executionId }
+          : {}),
         ...(previousInfo.runId !== undefined ? { runId: previousInfo.runId } : {}),
       });
 
@@ -3005,6 +3412,9 @@ export class RuntimeSessionImpl implements RuntimeSession {
             const transcriptCreated = this.#record.transcriptCreated || existsSync(resolvedFile);
             const info = buildInterruptionInfo({
               reason: 'unsettled_run',
+              ...(activeBeforeUnload.executionId !== undefined
+                ? { executionId: activeBeforeUnload.executionId }
+                : {}),
               runId: activeBeforeUnload.runId,
               ...(activeBeforeUnload.baseline !== undefined
                 ? { baseline: activeBeforeUnload.baseline }
@@ -3045,11 +3455,59 @@ export class RuntimeSessionImpl implements RuntimeSession {
                     consecutiveRuns: activeBeforeUnload.autoContinuationDepth ?? 0,
                   }
                 : undefined;
+            if (this.#recordTrace && activeBeforeUnload.executionId !== undefined) {
+              void this.#recordTrace({
+                executionId: activeBeforeUnload.executionId,
+                sessionId: this.sessionId,
+                projectId: this.projectId,
+                workspace: this.workspace,
+                kind: activeBeforeUnload.kind,
+                ...(activeBeforeUnload.kind === 'prompt' && activeBeforeUnload.origin !== undefined
+                  ? { origin: activeBeforeUnload.origin }
+                  : {}),
+                runId: activeBeforeUnload.runId,
+                ...(activeBeforeUnload.kind === 'prompt' &&
+                activeBeforeUnload.deliveryId !== undefined
+                  ? { deliveryId: activeBeforeUnload.deliveryId }
+                  : {}),
+                executed: true,
+                outcome: 'unknown',
+                settled: false,
+                interrupted: true,
+                stage: 'unload_timeout',
+                reasonCode: 'UNLOAD_TIMEOUT',
+                startedAt: activeBeforeUnload.startedAt,
+                settledAt: new Date().toISOString(),
+                assistantEntryIds: Object.freeze([]),
+                entryAssociation: 'unknown',
+                ...(activeBeforeUnload.boundGoal !== undefined
+                  ? {
+                      goalId: activeBeforeUnload.boundGoal.goalId,
+                      goalRevision: activeBeforeUnload.boundGoal.revision,
+                    }
+                  : activeBeforeUnload.continuationTarget !== undefined
+                    ? {
+                        goalId: activeBeforeUnload.continuationTarget.goalId,
+                        goalRevision: activeBeforeUnload.continuationTarget.revision,
+                      }
+                    : {}),
+                ...(hungGoalSettlement !== undefined
+                  ? { goalSettlement: Object.freeze({ ...hungGoalSettlement }) }
+                  : {}),
+                ...(hungAutoContinuation !== undefined
+                  ? { autoContinuation: Object.freeze({ ...hungAutoContinuation }) }
+                  : {}),
+              }).catch(() => undefined);
+            }
             this.#emitRunSettled(activeBeforeUnload, {
               outcome: 'unknown',
               settled: false,
               sessionStatus: 'interrupted',
               interrupted: true,
+              stage: 'unload_timeout',
+              reasonCode: 'UNLOAD_TIMEOUT',
+              assistantEntryIds: [],
+              entryAssociation: 'unknown',
               ...(hungGoalSettlement !== undefined ? { goalSettlement: hungGoalSettlement } : {}),
               ...(hungAutoContinuation !== undefined
                 ? { autoContinuation: hungAutoContinuation }
@@ -3057,6 +3515,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
             });
             this.#emitSessionInterrupted(
               'unsettled_run',
+              activeBeforeUnload.executionId,
               activeBeforeUnload.runId,
               activeBeforeUnload.kind === 'prompt' ? activeBeforeUnload.deliveryId : undefined
             );

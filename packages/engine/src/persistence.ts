@@ -71,6 +71,20 @@ export interface PersistedBranchMessagesResult {
   readonly messages: readonly PersistedBranchVisibleMessage[];
 }
 
+export type PersistedEntryLookupStatus =
+  | 'visible'
+  | 'discarded_or_omitted'
+  | 'side_branch'
+  | 'not_visible_assistant'
+  | 'missing_in_transcript';
+
+export interface PersistedBranchAssistantEntryLookup {
+  readonly entryId: string;
+  readonly status: PersistedEntryLookupStatus;
+  readonly timestamp?: string;
+  readonly message?: AgentMessage;
+}
+
 export interface ResolveInterruptedTranscriptOptions extends InspectTranscriptOptions {
   readonly cwd: string;
   readonly strategy: 'close-unpaired-tool-calls' | 'discard-unsettled-turn';
@@ -546,6 +560,160 @@ export function readPersistedBranchMessages(
     cwd: inspection.cwd,
     entryCount: effectiveEntries.length,
     messages,
+  };
+}
+
+/**
+ * Inspects specific `entryId`s against the persisted transcript strictly in read-only mode,
+ * distinguishing visible active-branch assistant entries from omitted/discarded, side-branch,
+ * non-assistant, and missing entries without guessing by time, text, or latest reply.
+ */
+export function inspectPersistedBranchAssistantEntries(
+  options: InspectTranscriptOptions & { readonly entryIds: readonly string[] }
+): {
+  readonly sessionId: string;
+  readonly cwd: string;
+  readonly results: readonly PersistedBranchAssistantEntryLookup[];
+} {
+  const { header, entries, inspection } = readValidatedTranscriptEntries(options);
+  if (entries.length === 0) {
+    return {
+      sessionId: inspection.sessionId,
+      cwd: inspection.cwd,
+      results: options.entryIds.map((entryId) => ({
+        entryId,
+        status: 'missing_in_transcript' as const,
+      })),
+    };
+  }
+
+  let effectiveEntries: readonly SessionEntry[] = entries;
+  if ((header.version ?? 1) < 3) {
+    const clonedFileEntries: FileEntry[] = [structuredClone(header), ...structuredClone(entries)];
+    migrateSessionEntries(clonedFileEntries);
+    effectiveEntries = clonedFileEntries.filter(
+      (entry): entry is SessionEntry => entry.type !== 'session'
+    );
+  }
+
+  const byId = new Map<string, SessionEntry>();
+  for (const entry of effectiveEntries) {
+    if (typeof entry.id !== 'string' || entry.id.trim().length === 0) {
+      throw new EnginePersistenceError(
+        'TRANSCRIPT_CORRUPT',
+        `Transcript entry missing valid string id in "${inspection.resolvedFile}".`
+      );
+    }
+    byId.set(entry.id, entry);
+  }
+
+  const activeIds = new Set<string>();
+  const activePath: SessionEntry[] = [];
+  let current: SessionEntry | undefined = effectiveEntries[effectiveEntries.length - 1];
+  while (current) {
+    if (activeIds.has(current.id)) {
+      throw new EnginePersistenceError(
+        'TRANSCRIPT_CORRUPT',
+        `Cycle detected in transcript parentId chain at entry "${current.id}" in "${inspection.resolvedFile}".`
+      );
+    }
+    activeIds.add(current.id);
+    activePath.push(current);
+    current =
+      typeof current.parentId === 'string' && current.parentId.length > 0
+        ? byId.get(current.parentId)
+        : undefined;
+  }
+  activePath.reverse();
+
+  const edits = new Map<string, ContextEditEntry>();
+  for (const entry of activePath) {
+    if (entry.type === 'context_edit') {
+      edits.set(entry.targetId, entry);
+    }
+  }
+
+  const results: PersistedBranchAssistantEntryLookup[] = options.entryIds.map((entryId) => {
+    const entry = byId.get(entryId);
+    if (!entry) {
+      return { entryId, status: 'missing_in_transcript' };
+    }
+    if (!activeIds.has(entryId)) {
+      return { entryId, status: 'side_branch' };
+    }
+    const edit = edits.get(entryId);
+    if (edit?.replacement === null) {
+      return { entryId, status: 'discarded_or_omitted' };
+    }
+    if (entry.type !== 'message') {
+      return { entryId, status: 'not_visible_assistant' };
+    }
+    const projected = projectEntryWithEdit(entry, edit);
+    const assistantMessage = projected.find((msg) => msg.role === 'assistant');
+    if (!assistantMessage) {
+      return { entryId, status: 'not_visible_assistant' };
+    }
+    const timestamp = extractAvailableMessageTimestamp(entry.timestamp, assistantMessage);
+    return {
+      entryId,
+      status: 'visible',
+      ...(timestamp !== undefined ? { timestamp } : {}),
+      message: assistantMessage,
+    };
+  });
+
+  return {
+    sessionId: inspection.sessionId,
+    cwd: inspection.cwd,
+    results,
+  };
+}
+
+/**
+ * Extracts visible assistant entry IDs on `branch` strictly after `preRunLeafId`, applying
+ * active-branch `context_edit`s and the caller's readability predicate.
+ */
+export function collectAssistantEntryIdsAfterLeaf(params: {
+  readonly branch: readonly SessionEntry[];
+  readonly preRunLeafId: string | null;
+  readonly isReadableAssistantMessage: (message: AgentMessage) => boolean;
+}): {
+  readonly entryAssociation: 'associated' | 'none' | 'unprovable';
+  readonly assistantEntryIds: readonly string[];
+} {
+  const { branch, preRunLeafId, isReadableAssistantMessage } = params;
+  let slice: readonly SessionEntry[];
+  if (preRunLeafId === null) {
+    slice = branch;
+  } else {
+    const idx = branch.findIndex((entry) => entry.id === preRunLeafId);
+    if (idx < 0) {
+      return { entryAssociation: 'unprovable', assistantEntryIds: [] };
+    }
+    slice = branch.slice(idx + 1);
+  }
+
+  const edits = new Map<string, ContextEditEntry>();
+  for (const entry of branch) {
+    if (entry.type === 'context_edit') {
+      edits.set(entry.targetId, entry);
+    }
+  }
+
+  const assistantEntryIds: string[] = [];
+  for (const entry of slice) {
+    if (entry.type !== 'message') {
+      continue;
+    }
+    const projected = projectEntryWithEdit(entry, edits.get(entry.id));
+    if (projected.some((msg) => msg.role === 'assistant' && isReadableAssistantMessage(msg))) {
+      assistantEntryIds.push(entry.id);
+    }
+  }
+
+  return {
+    entryAssociation: assistantEntryIds.length > 0 ? 'associated' : 'none',
+    assistantEntryIds,
   };
 }
 

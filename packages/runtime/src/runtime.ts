@@ -4,6 +4,7 @@ import {
   type AgentMessage,
   type EngineSessionPersistenceConfig,
   type PersistedVisibleMessageRecord,
+  readSanitizedPersistedAssistantEntriesByIds,
   readSanitizedPersistedMessages,
   readSanitizedPersistedVisibleMessages,
 } from '@mini-butty/engine';
@@ -15,8 +16,10 @@ import { createGoalController, SerializedGoalStore } from './goals.js';
 import { type GoalDeclarationSink, normalizeGoalDeclarationTools } from './goalTools.js';
 import { resolveQueueConfig } from './lifecycle.js';
 import {
+  buildResolvedExecutionMessagesResult,
   buildSessionMessageChunk,
   buildSessionMessagesPage,
+  parseReadExecutionMessagesQuery,
   parseReadSessionMessageQuery,
   parseReadSessionMessagesQuery,
 } from './messageQuery.js';
@@ -48,13 +51,20 @@ import {
   verifySessionOwnership,
   workspacesEqual,
 } from './storage.js';
+import { SerializedTraceStore } from './trace.js';
 import type {
   CreateRuntimeSessionOptions,
   CreateSessionRuntimeOptions,
+  GetExecutionTraceOptions,
+  GetExecutionTraceResult,
+  ListExecutionTracesOptions,
+  ListExecutionTracesResult,
   ListRuntimeSessionsFilter,
   OpenRuntimeSessionOptions,
   PersistedSessionRecord,
   PersistedSessionSummary,
+  ReadExecutionMessagesOptions,
+  ReadExecutionMessagesResult,
   ReadSessionMessageOptions,
   ReadSessionMessagesOptions,
   RuntimeCloseResult,
@@ -89,10 +99,12 @@ export async function createSessionRuntime(
   let indexStore: SerializedIndexStore;
   let goalStore: SerializedGoalStore;
   let approvalStore: SerializedApprovalRuleStore;
+  let traceStore: SerializedTraceStore;
   try {
     indexStore = new SerializedIndexStore(dataDir);
     goalStore = new SerializedGoalStore(dataDir, () => indexStore.getSnapshot());
     approvalStore = new SerializedApprovalRuleStore(dataDir, () => indexStore.getSnapshot());
+    traceStore = new SerializedTraceStore(dataDir, () => indexStore.getSnapshot());
   } catch (error) {
     lock.release();
     throw error;
@@ -448,6 +460,7 @@ export async function createSessionRuntime(
           getGoalById: (goalId) => goalStore.getGoalForSession(sessionId, goalId),
           settleGoal: goalController.settleGoal,
           pauseGoalIfMatch: goalController.pauseGoalIfMatch,
+          recordTrace: (trace) => traceStore.tryRecordTrace(trace),
           isRuntimeClosed: () => closed,
           emitEvent: (payload) => eventDispatcher.emit(payload),
           hasDetailSubscribers: () => eventDispatcher.hasDetailSubscribers(),
@@ -608,6 +621,7 @@ export async function createSessionRuntime(
           getGoalById: (goalId) => goalStore.getGoalForSession(sessionId, goalId),
           settleGoal: goalController.settleGoal,
           pauseGoalIfMatch: goalController.pauseGoalIfMatch,
+          recordTrace: (trace) => traceStore.tryRecordTrace(trace),
           isRuntimeClosed: () => closed,
           emitEvent: (payload) => eventDispatcher.emit(payload),
           hasDetailSubscribers: () => eventDispatcher.hasDetailSubscribers(),
@@ -834,6 +848,156 @@ export async function createSessionRuntime(
       });
     },
 
+    async getExecutionTrace(options: GetExecutionTraceOptions): Promise<GetExecutionTraceResult> {
+      assertOpen();
+      return traceStore.getExecutionTrace(options);
+    },
+
+    async listExecutionTraces(
+      options: ListExecutionTracesOptions
+    ): Promise<ListExecutionTracesResult> {
+      assertOpen();
+      return traceStore.listExecutionTraces(options);
+    },
+
+    async readExecutionMessages(
+      options: ReadExecutionMessagesOptions
+    ): Promise<ReadExecutionMessagesResult> {
+      assertOpen();
+      const query = parseReadExecutionMessagesQuery(options);
+      const lookup = traceStore.getExecutionTrace(options);
+      const record =
+        indexStore.getSnapshot().sessions[validateIdentifier('sessionId', options.sessionId)];
+      if (!record) {
+        throw new RuntimeError(
+          'SESSION_NOT_FOUND',
+          `Session "${options.sessionId}" was not found.`
+        );
+      }
+
+      if (lookup.status === 'unavailable') {
+        return Object.freeze({
+          status: 'unassociated' as const,
+          sessionId: record.sessionId,
+          projectId: record.projectId,
+          workspace: record.workspace,
+          offsetUnit: 'codePoint' as const,
+          reason: 'trace_store_corrupt' as const,
+          items: Object.freeze([] as const),
+          unavailableEntries: Object.freeze([] as const),
+        });
+      }
+      if (lookup.status === 'not_found') {
+        return Object.freeze({
+          status: 'unassociated' as const,
+          sessionId: record.sessionId,
+          projectId: record.projectId,
+          workspace: record.workspace,
+          offsetUnit: 'codePoint' as const,
+          reason: 'execution_not_found' as const,
+          items: Object.freeze([] as const),
+          unavailableEntries: Object.freeze([] as const),
+        });
+      }
+      if (lookup.status === 'ambiguous') {
+        return Object.freeze({
+          status: 'ambiguous' as const,
+          sessionId: record.sessionId,
+          projectId: record.projectId,
+          workspace: record.workspace,
+          offsetUnit: 'codePoint' as const,
+          matchingExecutionIds: lookup.matchingExecutionIds,
+          items: Object.freeze([] as const),
+          unavailableEntries: Object.freeze([] as const),
+        });
+      }
+
+      const { trace } = lookup;
+      if (trace.entryAssociation === 'unprovable') {
+        return Object.freeze({
+          status: 'unassociated' as const,
+          sessionId: record.sessionId,
+          projectId: record.projectId,
+          workspace: record.workspace,
+          offsetUnit: 'codePoint' as const,
+          reason: 'boundary_unprovable' as const,
+          trace,
+          items: Object.freeze([] as const),
+          unavailableEntries: Object.freeze([] as const),
+        });
+      }
+      if (trace.entryAssociation === 'unknown') {
+        return Object.freeze({
+          status: 'unassociated' as const,
+          sessionId: record.sessionId,
+          projectId: record.projectId,
+          workspace: record.workspace,
+          offsetUnit: 'codePoint' as const,
+          reason: 'execution_unsettled' as const,
+          trace,
+          items: Object.freeze([] as const),
+          unavailableEntries: Object.freeze([] as const),
+        });
+      }
+      if (trace.assistantEntryIds.length === 0) {
+        return Object.freeze({
+          status: 'resolved' as const,
+          sessionId: record.sessionId,
+          projectId: record.projectId,
+          workspace: record.workspace,
+          offsetUnit: 'codePoint' as const,
+          trace,
+          items: Object.freeze([] as const),
+          unavailableEntries: Object.freeze([] as const),
+        });
+      }
+
+      const { resolvedDir, resolvedFile } = resolveAndVerifySessionPaths(dataDir, record);
+      const fileExists = existsSync(resolvedFile);
+      if (!record.transcriptCreated && !fileExists) {
+        return Object.freeze({
+          status: 'resolved' as const,
+          sessionId: record.sessionId,
+          projectId: record.projectId,
+          workspace: record.workspace,
+          offsetUnit: 'codePoint' as const,
+          trace,
+          items: Object.freeze([]),
+          unavailableEntries: Object.freeze(
+            trace.assistantEntryIds.map((entryId) =>
+              Object.freeze({ entryId, reason: 'missing_in_transcript' as const })
+            )
+          ),
+        });
+      }
+      if (record.transcriptCreated && !fileExists) {
+        throw new RuntimeError(
+          'TRANSCRIPT_MISSING',
+          `Transcript file missing for session "${record.sessionId}" at "${resolvedFile}". Refusing to silently create replacement history.`
+        );
+      }
+
+      try {
+        const lookups = readSanitizedPersistedAssistantEntriesByIds({
+          sessionDir: resolvedDir,
+          sessionFile: resolvedFile,
+          entryIds: trace.assistantEntryIds,
+          expectedSessionId: record.sessionId,
+          expectedCwd: record.workspace,
+        });
+        return buildResolvedExecutionMessagesResult({
+          sessionId: record.sessionId,
+          projectId: record.projectId,
+          workspace: record.workspace,
+          trace,
+          lookups,
+          query,
+        });
+      } catch (error) {
+        mapEnginePersistenceError(error);
+      }
+    },
+
     createGoal: goalController.createGoal,
     getGoal: goalController.getGoal,
     getGoalResult: goalController.getGoalResult,
@@ -909,6 +1073,8 @@ export async function createSessionRuntime(
         goalStore.close();
         await approvalStore.flush();
         approvalStore.close();
+        await traceStore.flush();
+        traceStore.close();
         eventDispatcher.close();
         lock.release();
         return drained;

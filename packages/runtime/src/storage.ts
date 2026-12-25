@@ -426,6 +426,17 @@ function validatePersistedRecord(
         `Malformed activeRun field for session "${sessionIdKey}".`
       );
     }
+    if (
+      rec.activeRun.executionId !== undefined &&
+      (typeof rec.activeRun.executionId !== 'string' ||
+        rec.activeRun.executionId.includes('\0') ||
+        rec.activeRun.executionId.trim().length === 0)
+    ) {
+      throw new RuntimeError(
+        'INDEX_CORRUPT',
+        `Malformed activeRun.executionId for session "${sessionIdKey}".`
+      );
+    }
     validatePersistedBaselineField(rec.activeRun.baseline, sessionIdKey, 'activeRun');
   }
   if (rec.interruption !== undefined) {
@@ -433,6 +444,17 @@ function validatePersistedRecord(
       throw new RuntimeError(
         'INDEX_CORRUPT',
         `Malformed interruption field for session "${sessionIdKey}".`
+      );
+    }
+    if (
+      rec.interruption.executionId !== undefined &&
+      (typeof rec.interruption.executionId !== 'string' ||
+        rec.interruption.executionId.includes('\0') ||
+        rec.interruption.executionId.trim().length === 0)
+    ) {
+      throw new RuntimeError(
+        'INDEX_CORRUPT',
+        `Malformed interruption.executionId for session "${sessionIdKey}".`
       );
     }
     validatePersistedBaselineField(rec.interruption.baseline, sessionIdKey, 'interruption');

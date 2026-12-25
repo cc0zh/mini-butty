@@ -2,6 +2,7 @@ import type {
   AgentMessage,
   CompactionOutcome,
   CompactionReason,
+  CompactionSummaryRecord,
   EngineCompactionConfig,
   EngineCompactOptions,
   EngineCompactResult,
@@ -11,6 +12,7 @@ import type {
   EngineRunOutcome,
   EngineRunResult,
   EngineStartupMetrics,
+  EntryAssociationStatus,
   HostDisposeResult,
   HostPromptConfig,
   HostRedactionOptions,
@@ -19,11 +21,23 @@ import type {
   HostToolPolicy,
   MagpieConfig,
   PersistedTurnBaseline,
+  RunInputCacheStats,
+  ToolExecutionStage,
   UnpairedToolCallInfo,
 } from '@mini-butty/engine';
 import type { RuntimeErrorCode } from './errors.js';
 
 export type { AgentMessage };
+
+export type RuntimeRunStage =
+  | 'pre_host'
+  | 'run_started'
+  | 'in_host'
+  | 'host_finished'
+  | 'post_host_settlement'
+  | 'unload_timeout';
+
+export type RuntimeEntryAssociationStatus = EntryAssociationStatus | 'unknown';
 
 export type PersistedSessionStatus = 'idle' | 'in_flight' | 'interrupted';
 
@@ -159,6 +173,7 @@ export interface PersistedInterruptionInfo {
   readonly status: 'interrupted';
   readonly reason: InterruptionReason;
   readonly detectedAt: string;
+  readonly executionId?: string;
   readonly runId?: string;
   readonly baseline?: PersistedTurnBaseline;
   readonly unpairedToolCalls: readonly UnpairedToolCallInfo[];
@@ -167,6 +182,7 @@ export interface PersistedInterruptionInfo {
 }
 
 export interface PersistedActiveRunInfo {
+  readonly executionId?: string;
   readonly runId: string;
   readonly kind: 'prompt' | 'compact';
   readonly startedAt: string;
@@ -174,8 +190,10 @@ export interface PersistedActiveRunInfo {
 }
 
 export interface RuntimeActiveRunInfo {
+  readonly executionId?: string;
   readonly runId: string;
   readonly kind: 'prompt' | 'compact';
+  readonly origin?: RuntimeRunOrigin;
   readonly startedAt: string;
   /** Present only for message execution (`kind === 'prompt'`); omitted for manual compaction (`kind === 'compact'`). */
   readonly deliveryId?: string;
@@ -356,6 +374,7 @@ export interface RuntimePendingApproval {
   readonly approvalId: string;
   readonly sessionId: string;
   readonly projectId: string;
+  readonly executionId?: string;
   readonly runId: string;
   readonly deliveryId?: string;
   readonly toolCallId: string;
@@ -558,6 +577,7 @@ export interface RuntimeDeliveryReceipt {
   readonly sessionId: string;
   readonly deliveryId: string;
   readonly runId: string;
+  readonly executionId?: string;
   readonly acceptedAt: string;
   readonly initialStatus: RuntimeDeliveryStatus;
   readonly deduplicated: boolean;
@@ -568,14 +588,20 @@ export interface RuntimeDeliveryReceipt {
 
 export type RuntimeSendResult =
   | (EngineRunResult & {
+      readonly executionId?: string;
       readonly deliveryId: string;
+      readonly origin?: RuntimeRunOrigin;
       readonly executed: true;
+      readonly assistantEntryIds?: readonly string[];
+      readonly entryAssociation?: EntryAssociationStatus;
       readonly goalSettlement?: RuntimeGoalSettlement;
     })
   | {
       readonly sessionId: string;
       readonly deliveryId: string;
       readonly runId: string;
+      readonly executionId?: string;
+      readonly origin?: RuntimeRunOrigin;
       readonly executed: false;
       readonly outcome: 'aborted';
       readonly settled: true;
@@ -713,6 +739,7 @@ export type RuntimeEvent =
   | (RuntimeEventBase & {
       readonly type: 'session_interrupted';
       readonly reason: InterruptionReason;
+      readonly executionId?: string;
       readonly runId?: string;
       readonly deliveryId?: string;
       readonly unpairedToolCallCount: number;
@@ -721,6 +748,7 @@ export type RuntimeEvent =
       readonly type: 'session_interruption_resolved';
       readonly strategy: InterruptionResolutionStrategy;
       readonly previousReason: InterruptionReason;
+      readonly executionId?: string;
       readonly runId?: string;
     })
   | (RuntimeEventBase & {
@@ -750,6 +778,8 @@ export type RuntimeEvent =
   | (RuntimeEventBase & {
       readonly type: 'run_started';
       readonly kind: 'prompt' | 'compact';
+      readonly executionId?: string;
+      readonly origin?: RuntimeRunOrigin;
       readonly runId: string;
       /** Present only for message execution (`kind === 'prompt'`); omitted for manual compaction. */
       readonly deliveryId?: string;
@@ -757,18 +787,23 @@ export type RuntimeEvent =
   | (RuntimeEventBase & {
       readonly type: 'run_finished';
       readonly kind: 'prompt' | 'compact';
+      readonly executionId?: string;
+      readonly origin?: RuntimeRunOrigin;
       readonly runId: string;
       /** Present only for message execution (`kind === 'prompt'`); omitted for manual compaction. */
       readonly deliveryId?: string;
       readonly outcome: EngineRunOutcome;
       readonly hostSettled: boolean;
       readonly durationMs: number;
+      readonly stopReason?: EngineRunResult['stopReason'];
       readonly compacted?: boolean;
       readonly errorCode?: RuntimeErrorCode;
     })
   | (RuntimeEventBase & {
       readonly type: 'run_settled';
       readonly kind: 'prompt' | 'compact';
+      readonly executionId?: string;
+      readonly origin?: RuntimeRunOrigin;
       readonly runId: string;
       /** Present only for message execution (`kind === 'prompt'`); omitted for manual compaction. */
       readonly deliveryId?: string;
@@ -782,6 +817,16 @@ export type RuntimeEvent =
       readonly settled: boolean;
       readonly sessionStatus: PersistedSessionStatus;
       readonly interrupted: boolean;
+      readonly stage?: RuntimeRunStage;
+      readonly reasonCode?: string;
+      readonly stopReason?: EngineRunResult['stopReason'];
+      readonly durationMs?: number;
+      readonly usage?: EngineRunResult['usage'];
+      readonly compactionUsage?: EngineRunResult['compactionUsage'];
+      readonly inputCache?: RunInputCacheStats;
+      readonly assistantEntryIds?: readonly string[];
+      readonly entryAssociation?: RuntimeEntryAssociationStatus;
+      readonly traceRecorded?: boolean;
       readonly compacted?: boolean;
       readonly errorCode?: RuntimeErrorCode;
       readonly goalSettlement?: RuntimeGoalSettlement;
@@ -797,6 +842,7 @@ export type RuntimeEvent =
   | (RuntimeEventBase & {
       readonly type: 'approval_requested';
       readonly approvalId: string;
+      readonly executionId?: string;
       readonly runId: string;
       readonly deliveryId?: string;
       readonly toolCallId: string;
@@ -814,6 +860,7 @@ export type RuntimeEvent =
   | (RuntimeEventBase & {
       readonly type: 'approval_resolved';
       readonly approvalId: string;
+      readonly executionId?: string;
       readonly runId: string;
       readonly deliveryId?: string;
       readonly toolCallId: string;
@@ -825,6 +872,7 @@ export type RuntimeEvent =
     })
   | (RuntimeEventBase & {
       readonly type: 'tool_started';
+      readonly executionId?: string;
       readonly runId: string;
       readonly deliveryId?: string;
       readonly toolCallId: string;
@@ -832,16 +880,21 @@ export type RuntimeEvent =
     })
   | (RuntimeEventBase & {
       readonly type: 'tool_finished';
+      readonly executionId?: string;
       readonly runId: string;
       readonly deliveryId?: string;
       readonly toolCallId: string;
       readonly toolName: string;
       readonly isError: boolean;
       readonly outcome: 'succeeded' | 'failed';
+      readonly enteredExecution?: boolean;
+      readonly stage?: ToolExecutionStage;
+      readonly reasonCode?: string;
       readonly durationMs?: number;
     })
   | (RuntimeEventBase & {
       readonly type: 'compaction_started';
+      readonly executionId?: string;
       readonly runId: string;
       readonly deliveryId?: string;
       readonly mode: 'auto' | 'manual';
@@ -849,6 +902,7 @@ export type RuntimeEvent =
     })
   | (RuntimeEventBase & {
       readonly type: 'compaction_finished';
+      readonly executionId?: string;
       readonly runId: string;
       readonly deliveryId?: string;
       readonly mode: 'auto' | 'manual';
@@ -889,6 +943,7 @@ export interface GoalResultClaim {
 }
 
 export interface GoalResultProvenance {
+  readonly executionId?: string;
   readonly runId: string;
   readonly deliveryId: string;
   readonly toolCallId: string;
@@ -983,6 +1038,139 @@ export interface TransitionSessionGoalOptions extends RuntimeSessionLookup {
   readonly expectedRevision: number;
 }
 
+export interface RuntimeExecutionToolTrace {
+  readonly toolCallId: string;
+  readonly toolName: string;
+  readonly enteredExecution: boolean;
+  readonly stage: ToolExecutionStage;
+  readonly isError: boolean;
+  readonly outcome: 'succeeded' | 'failed';
+  readonly reasonCode?: string;
+  readonly durationMs?: number;
+}
+
+export interface RuntimeExecutionTrace {
+  readonly executionId: string;
+  readonly sessionId: string;
+  readonly projectId: string;
+  readonly workspace: string;
+  readonly kind: 'prompt' | 'compact';
+  readonly origin?: RuntimeRunOrigin;
+  readonly runId: string;
+  readonly deliveryId?: string;
+  readonly executed: boolean;
+  readonly outcome: EngineRunOutcome | 'unknown';
+  readonly settled: boolean;
+  readonly interrupted: boolean;
+  readonly stage: RuntimeRunStage;
+  readonly reasonCode: string;
+  readonly stopReason?: EngineRunResult['stopReason'];
+  readonly errorCode?: RuntimeErrorCode;
+  readonly startedAt: string;
+  readonly settledAt: string;
+  readonly durationMs?: number;
+  readonly compacted?: boolean;
+  readonly usage?: EngineRunResult['usage'];
+  readonly compactionUsage?: EngineRunResult['compactionUsage'];
+  readonly inputCache?: RunInputCacheStats;
+  readonly compactions?: readonly CompactionSummaryRecord[];
+  readonly tools?: readonly RuntimeExecutionToolTrace[];
+  readonly toolsTruncated?: boolean;
+  readonly assistantEntryIds: readonly string[];
+  readonly entryAssociation: RuntimeEntryAssociationStatus;
+  readonly goalId?: string;
+  readonly goalRevision?: number;
+  readonly goalSettlement?: RuntimeGoalSettlement;
+  readonly autoContinuation?: RuntimeRunAutoContinuationStatus;
+}
+
+export interface RuntimeTracesFile {
+  readonly schemaVersion: 1;
+  readonly updatedAt: string;
+  readonly sessions: Record<string, readonly RuntimeExecutionTrace[]>;
+}
+
+export interface GetExecutionTraceOptions extends RuntimeSessionLookup {
+  readonly executionId?: string;
+  readonly runId?: string;
+  readonly deliveryId?: string;
+}
+
+export type GetExecutionTraceResult =
+  | { readonly status: 'found'; readonly trace: RuntimeExecutionTrace }
+  | { readonly status: 'not_found' }
+  | { readonly status: 'ambiguous'; readonly matchingExecutionIds: readonly string[] }
+  | { readonly status: 'unavailable'; readonly reason: 'trace_store_corrupt' };
+
+export interface ListExecutionTracesOptions extends RuntimeSessionLookup {
+  /** Maximum traces returned (newest first). Default: `20`, hard max: `64`. */
+  readonly limit?: number;
+  readonly runId?: string;
+  readonly deliveryId?: string;
+}
+
+export interface ListExecutionTracesResult {
+  readonly status: 'ok' | 'unavailable';
+  readonly reason?: 'trace_store_corrupt';
+  readonly traces: readonly RuntimeExecutionTrace[];
+  readonly hasMore: boolean;
+}
+
+export interface ReadExecutionMessagesOptions extends RuntimeSessionLookup {
+  readonly executionId?: string;
+  readonly runId?: string;
+  readonly deliveryId?: string;
+  /** Maximum Unicode code points per message preview. Default: `2000`, hard max: `20000`. */
+  readonly previewMaxChars?: number;
+  /** Total Unicode code-point budget across previews. Default: `16000`, hard max: `64000`. */
+  readonly pageMaxChars?: number;
+}
+
+export type ExecutionUnavailableEntryReason =
+  'discarded_or_omitted' | 'side_branch' | 'not_visible_assistant' | 'missing_in_transcript';
+
+export interface ExecutionUnavailableEntry {
+  readonly entryId: string;
+  readonly reason: ExecutionUnavailableEntryReason;
+}
+
+export type ReadExecutionMessagesResult =
+  | {
+      readonly status: 'resolved';
+      readonly sessionId: string;
+      readonly projectId: string;
+      readonly workspace: string;
+      readonly offsetUnit: MessageOffsetUnit;
+      readonly trace: RuntimeExecutionTrace;
+      readonly items: readonly RuntimeSessionMessageItem[];
+      readonly unavailableEntries: readonly ExecutionUnavailableEntry[];
+    }
+  | {
+      readonly status: 'ambiguous';
+      readonly sessionId: string;
+      readonly projectId: string;
+      readonly workspace: string;
+      readonly offsetUnit: MessageOffsetUnit;
+      readonly matchingExecutionIds: readonly string[];
+      readonly items: readonly [];
+      readonly unavailableEntries: readonly [];
+    }
+  | {
+      readonly status: 'unassociated';
+      readonly sessionId: string;
+      readonly projectId: string;
+      readonly workspace: string;
+      readonly offsetUnit: MessageOffsetUnit;
+      readonly reason:
+        | 'execution_not_found'
+        | 'boundary_unprovable'
+        | 'execution_unsettled'
+        | 'trace_store_corrupt';
+      readonly trace?: RuntimeExecutionTrace;
+      readonly items: readonly [];
+      readonly unavailableEntries: readonly [];
+    };
+
 export interface SessionRuntime {
   readonly dataDir: string;
   readonly isClosed: boolean;
@@ -1002,6 +1190,11 @@ export interface SessionRuntime {
   ): Promise<readonly AgentMessage[]>;
   readSessionMessages(options: ReadSessionMessagesOptions): Promise<RuntimeSessionMessagesPage>;
   readSessionMessage(options: ReadSessionMessageOptions): Promise<RuntimeSessionMessageChunk>;
+  getExecutionTrace(options: GetExecutionTraceOptions): Promise<GetExecutionTraceResult>;
+  listExecutionTraces(options: ListExecutionTracesOptions): Promise<ListExecutionTracesResult>;
+  readExecutionMessages(
+    options: ReadExecutionMessagesOptions
+  ): Promise<ReadExecutionMessagesResult>;
   createGoal(options: CreateSessionGoalOptions): Promise<SessionGoal>;
   getGoal(options: GetSessionGoalOptions): Promise<SessionGoal | undefined>;
   getGoalResult(options: GetGoalResultOptions): Promise<GoalResult | undefined>;

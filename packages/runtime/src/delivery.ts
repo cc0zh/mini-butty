@@ -30,6 +30,7 @@ export interface ActiveDeliveryEntry {
   readonly kind: 'active';
   readonly deliveryId: string;
   readonly runId: string;
+  executionId?: string;
   readonly acceptedAt: string;
   readonly payloadDigest: string;
   status: 'queued' | 'running';
@@ -40,6 +41,7 @@ export interface SettledDeliveryEntry {
   readonly kind: 'settled';
   readonly deliveryId: string;
   readonly runId: string;
+  readonly executionId?: string;
   readonly acceptedAt: string;
   readonly payloadDigest: string;
   readonly status: TerminalDeliveryStatus;
@@ -266,10 +268,13 @@ export class DeliveryLedger {
     });
   }
 
-  markRunning(deliveryId: string): void {
+  markRunning(deliveryId: string, executionId?: string): void {
     const entry = this.#active.get(deliveryId);
     if (entry) {
       entry.status = 'running';
+      if (executionId !== undefined) {
+        entry.executionId = executionId;
+      }
     }
   }
 
@@ -283,10 +288,12 @@ export class DeliveryLedger {
       return;
     }
     this.#active.delete(deliveryId);
+    const executionId = result.executionId ?? active.executionId;
     this.#insertSettled({
       kind: 'settled',
       deliveryId,
       runId: active.runId,
+      ...(executionId !== undefined ? { executionId } : {}),
       acceptedAt: active.acceptedAt,
       payloadDigest: active.payloadDigest,
       status,
@@ -307,6 +314,7 @@ export class DeliveryLedger {
       kind: 'settled',
       deliveryId,
       runId: active.runId,
+      ...(active.executionId !== undefined ? { executionId: active.executionId } : {}),
       acceptedAt: active.acceptedAt,
       payloadDigest: active.payloadDigest,
       status: 'failed',
@@ -368,6 +376,7 @@ export class DeliveryLedger {
         sessionId,
         deliveryId,
         runId: entry.runId,
+        ...(entry.executionId !== undefined ? { executionId: entry.executionId } : {}),
         acceptedAt: entry.acceptedAt,
         initialStatus,
         deduplicated: true,
@@ -379,6 +388,7 @@ export class DeliveryLedger {
       sessionId,
       deliveryId,
       runId: entry.runId,
+      ...(entry.executionId !== undefined ? { executionId: entry.executionId } : {}),
       acceptedAt: entry.acceptedAt,
       initialStatus: entry.status,
       deduplicated: true,

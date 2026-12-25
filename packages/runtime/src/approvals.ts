@@ -333,6 +333,7 @@ function cloneFrozenPendingApproval(entry: RuntimePendingApproval): RuntimePendi
     approvalId: entry.approvalId,
     sessionId: entry.sessionId,
     projectId: entry.projectId,
+    ...(entry.executionId !== undefined ? { executionId: entry.executionId } : {}),
     runId: entry.runId,
     ...(entry.deliveryId !== undefined ? { deliveryId: entry.deliveryId } : {}),
     toolCallId: entry.toolCallId,
@@ -832,6 +833,7 @@ export class SessionApprovalCoordinator {
   readonly #isSessionRunning: () => boolean;
   readonly #isSessionUnloaded: () => boolean;
   readonly #isRuntimeClosed: () => boolean;
+  readonly #getExecutionIdForRun: ((runId: string) => string | undefined) | undefined;
   readonly #getDeliveryIdForRun: (runId: string) => string | undefined;
   readonly #onApprovalRejectedInRun: (runId: string) => void;
   readonly #emitEvent: (payload: RuntimeEventPayload) => void;
@@ -849,6 +851,7 @@ export class SessionApprovalCoordinator {
     readonly isSessionRunning: () => boolean;
     readonly isSessionUnloaded: () => boolean;
     readonly isRuntimeClosed: () => boolean;
+    readonly getExecutionIdForRun?: ((runId: string) => string | undefined) | undefined;
     readonly getDeliveryIdForRun: (runId: string) => string | undefined;
     readonly onApprovalRejectedInRun: (runId: string) => void;
     readonly emitEvent: (payload: RuntimeEventPayload) => void;
@@ -861,6 +864,7 @@ export class SessionApprovalCoordinator {
     this.#isSessionRunning = params.isSessionRunning;
     this.#isSessionUnloaded = params.isSessionUnloaded;
     this.#isRuntimeClosed = params.isRuntimeClosed;
+    this.#getExecutionIdForRun = params.getExecutionIdForRun;
     this.#getDeliveryIdForRun = params.getDeliveryIdForRun;
     this.#onApprovalRejectedInRun = params.onApprovalRejectedInRun;
     this.#emitEvent = params.emitEvent;
@@ -1099,6 +1103,7 @@ export class SessionApprovalCoordinator {
     const requestedAtMs = Date.now();
     const requestedAt = new Date(requestedAtMs).toISOString();
     const expiresAt = new Date(requestedAtMs + effectiveTimeoutMs).toISOString();
+    const executionId = this.#getExecutionIdForRun?.(request.runId);
     const deliveryId = this.#getDeliveryIdForRun(request.runId);
     const actionLabel = sanitizeDisplayText(
       inspection?.action ?? request.toolName,
@@ -1119,6 +1124,7 @@ export class SessionApprovalCoordinator {
       approvalId,
       sessionId: this.#sessionId,
       projectId: this.#projectId,
+      ...(executionId !== undefined ? { executionId } : {}),
       runId: request.runId,
       ...(deliveryId !== undefined ? { deliveryId } : {}),
       toolCallId: request.toolCallId,
@@ -1148,6 +1154,7 @@ export class SessionApprovalCoordinator {
           projectId: this.#projectId,
           sessionId: this.#sessionId,
           approvalId,
+          ...(executionId !== undefined ? { executionId } : {}),
           runId: request.runId,
           ...(deliveryId !== undefined ? { deliveryId } : {}),
           toolCallId: request.toolCallId,
@@ -1239,6 +1246,7 @@ export class SessionApprovalCoordinator {
       projectId: this.#projectId,
       sessionId: this.#sessionId,
       approvalId: snapshot.approvalId,
+      ...(snapshot.executionId !== undefined ? { executionId: snapshot.executionId } : {}),
       runId: snapshot.runId,
       ...(snapshot.deliveryId !== undefined ? { deliveryId: snapshot.deliveryId } : {}),
       toolCallId: snapshot.toolCallId,

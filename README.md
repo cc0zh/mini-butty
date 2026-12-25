@@ -179,8 +179,8 @@ pnpm verify:live
 
 ## 范围与已知限制
 
-- 当前覆盖阶段 1.0 执行内核、阶段 2.x Execution Host 与阶段 3.1 `@mini-butty/runtime` 会话持久化运行时；**不包含** Gateway、秘书业务、持久消息队列、自动工具重放、SQLite/数据库、UI/TUI 或多 Agent 编排。
+- 当前覆盖阶段 1.0 执行内核、阶段 2.x Execution Host 与阶段 3.x `@mini-butty/runtime`（含持久化会话、受控文件/计算/联网工具、审批与 M3.4 轻量 Trace）；**不包含** Gateway、秘书业务、持久消息队列、自动工具重放、SQLite/数据库、UI/TUI 或多 Agent 编排。
 - 默认禁用全部 Pi 内置裸工具（无 shell、无读/写盘能力）；仅暴露调用方显式传入的 `customTools`。
 - 同一 `EngineSession` 实例不支持并行重入 `prompt()`（会显式报错），多请求并发应使用独立 `EngineSession` 实例。
 - 每次 `createEngineSession` 创建独立 `ModelRuntime` 与 `InMemoryCredentialStore` 以保证完全隔离；若未来需高并发低开销复用，可在后续阶段引入只读 `ModelRuntime` 共享策略。
-- 离线验证（`pnpm test`、`pnpm verify:e2e`）仅覆盖本地 HTTP SSE 协议闭环，不等价于真实 Magpie 网关线上联调结果；真实网关需显式配置 `MAGPIE_*` 并执行 `pnpm verify:live` 独立验证。
+- 离线验证（`pnpm test`、`pnpm verify:e2e`、`pnpm verify:soak`、`pnpm verify:runtime-soak`）仅覆盖本地 HTTP SSE 协议闭环与受控离线传输替身，不等价于真实 Magpie 网关线上联调结果；真实网关需显式配置 `MAGPIE_*` 并执行 `pnpm verify:live` 独立验证。

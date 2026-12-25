@@ -55,7 +55,13 @@ const RESULT_ALLOWED_KEYS = new Set([
   'provenance',
   'verification',
 ]);
-const PROVENANCE_ALLOWED_KEYS = new Set(['runId', 'deliveryId', 'toolCallId', 'recordedAt']);
+const PROVENANCE_ALLOWED_KEYS = new Set([
+  'executionId',
+  'runId',
+  'deliveryId',
+  'toolCallId',
+  'recordedAt',
+]);
 const VERIFICATION_ALLOWED_KEYS = new Set(['status']);
 
 const STRICT_ISO_TIMESTAMP_PATTERN =
@@ -502,6 +508,9 @@ export function validateAndScrubGoalCompleteClaim(
 export function cloneAndFreezeGoalResult(result: GoalResult): GoalResult {
   const claim = deepFreezeClaim(result.claim);
   const provenance = Object.freeze({
+    ...(result.provenance.executionId !== undefined
+      ? { executionId: result.provenance.executionId }
+      : {}),
     runId: result.provenance.runId,
     deliveryId: result.provenance.deliveryId,
     toolCallId: result.provenance.toolCallId,
@@ -550,12 +559,17 @@ export function buildGoalResult(params: {
   readonly goal: SessionGoal;
   readonly nextRevision: number;
   readonly claim: GoalResultClaim;
+  readonly executionId?: string;
   readonly runId: string;
   readonly deliveryId: string;
   readonly toolCallId: string;
   readonly recordedAt: string;
 }): GoalResult {
   const resultId = validateIdentifier('resultId', params.resultId);
+  const executionId =
+    params.executionId !== undefined
+      ? assertNonEmptyRunField(params.executionId, 'executionId')
+      : undefined;
   const runId = assertNonEmptyRunField(params.runId, 'runId');
   const deliveryId = assertNonEmptyRunField(params.deliveryId, 'deliveryId');
   const toolCallId = assertNonEmptyRunField(params.toolCallId, 'toolCallId');
@@ -577,6 +591,7 @@ export function buildGoalResult(params: {
     workspace: params.goal.workspace,
     claim: params.claim,
     provenance: {
+      ...(executionId !== undefined ? { executionId } : {}),
       runId,
       deliveryId,
       toolCallId,
@@ -733,6 +748,10 @@ export function validatePersistedGoalResultRecord(params: {
     `goalResult "${resultId}" provenance`,
     true
   );
+  const executionId =
+    value.provenance.executionId !== undefined
+      ? assertPersistedRunString(value.provenance.executionId, 'executionId', resultId)
+      : undefined;
   const runId = assertPersistedRunString(value.provenance.runId, 'runId', resultId);
   const deliveryId = assertPersistedRunString(value.provenance.deliveryId, 'deliveryId', resultId);
   const toolCallId = assertPersistedRunString(value.provenance.toolCallId, 'toolCallId', resultId);
@@ -785,6 +804,7 @@ export function validatePersistedGoalResultRecord(params: {
     workspace,
     claim,
     provenance: {
+      ...(executionId !== undefined ? { executionId } : {}),
       runId,
       deliveryId,
       toolCallId,

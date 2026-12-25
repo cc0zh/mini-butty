@@ -286,3 +286,8 @@ const host = await createExecutionHostSession({
   - HTTP 传输与固定 IP 连接使用显式声明的 `undici@8.12.4`。
   - 本工作环境离线 pnpm 缓存未包含 `@mozilla/readability`、`linkedom`、`turndown`（及 `@types/turndown`），因此本阶段 HTML 正文提取采用内建线性时间（O(N)）轻量简报提取器（`htmlBriefing.ts`，无脚本执行与回溯 ReDoS），完成标题提取、`<main>`/`<article>` 优先选取、脚本/样式/隐藏元素剔除、基础块级 Markdown 化与实体解码；不自造大型完整 DOM/Readability 解析器。如需切换至 Readability + linkedom + turndown，联网后可在 `packages/engine` 执行 `pnpm --filter @mini-butty/engine add @mozilla/readability linkedom turndown` 与 `-D @types/turndown`。
   - **模拟验证与真实联调边界**：`pnpm test` 中的 `webTools.test.ts` 与 `webToolsRuntime.test.ts` 使用真实 Pi SDK 1.10.0 + 本机回环 HTTP/SSE 模拟 Magpie 及 `@mini-butty/engine/testing` 的受控传输验证全链路契约，**不等价于真实公网与真实 Magpie 网关在生产环境中的服务端 `web_search` 实际计费、配额或上游兼容性联调结果**。
+
+### 13. M3.4 工具真实执行边界与轻量助手条目追踪
+
+- **工具请求 vs 真正进入执行**：`EngineEvent` `tool_call_start` 早于 Host 策略与审批门控触发，不能等同真实执行；Host 在 `tool_call_end` 与 `ObservedToolCall` 上直接附带来自门控本身的结构化字段 `enteredExecution`（仅当 `originalTool.execute` / `boundExecutor` 实际被调用时为 `true`）、`executionStage`（`'preparation' | 'pre_check' | 'policy' | 'approval' | 'binding_check' | 'execution'`）与 `reasonCode`（不从可被脱敏/截断的错误文案反推）。注意：`enteredExecution: true` 仅证明进入了工具执行体，不证明文件写盘成功等外部副作用，客观验收须由外部检查器核对。
+- **单次运行助手 `entryId` 关联与受控只读回查**：`EngineRunResult` 返回基于 `sessionManager.getLeafId()`（执行前）与 `sessionManager.getBranch()`（执行后，计入活动分支 `context_edit` 与可读文本规则）推导的 `assistantEntryIds`（0、1 或 N 条）及 `entryAssociation`（`'associated' | 'none' | 'unprovable'`）；`readSanitizedPersistedAssistantEntriesByIds` 提供只读按 `entryId` 校验与 Host 脱敏读取，显式区分 `visible`、`discarded_or_omitted`、`side_branch`、`not_visible_assistant` 与 `missing_in_transcript`。
