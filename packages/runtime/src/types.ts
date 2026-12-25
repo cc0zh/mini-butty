@@ -22,6 +22,29 @@ export type { AgentMessage };
 
 export type PersistedSessionStatus = 'idle' | 'in_flight' | 'interrupted';
 
+/**
+ * Read-only runtime lifecycle phase reported by live session queries:
+ * - `'unloaded'`: no live session instance is loaded (`isLoaded: false`; inspect `status`/`interruption` for persisted state)
+ * - `'opening'`: `createSession()` or `openSession()` is in flight (`isLoaded: false`)
+ * - `'idle'`: loaded and ready (`isLoaded: true`)
+ * - `'running'`: loaded and actively executing a prompt or manual compaction (`isLoaded: true`, `activeRun` set)
+ * - `'aborting'`: loaded and `abort()` is settling the active run (`isLoaded: true`, `activeRun` set)
+ * - `'interrupted'`: loaded and halted awaiting `resolveInterruption()` (`isLoaded: true`)
+ * - `'resolving'`: loaded and executing `resolveInterruption()` (`isLoaded: true`)
+ * - `'unloading'`: `unload()` / `unloadSession()` / `close()` is tearing down the instance (`isLoaded: false`)
+ * - `'unknown'`: defensive fallback when live state cannot be determined without a loaded instance
+ */
+export type RuntimeSessionPhase =
+  | 'unloaded'
+  | 'opening'
+  | 'idle'
+  | 'running'
+  | 'aborting'
+  | 'interrupted'
+  | 'resolving'
+  | 'unloading'
+  | 'unknown';
+
 export type InterruptionReason = 'unpaired_tool_call' | 'unsettled_run' | 'unknown_state';
 
 export type SessionBusyPolicy = 'queue' | 'reject';
@@ -81,6 +104,14 @@ export interface PersistedActiveRunInfo {
   readonly startedAt: string;
 }
 
+export interface RuntimeActiveRunInfo {
+  readonly runId: string;
+  readonly kind: 'prompt' | 'compact';
+  readonly startedAt: string;
+  /** Present only for message execution (`kind === 'prompt'`); omitted for manual compaction (`kind === 'compact'`). */
+  readonly deliveryId?: string;
+}
+
 export interface PersistedSessionRecord {
   readonly sessionId: string;
   readonly projectId: string;
@@ -112,11 +143,17 @@ export interface PersistedSessionSummary {
   readonly status: PersistedSessionStatus;
   readonly transcriptCreated: boolean;
   readonly isLoaded: boolean;
+  readonly phase: RuntimeSessionPhase;
+  readonly isBusy: boolean;
+  readonly queueLength: number;
+  readonly activeRun?: RuntimeActiveRunInfo;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly lastSettledAt?: string;
   readonly interruption?: PersistedInterruptionInfo;
 }
+
+export type RuntimeSessionSummary = PersistedSessionSummary;
 
 export interface RuntimeCredentialStore {
   get(credentialRef: string): string | undefined;
@@ -290,6 +327,7 @@ export interface SessionRuntime {
   openSession(options: OpenRuntimeSessionOptions): Promise<RuntimeSession>;
   listSessions(filter?: ListRuntimeSessionsFilter): Promise<readonly PersistedSessionSummary[]>;
   getSession(identity: RuntimeSessionLookup): Promise<PersistedSessionSummary | undefined>;
+  getSessionQueue(identity: RuntimeSessionLookup): Promise<readonly RuntimeQueuedDelivery[]>;
   reconcileSession(identity: RuntimeSessionLookup): Promise<PersistedSessionSummary>;
   readSessionHistory(
     identity: RuntimeSessionLookup & {

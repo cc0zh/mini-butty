@@ -9,6 +9,7 @@ import type {
   InterruptionResolutionStrategy,
   PersistedInterruptionInfo,
   QueueCancellationReason,
+  RuntimeActiveRunInfo,
   RuntimeSendResult,
   SessionBusyPolicy,
   SessionQueueConfig,
@@ -56,6 +57,7 @@ export interface ActiveRunHandle {
   readonly runId: string;
   readonly deliveryId?: string;
   readonly kind: 'prompt' | 'compact';
+  readonly startedAt: string;
   readonly hostInstance: ExecutionHostSession;
   readonly abortController: AbortController;
   /** Resolved as soon as host prompt/compact finishes (or pre-exec cancels), before index settlement write. */
@@ -121,6 +123,23 @@ export function resolveQueueConfig(
     );
   }
   return { busyPolicy, maxQueueSize };
+}
+
+export function extractActiveRunInfo(
+  state: SessionLifecycleState
+): RuntimeActiveRunInfo | undefined {
+  if (state.phase !== 'running' && state.phase !== 'aborting') {
+    return undefined;
+  }
+  const { active } = state;
+  return {
+    runId: active.runId,
+    kind: active.kind,
+    startedAt: active.startedAt,
+    ...(active.kind === 'prompt' && active.deliveryId !== undefined
+      ? { deliveryId: active.deliveryId }
+      : {}),
+  };
 }
 
 export function makeCancelledSendResult(

@@ -31,6 +31,7 @@ import { RuntimeError } from './errors.js';
 import {
   type ActiveRunHandle,
   createDeferredSignal,
+  extractActiveRunInfo,
   makeCancelledSendResult,
   type QueuedSendItem,
   type ResolvedQueueConfig,
@@ -41,6 +42,7 @@ import {
   buildIdleSessionRecord,
   buildInterruptedSessionRecord,
   buildInterruptionInfo,
+  type LiveSessionSummaryOverlay,
   mapEnginePersistenceError,
   refreshInterruptionFromTranscript,
   toSessionSummary,
@@ -268,6 +270,27 @@ export class RuntimeSessionImpl implements RuntimeSession {
     return this.#record.interruption;
   }
 
+  getLiveSnapshot(): {
+    readonly record: PersistedSessionRecord;
+    readonly overlay: LiveSessionSummaryOverlay;
+  } {
+    const phase = this.#phase();
+    const activeRun = extractActiveRunInfo(this.#state);
+    const interruption = this.getInterruption();
+    return {
+      record: this.#record,
+      overlay: {
+        status: this.status,
+        phase,
+        isLoaded: phase !== 'unloading' && phase !== 'unloaded',
+        isBusy: this.isBusy,
+        queueLength: this.#queue.length,
+        ...(activeRun !== undefined ? { activeRun } : {}),
+        ...(interruption !== undefined ? { interruption } : {}),
+      },
+    };
+  }
+
   getContextUsage(): EngineContextUsage {
     return this.#hostSession.getContextUsage();
   }
@@ -361,6 +384,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
       runId,
       ...(deliveryId !== undefined ? { deliveryId } : {}),
       kind,
+      startedAt: new Date().toISOString(),
       hostInstance: this.#hostSession,
       abortController,
       hostFinished: createDeferredSignal<void>(),
@@ -404,7 +428,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
           activeRun: {
             runId: active.runId,
             kind: active.kind,
-            startedAt: new Date().toISOString(),
+            startedAt: active.startedAt,
           },
           updatedAt: new Date().toISOString(),
         }));
@@ -1094,7 +1118,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
       this.#hostSession = candidateHost;
       this.#state = { phase: 'idle' };
 
-      return toSessionSummary(updated, true);
+      return toSessionSummary(updated, this.getLiveSnapshot().overlay);
     } catch (error) {
       if (isOwned()) {
         const nextInfo = refreshInterruptionFromTranscript({

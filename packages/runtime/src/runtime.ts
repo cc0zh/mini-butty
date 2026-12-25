@@ -8,11 +8,12 @@ import {
 import { RuntimeError } from './errors.js';
 import { resolveQueueConfig } from './lifecycle.js';
 import {
+  buildOpeningSessionSummary,
   mapEnginePersistenceError,
   reconcileSessionRecord,
   toSessionSummary,
 } from './reconcile.js';
-import { SessionRegistry } from './registry.js';
+import { type RegistrySlot, SessionRegistry } from './registry.js';
 import { createHostForRuntime, RuntimeSessionImpl } from './sessionInstance.js';
 import {
   acquireDataDirLock,
@@ -36,6 +37,7 @@ import type {
   PersistedSessionRecord,
   PersistedSessionSummary,
   RuntimeCloseResult,
+  RuntimeQueuedDelivery,
   RuntimeSession,
   RuntimeSessionLookup,
   SessionRuntime,
@@ -84,6 +86,87 @@ export async function createSessionRuntime(
     if (slot.kind === 'opening' || slot.kind === 'unloading') {
       await slot.promise.catch(() => undefined);
     }
+  }
+
+  function summarizeActiveSlot(
+    sessionId: string,
+    slot: RegistrySlot,
+    snapshotRecord?: PersistedSessionRecord
+  ): PersistedSessionSummary | undefined {
+    if (slot.kind === 'loaded') {
+      const live = slot.instance.getLiveSnapshot();
+      return toSessionSummary(live.record, live.overlay);
+    }
+    if (slot.kind === 'unloading') {
+      if (slot.instance) {
+        const live = slot.instance.getLiveSnapshot();
+        return toSessionSummary(live.record, {
+          ...live.overlay,
+          phase: 'unloading',
+          isLoaded: false,
+          isBusy: false,
+          queueLength: 0,
+        });
+      }
+      if (!snapshotRecord) {
+        return undefined;
+      }
+      return toSessionSummary(snapshotRecord, {
+        phase: 'unloading',
+        isLoaded: false,
+        isBusy: false,
+        queueLength: 0,
+      });
+    }
+    if (snapshotRecord) {
+      return toSessionSummary(snapshotRecord, {
+        phase: 'opening',
+        isLoaded: false,
+        isBusy: false,
+        queueLength: 0,
+      });
+    }
+    return buildOpeningSessionSummary({
+      sessionId,
+      projectId: slot.projectId,
+      workspace: slot.workspace,
+      startedAt: slot.startedAt,
+    });
+  }
+
+  async function resolveQuerySummary(
+    sessionId: string
+  ): Promise<PersistedSessionSummary | undefined> {
+    const initialSlot = registry.getSlot(sessionId);
+    if (initialSlot) {
+      return summarizeActiveSlot(
+        sessionId,
+        initialSlot,
+        indexStore.getSnapshot().sessions[sessionId]
+      );
+    }
+
+    const existing = indexStore.getSnapshot().sessions[sessionId];
+    if (!existing) {
+      return undefined;
+    }
+
+    const reconciled = await reconcileSessionRecord({
+      dataDir,
+      indexStore,
+      sessionId,
+      isLoaded: false,
+    });
+
+    // Re-check live registry after async reconciliation so a concurrent open/create
+    // in a newer epoch is never spliced with or shadowed by an unloaded snapshot.
+    const currentSlot = registry.getSlot(sessionId);
+    if (currentSlot) {
+      const latestRecord = indexStore.getSnapshot().sessions[sessionId] ?? reconciled;
+      return summarizeActiveSlot(sessionId, currentSlot, latestRecord);
+    }
+
+    return toSessionSummary(reconciled, false);
   }
 
   return {
@@ -342,7 +425,7 @@ export async function createSessionRuntime(
         filter?.workspace !== undefined ? validateWorkspace(filter.workspace) : undefined;
 
       const snapshot = indexStore.getSnapshot();
-      const summaries: PersistedSessionSummary[] = [];
+      const candidateIds = new Set<string>();
       for (const rec of Object.values(snapshot.sessions)) {
         if (filterProjectId !== undefined && rec.projectId !== filterProjectId) {
           continue;
@@ -350,15 +433,31 @@ export async function createSessionRuntime(
         if (filterWorkspace !== undefined && !workspacesEqual(rec.workspace, filterWorkspace)) {
           continue;
         }
-        await waitForSlotIdleIfInTransition(rec.sessionId);
-        const isLoaded = registry.isLoaded(rec.sessionId);
-        const current = await reconcileSessionRecord({
-          dataDir,
-          indexStore,
-          sessionId: rec.sessionId,
-          isLoaded,
-        });
-        summaries.push(toSessionSummary(current, isLoaded));
+        candidateIds.add(rec.sessionId);
+      }
+      for (const opening of registry.listOpeningEntries()) {
+        if (filterProjectId !== undefined && opening.projectId !== filterProjectId) {
+          continue;
+        }
+        if (filterWorkspace !== undefined && !workspacesEqual(opening.workspace, filterWorkspace)) {
+          continue;
+        }
+        candidateIds.add(opening.sessionId);
+      }
+
+      const summaries: PersistedSessionSummary[] = [];
+      for (const sessionId of candidateIds) {
+        const summary = await resolveQuerySummary(sessionId);
+        if (!summary) {
+          continue;
+        }
+        if (filterProjectId !== undefined && summary.projectId !== filterProjectId) {
+          continue;
+        }
+        if (filterWorkspace !== undefined && !workspacesEqual(summary.workspace, filterWorkspace)) {
+          continue;
+        }
+        summaries.push(summary);
       }
       return summaries.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     },
@@ -370,7 +469,11 @@ export async function createSessionRuntime(
       const workspace =
         identity.workspace !== undefined ? validateWorkspace(identity.workspace) : undefined;
 
-      await waitForSlotIdleIfInTransition(sessionId);
+      const slot = registry.getSlot(sessionId);
+      if (slot) {
+        registry.verifySlotOwnership(slot, sessionId, projectId, workspace);
+        return summarizeActiveSlot(sessionId, slot, indexStore.getSnapshot().sessions[sessionId]);
+      }
 
       const snapshot = indexStore.getSnapshot();
       const existing = snapshot.sessions[sessionId];
@@ -379,14 +482,33 @@ export async function createSessionRuntime(
       }
       verifySessionOwnership(existing, projectId, workspace);
 
-      const isLoaded = registry.isLoaded(sessionId);
-      const reconciled = await reconcileSessionRecord({
-        dataDir,
-        indexStore,
-        sessionId,
-        isLoaded,
-      });
-      return toSessionSummary(reconciled, isLoaded);
+      return resolveQuerySummary(sessionId);
+    },
+
+    async getSessionQueue(
+      identity: RuntimeSessionLookup
+    ): Promise<readonly RuntimeQueuedDelivery[]> {
+      assertOpen();
+      const projectId = validateIdentifier('projectId', identity.projectId);
+      const sessionId = validateIdentifier('sessionId', identity.sessionId);
+      const workspace =
+        identity.workspace !== undefined ? validateWorkspace(identity.workspace) : undefined;
+
+      const slot = registry.getSlot(sessionId);
+      if (slot) {
+        registry.verifySlotOwnership(slot, sessionId, projectId, workspace);
+        if (slot.kind === 'loaded') {
+          return slot.instance.getQueueSnapshot();
+        }
+        return Object.freeze([]);
+      }
+
+      const existing = indexStore.getSnapshot().sessions[sessionId];
+      if (!existing) {
+        throw new RuntimeError('SESSION_NOT_FOUND', `Session "${sessionId}" was not found.`);
+      }
+      verifySessionOwnership(existing, projectId, workspace);
+      return Object.freeze([]);
     },
 
     async reconcileSession(identity: RuntimeSessionLookup): Promise<PersistedSessionSummary> {
@@ -405,14 +527,11 @@ export async function createSessionRuntime(
       }
       verifySessionOwnership(existing, projectId, workspace);
 
-      const isLoaded = registry.isLoaded(sessionId);
-      const reconciled = await reconcileSessionRecord({
-        dataDir,
-        indexStore,
-        sessionId,
-        isLoaded,
-      });
-      return toSessionSummary(reconciled, isLoaded);
+      const summary = await resolveQuerySummary(sessionId);
+      if (!summary) {
+        throw new RuntimeError('SESSION_NOT_FOUND', `Session "${sessionId}" was not found.`);
+      }
+      return summary;
     },
 
     async readSessionHistory(identity): Promise<readonly AgentMessage[]> {

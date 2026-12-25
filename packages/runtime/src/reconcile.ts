@@ -6,7 +6,10 @@ import type {
   InterruptionReason,
   PersistedInterruptionInfo,
   PersistedSessionRecord,
+  PersistedSessionStatus,
   PersistedSessionSummary,
+  RuntimeActiveRunInfo,
+  RuntimeSessionPhase,
 } from './types.js';
 
 const DEFAULT_INTERRUPTION_WARNING =
@@ -52,21 +55,98 @@ export function buildInterruptionInfo(params: {
   };
 }
 
-export function toSessionSummary(
+export interface LiveSessionSummaryOverlay {
+  readonly status?: PersistedSessionStatus;
+  readonly phase: RuntimeSessionPhase;
+  readonly isLoaded: boolean;
+  readonly isBusy: boolean;
+  readonly queueLength: number;
+  readonly activeRun?: RuntimeActiveRunInfo;
+  readonly interruption?: PersistedInterruptionInfo;
+}
+
+function derivePhaseWithoutLiveOverlay(
   record: PersistedSessionRecord,
   isLoaded: boolean
+): RuntimeSessionPhase {
+  if (!isLoaded) {
+    return record.status === 'idle' || record.status === 'interrupted' ? 'unloaded' : 'unknown';
+  }
+  switch (record.status) {
+    case 'idle':
+      return 'idle';
+    case 'in_flight':
+      return 'running';
+    case 'interrupted':
+      return 'interrupted';
+    default:
+      return 'unknown';
+  }
+}
+
+export function buildOpeningSessionSummary(params: {
+  readonly sessionId: string;
+  readonly projectId: string;
+  readonly workspace: string;
+  readonly startedAt: string;
+}): PersistedSessionSummary {
+  return {
+    sessionId: params.sessionId,
+    projectId: params.projectId,
+    workspace: params.workspace,
+    status: 'idle',
+    transcriptCreated: false,
+    isLoaded: false,
+    phase: 'opening',
+    isBusy: false,
+    queueLength: 0,
+    createdAt: params.startedAt,
+    updatedAt: params.startedAt,
+  };
+}
+
+export function toSessionSummary(
+  record: PersistedSessionRecord,
+  isLoadedOrOverlay: boolean | LiveSessionSummaryOverlay
 ): PersistedSessionSummary {
+  const overlay: LiveSessionSummaryOverlay =
+    typeof isLoadedOrOverlay === 'boolean'
+      ? {
+          isLoaded: isLoadedOrOverlay,
+          phase: derivePhaseWithoutLiveOverlay(record, isLoadedOrOverlay),
+          isBusy: false,
+          queueLength: 0,
+        }
+      : isLoadedOrOverlay;
+
+  const status = overlay.status ?? record.status;
+  const interruption = overlay.interruption ?? record.interruption;
+  const activeRun = overlay.activeRun
+    ? {
+        runId: overlay.activeRun.runId,
+        kind: overlay.activeRun.kind,
+        startedAt: overlay.activeRun.startedAt,
+        ...(overlay.activeRun.kind === 'prompt' && overlay.activeRun.deliveryId !== undefined
+          ? { deliveryId: overlay.activeRun.deliveryId }
+          : {}),
+      }
+    : undefined;
+
   return {
     sessionId: record.sessionId,
     projectId: record.projectId,
     workspace: record.workspace,
-    status: record.status,
+    status,
     transcriptCreated: record.transcriptCreated,
-    isLoaded,
+    isLoaded: overlay.isLoaded,
+    phase: overlay.phase,
+    isBusy: overlay.isBusy,
+    queueLength: overlay.queueLength,
+    ...(activeRun !== undefined ? { activeRun } : {}),
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
     ...(record.lastSettledAt !== undefined ? { lastSettledAt: record.lastSettledAt } : {}),
-    ...(record.interruption !== undefined ? { interruption: record.interruption } : {}),
+    ...(interruption !== undefined ? { interruption: structuredClone(interruption) } : {}),
   };
 }
 

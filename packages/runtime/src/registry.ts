@@ -9,6 +9,7 @@ export type RegistrySlot =
       readonly token: symbol;
       readonly projectId: string;
       readonly workspace: string;
+      readonly startedAt: string;
       readonly promise: Promise<RuntimeSessionImpl>;
     }
   | {
@@ -21,6 +22,7 @@ export type RegistrySlot =
       readonly token: symbol;
       readonly projectId: string;
       readonly workspace: string;
+      readonly instance?: RuntimeSessionImpl;
       readonly promise: Promise<HostDisposeResult>;
     };
 
@@ -71,8 +73,40 @@ export class SessionRegistry {
     }
 
     const token = Symbol(sessionId);
-    this.#slots.set(sessionId, { kind: 'opening', token, projectId, workspace, promise });
+    this.#slots.set(sessionId, {
+      kind: 'opening',
+      token,
+      projectId,
+      workspace,
+      startedAt: new Date().toISOString(),
+      promise,
+    });
     return token;
+  }
+
+  listOpeningEntries(): ReadonlyArray<{
+    readonly sessionId: string;
+    readonly projectId: string;
+    readonly workspace: string;
+    readonly startedAt: string;
+  }> {
+    const out: Array<{
+      readonly sessionId: string;
+      readonly projectId: string;
+      readonly workspace: string;
+      readonly startedAt: string;
+    }> = [];
+    for (const [sessionId, slot] of this.#slots.entries()) {
+      if (slot.kind === 'opening') {
+        out.push({
+          sessionId,
+          projectId: slot.projectId,
+          workspace: slot.workspace,
+          startedAt: slot.startedAt,
+        });
+      }
+    }
+    return out;
   }
 
   /**
@@ -115,8 +149,18 @@ export class SessionRegistry {
     if (current && current.token === token) {
       const identity =
         current.kind === 'loaded'
-          ? { projectId: current.instance.projectId, workspace: current.instance.workspace }
-          : { projectId: current.projectId, workspace: current.workspace };
+          ? {
+              projectId: current.instance.projectId,
+              workspace: current.instance.workspace,
+              instance: current.instance,
+            }
+          : {
+              projectId: current.projectId,
+              workspace: current.workspace,
+              ...(current.kind === 'unloading' && current.instance !== undefined
+                ? { instance: current.instance }
+                : {}),
+            };
       this.#slots.set(sessionId, { kind: 'unloading', token, ...identity, promise });
     }
   }
