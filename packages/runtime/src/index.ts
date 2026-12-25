@@ -4,6 +4,7 @@ export {
   createInMemoryCredentialStore,
 } from './credentials.js';
 export { RuntimeError, type RuntimeErrorCode } from './errors.js';
+export { GOAL_DECLARATION_TOOL_NAMES } from './goalTools.js';
 export { createSessionRuntime } from './runtime.js';
 export type {
   AgentMessage,
@@ -11,6 +12,9 @@ export type {
   CreateSessionGoalOptions,
   CreateSessionRuntimeOptions,
   GetSessionGoalOptions,
+  GoalDeclarationToolName,
+  GoalSettlementRejectionReason,
+  GoalSettlementStatus,
   InterruptionReason,
   InterruptionResolutionStrategy,
   ListRuntimeSessionsFilter,
@@ -38,6 +42,7 @@ export type {
   RuntimeEventListener,
   RuntimeEventType,
   RuntimeExecutionDetailEventType,
+  RuntimeGoalSettlement,
   RuntimeGoalsFile,
   RuntimeHostSessionOptions,
   RuntimeIndexFile,

@@ -16,6 +16,7 @@ import {
   type HostRedactionOptions,
   type HostToolInput,
   type HostToolPolicy,
+  type HostToolRegistration,
   resolveInterruptedTranscript,
   type TransientContextInput,
   type TransientContextItem,
@@ -41,6 +42,16 @@ import {
   type RuntimeEventPayload,
   sanitizeRuntimeErrorCode,
 } from './events.js';
+import type { SettleSessionGoalOptions } from './goals.js';
+import {
+  type BuiltInGoalDeclarationRecord,
+  buildGoalDeclarationRulesContent,
+  createGoalDeclarationTools,
+  freezeGoalSettlement,
+  GOAL_DECLARATION_TOOL_NAMES,
+  type GoalDeclarationSink,
+  GoalRunDeclarationTracker,
+} from './goalTools.js';
 import {
   type ActiveRunHandle,
   createDeferredSignal,
@@ -67,6 +78,7 @@ import {
   toRelativeDataPath,
 } from './storage.js';
 import type {
+  GoalDeclarationToolName,
   InterruptionReason,
   PersistedInterruptionInfo,
   PersistedSessionRecord,
@@ -77,6 +89,7 @@ import type {
   RuntimeAbortResult,
   RuntimeDeliveryReceipt,
   RuntimeDeliveryStatus,
+  RuntimeGoalSettlement,
   RuntimeHostSessionOptions,
   RuntimeQueuedDelivery,
   RuntimeSendOptions,
@@ -153,22 +166,84 @@ function buildCombinedSecretValues(
   };
 }
 
+function getHostToolInputName(entry: HostToolInput): string | undefined {
+  if (typeof entry !== 'object' || entry === null) {
+    return undefined;
+  }
+  if ('tool' in entry && typeof entry.tool === 'object' && entry.tool !== null) {
+    return typeof entry.tool.name === 'string' ? entry.tool.name : undefined;
+  }
+  return 'name' in entry && typeof entry.name === 'string' ? entry.name : undefined;
+}
+
+async function disposeUserToolHooks(tools: readonly HostToolInput[]): Promise<void> {
+  for (let i = tools.length - 1; i >= 0; i -= 1) {
+    const raw = tools[i];
+    if (
+      raw &&
+      typeof raw === 'object' &&
+      'tool' in raw &&
+      typeof (raw as HostToolRegistration).dispose === 'function'
+    ) {
+      try {
+        await (raw as HostToolRegistration).dispose?.();
+      } catch {
+        // Best-effort cleanup when rejecting colliding config.
+      }
+    }
+  }
+}
+
 export async function createHostForRuntime(params: {
   readonly sessionId: string;
   readonly options: RuntimeHostSessionOptions;
   readonly persistence: EngineSessionPersistenceConfig;
   readonly goalTools?: ReadonlySet<string>;
   readonly goalToolGuard?: GoalToolAuthorizationGuard;
+  readonly enabledDeclarationTools?: ReadonlySet<GoalDeclarationToolName>;
+  readonly goalDeclarationSink?: GoalDeclarationSink;
 }): Promise<ExecutionHostSession> {
-  const { sessionId, options, persistence, goalTools, goalToolGuard } = params;
-  const resolvedTools: readonly HostToolInput[] =
+  const {
+    sessionId,
+    options,
+    persistence,
+    goalTools,
+    goalToolGuard,
+    enabledDeclarationTools,
+    goalDeclarationSink,
+  } = params;
+  const userTools: readonly HostToolInput[] =
     typeof options.tools === 'function'
       ? options.tools({
           ...(options.credentials !== undefined ? { credentials: options.credentials } : {}),
         })
       : (options.tools ?? []);
 
+  if (enabledDeclarationTools && enabledDeclarationTools.size > 0) {
+    for (const entry of userTools) {
+      const name = getHostToolInputName(entry);
+      if (name !== undefined && enabledDeclarationTools.has(name as GoalDeclarationToolName)) {
+        await disposeUserToolHooks(userTools);
+        throw new RuntimeError(
+          'INVALID_CONFIG',
+          `Custom tool "${name}" conflicts with enabled built-in goal declaration tool "${name}".`
+        );
+      }
+    }
+  }
+
   const combinedSecretValues = buildCombinedSecretValues(options);
+  const builtInDeclarationTools: readonly HostToolInput[] =
+    enabledDeclarationTools && enabledDeclarationTools.size > 0
+      ? createGoalDeclarationTools({
+          enabledTools: enabledDeclarationTools,
+          sink: goalDeclarationSink ?? {},
+          ...(combinedSecretValues !== undefined ? { getSecretValues: combinedSecretValues } : {}),
+        })
+      : [];
+  const resolvedTools: readonly HostToolInput[] =
+    builtInDeclarationTools.length > 0 ? [...userTools, ...builtInDeclarationTools] : userTools;
+
   const redaction: HostRedactionOptions | undefined =
     options.redaction !== undefined || combinedSecretValues !== undefined
       ? {
@@ -178,41 +253,53 @@ export async function createHostForRuntime(params: {
       : undefined;
 
   const userPolicy = options.policy;
+  const hasEnabledDeclarations =
+    enabledDeclarationTools !== undefined && enabledDeclarationTools.size > 0;
+  const effectiveAllowedTools: readonly string[] | undefined = hasEnabledDeclarations
+    ? [...new Set([...(userPolicy?.allowedTools ?? []), ...enabledDeclarationTools])]
+    : userPolicy?.allowedTools;
+
   const effectivePolicy: HostToolPolicy | undefined =
-    userPolicy !== undefined && goalTools && goalTools.size > 0
+    userPolicy !== undefined || hasEnabledDeclarations
       ? {
-          ...userPolicy,
-          authorize: (ctx) => {
-            const isGoalTool = goalTools.has(ctx.toolName);
-            if (
-              isGoalTool &&
-              goalToolGuard?.isToolValidForRun?.(ctx.toolName, ctx.runId) !== true
-            ) {
-              return { allowed: false, code: 'GOAL_INACTIVE' };
-            }
-            const userAuthorize = userPolicy.authorize;
-            if (!userAuthorize) {
-              return { allowed: true };
-            }
-            const rawDecision = userAuthorize(ctx);
-            if (isPromiseLike(rawDecision)) {
-              return Promise.resolve(rawDecision).then((decision) => {
-                if (
-                  isGoalTool &&
-                  typeof decision === 'object' &&
-                  decision !== null &&
-                  decision.allowed === true &&
-                  goalToolGuard?.isToolValidForRun?.(ctx.toolName, ctx.runId) !== true
-                ) {
-                  return { allowed: false, code: 'GOAL_INACTIVE' };
-                }
-                return decision;
-              });
-            }
-            return rawDecision;
-          },
+          ...(effectiveAllowedTools !== undefined ? { allowedTools: effectiveAllowedTools } : {}),
+          ...(goalTools && goalTools.size > 0
+            ? {
+                authorize: (ctx) => {
+                  const isGoalTool = goalTools.has(ctx.toolName);
+                  if (
+                    isGoalTool &&
+                    goalToolGuard?.isToolValidForRun?.(ctx.toolName, ctx.runId) !== true
+                  ) {
+                    return { allowed: false, code: 'GOAL_INACTIVE' };
+                  }
+                  const userAuthorize = userPolicy?.authorize;
+                  if (!userAuthorize) {
+                    return { allowed: true };
+                  }
+                  const rawDecision = userAuthorize(ctx);
+                  if (isPromiseLike(rawDecision)) {
+                    return Promise.resolve(rawDecision).then((decision) => {
+                      if (
+                        isGoalTool &&
+                        typeof decision === 'object' &&
+                        decision !== null &&
+                        decision.allowed === true &&
+                        goalToolGuard?.isToolValidForRun?.(ctx.toolName, ctx.runId) !== true
+                      ) {
+                        return { allowed: false, code: 'GOAL_INACTIVE' };
+                      }
+                      return decision;
+                    });
+                  }
+                  return rawDecision;
+                },
+              }
+            : userPolicy?.authorize !== undefined
+              ? { authorize: userPolicy.authorize }
+              : {}),
         }
-      : userPolicy;
+      : undefined;
 
   try {
     const host = await createExecutionHostSession({
@@ -261,7 +348,10 @@ export class RuntimeSessionImpl implements RuntimeSession {
   readonly #onUnloaded: () => void;
   readonly #goalTools: ReadonlySet<string>;
   readonly #goalToolGuard: GoalToolAuthorizationGuard;
+  readonly #enabledDeclarationTools: ReadonlySet<GoalDeclarationToolName>;
+  readonly #goalDeclarationSink: GoalDeclarationSink;
   readonly #getActiveGoal: () => SessionGoal | undefined;
+  readonly #settleGoal: (options: SettleSessionGoalOptions) => Promise<RuntimeGoalSettlement>;
 
   #hostSession: ExecutionHostSession;
   #record: PersistedSessionRecord;
@@ -280,7 +370,10 @@ export class RuntimeSessionImpl implements RuntimeSession {
     readonly queueConfig: ResolvedQueueConfig;
     readonly goalTools: ReadonlySet<string>;
     readonly goalToolGuard: GoalToolAuthorizationGuard;
+    readonly enabledDeclarationTools: ReadonlySet<GoalDeclarationToolName>;
+    readonly goalDeclarationSink: GoalDeclarationSink;
     readonly getActiveGoal: () => SessionGoal | undefined;
+    readonly settleGoal: (options: SettleSessionGoalOptions) => Promise<RuntimeGoalSettlement>;
     readonly isRuntimeClosed: () => boolean;
     readonly emitEvent: (payload: RuntimeEventPayload) => void;
     readonly hasDetailSubscribers: () => boolean;
@@ -298,7 +391,10 @@ export class RuntimeSessionImpl implements RuntimeSession {
     this.#queueConfig = params.queueConfig;
     this.#goalTools = params.goalTools;
     this.#goalToolGuard = params.goalToolGuard;
+    this.#enabledDeclarationTools = params.enabledDeclarationTools;
+    this.#goalDeclarationSink = params.goalDeclarationSink;
     this.#getActiveGoal = params.getActiveGoal;
+    this.#settleGoal = params.settleGoal;
     this.#isRuntimeClosed = params.isRuntimeClosed;
     this.#emitEvent = params.emitEvent;
     this.#hasDetailSubscribers = params.hasDetailSubscribers;
@@ -308,6 +404,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
 
     this.#goalToolGuard.isToolValidForRun = (toolName, runId) =>
       this.#isGoalToolValidForRun(toolName, runId);
+    this.#goalDeclarationSink.onDeclare = (record) => this.#recordBuiltInDeclaration(record);
 
     this.#state =
       params.initialRecord.status === 'interrupted'
@@ -501,6 +598,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
       readonly interrupted: boolean;
       readonly compacted?: boolean;
       readonly errorCode?: RuntimeErrorCode;
+      readonly goalSettlement?: RuntimeGoalSettlement;
     }
   ): void {
     if (active.kind === 'prompt') {
@@ -517,6 +615,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
           sessionStatus: fields.sessionStatus,
           interrupted: fields.interrupted,
           ...(fields.errorCode !== undefined ? { errorCode: fields.errorCode } : {}),
+          ...(fields.goalSettlement !== undefined ? { goalSettlement: fields.goalSettlement } : {}),
         })
       );
       return;
@@ -700,6 +799,28 @@ export class RuntimeSessionImpl implements RuntimeSession {
     );
   }
 
+  #recordBuiltInDeclaration(record: BuiltInGoalDeclarationRecord): boolean {
+    const state = this.#state;
+    if (state.phase !== 'running') {
+      return false;
+    }
+    const { active } = state;
+    if (
+      active.kind !== 'prompt' ||
+      active.executionStage !== 'in_host' ||
+      !active.goalBound ||
+      active.boundGoal === undefined ||
+      active.goalInvalidated ||
+      active.goalTracker === undefined
+    ) {
+      return false;
+    }
+    if (!this.#isGoalToolValidForRun(record.toolName, active.runId)) {
+      return false;
+    }
+    return active.goalTracker.recordBuiltInExecution(record);
+  }
+
   #syncHostGoalToolsVisibility(host: ExecutionHostSession, visible: boolean): void {
     for (const toolName of this.#goalTools) {
       host.setToolVisibility(toolName, visible);
@@ -779,6 +900,10 @@ export class RuntimeSessionImpl implements RuntimeSession {
     readonly callerSignalAborted?: () => boolean;
     readonly prepareBeforeHost?: () => TPrepared;
     readonly runOnHost: (prepared: TPrepared) => Promise<TResult>;
+    readonly settleGoalAfterIndex?: (result: TResult) => Promise<RuntimeGoalSettlement | undefined>;
+    readonly finalizeNonCommittedGoal?: (
+      result: TResult | undefined
+    ) => RuntimeGoalSettlement | undefined;
     readonly onPreExecCancelled: (reason: QueueCancellationReason) => TResult;
     readonly onDeliverySettled?: (
       outcome:
@@ -992,24 +1117,29 @@ export class RuntimeSessionImpl implements RuntimeSession {
       if (!hasHostError && result?.settled) {
         try {
           await this.#mutateRecord((current) => buildIdleSessionRecord(current, transcriptCreated));
+          const goalSettlement = await params.settleGoalAfterIndex?.(result);
           const phaseNow = this.#phase();
           if (phaseNow === 'running' || phaseNow === 'aborting') {
             this.#state = { phase: 'idle' };
             this.syncIdleGoalToolVisibility();
           }
-          onDeliverySettled?.({ kind: 'resolved', status: result.outcome, result });
+          const finalResult =
+            goalSettlement !== undefined ? ({ ...result, goalSettlement } as TResult) : result;
+          onDeliverySettled?.({ kind: 'resolved', status: result.outcome, result: finalResult });
           this.#emitRunSettled(active, {
             outcome: result.outcome,
             settled: true,
             sessionStatus: 'idle',
             interrupted: false,
             ...compactedField,
+            ...(goalSettlement !== undefined ? { goalSettlement } : {}),
           });
-          return result;
+          return finalResult;
         } catch (settlementWriteError) {
           // Post-execution settlement failed while disk remains in_flight -> force blocking interrupted state.
           const info = this.#enterInterruptedInMemory(active.runId, 'unknown_state');
           this.#record = buildInterruptedSessionRecord(this.#record, transcriptCreated, info);
+          const goalSettlement = params.finalizeNonCommittedGoal?.(result);
           onDeliverySettled?.({ kind: 'rejected', error: settlementWriteError });
           this.#emitRunSettled(active, {
             outcome: 'failed',
@@ -1018,6 +1148,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
             interrupted: true,
             ...compactedField,
             errorCode: sanitizeRuntimeErrorCode(settlementWriteError) ?? 'WRITE_FAILED',
+            ...(goalSettlement !== undefined ? { goalSettlement } : {}),
           });
           this.#emitSessionInterrupted('unknown_state', active.runId, deliveryId);
           throw settlementWriteError;
@@ -1031,10 +1162,20 @@ export class RuntimeSessionImpl implements RuntimeSession {
         buildInterruptedSessionRecord(current, transcriptCreated, info)
       ).catch(() => undefined);
 
+      const nonCommittedGoal = params.finalizeNonCommittedGoal?.(hasHostError ? undefined : result);
+      const finalUnsettledResult =
+        !hasHostError && result && nonCommittedGoal !== undefined
+          ? ({ ...result, goalSettlement: nonCommittedGoal } as TResult)
+          : result;
+
       if (hasHostError) {
         onDeliverySettled?.({ kind: 'rejected', error: hostError });
-      } else if (result) {
-        onDeliverySettled?.({ kind: 'resolved', status: result.outcome, result });
+      } else if (finalUnsettledResult) {
+        onDeliverySettled?.({
+          kind: 'resolved',
+          status: finalUnsettledResult.outcome,
+          result: finalUnsettledResult,
+        });
       }
       this.#emitRunSettled(active, {
         outcome: 'failed',
@@ -1043,13 +1184,14 @@ export class RuntimeSessionImpl implements RuntimeSession {
         interrupted: true,
         ...compactedField,
         ...(hostErrorCode !== undefined ? { errorCode: hostErrorCode } : {}),
+        ...(nonCommittedGoal !== undefined ? { goalSettlement: nonCommittedGoal } : {}),
       });
       this.#emitSessionInterrupted(interruptReason, active.runId, deliveryId);
 
       if (hasHostError) {
         throw hostError;
       }
-      return result as TResult;
+      return finalUnsettledResult as TResult;
     } finally {
       cleanupSignal();
       if (active.executionStage === 'in_host') {
@@ -1153,6 +1295,10 @@ export class RuntimeSessionImpl implements RuntimeSession {
           active.boundGoal = boundGoal;
           active.goalInvalidated = false;
           active.goalBound = true;
+          active.goalTracker = new GoalRunDeclarationTracker({
+            boundGoal,
+            enabledDeclarationToolsCount: this.#enabledDeclarationTools.size,
+          });
 
           this.#syncHostGoalToolsVisibility(
             active.hostInstance,
@@ -1162,10 +1308,21 @@ export class RuntimeSessionImpl implements RuntimeSession {
           if (boundGoal === undefined) {
             return item.transientContext;
           }
-          const goalContextItem = buildGoalTransientContextItem(boundGoal);
-          return item.transientContext !== undefined
-            ? [goalContextItem, ...item.transientContext]
-            : goalContextItem;
+          const contextItems: TransientContextItem[] = [buildGoalTransientContextItem(boundGoal)];
+          const usableDeclarationTools = GOAL_DECLARATION_TOOL_NAMES.filter(
+            (name) =>
+              this.#enabledDeclarationTools.has(name) && this.#instanceGrantedTools.has(name)
+          );
+          if (usableDeclarationTools.length > 0) {
+            contextItems.push({
+              label: 'goal-declaration-rules',
+              content: buildGoalDeclarationRulesContent(usableDeclarationTools),
+            });
+          }
+          if (item.transientContext !== undefined) {
+            contextItems.push(...item.transientContext);
+          }
+          return contextItems;
         },
         runOnHost: (transientContext) =>
           active.hostInstance.prompt(item.input, {
@@ -1174,6 +1331,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
             ...(transientContext !== undefined ? { transientContext } : {}),
             onEvent: (event: EngineEvent) => {
               if (!item.settled && this.#canDeliverEventsFor(active)) {
+                active.goalTracker?.onEngineEvent(event);
                 this.#emitHostDetailEvent(active, event);
                 if (observer) {
                   return observer(event);
@@ -1181,6 +1339,71 @@ export class RuntimeSessionImpl implements RuntimeSession {
               }
               return undefined;
             },
+          }),
+        settleGoalAfterIndex: async (runResult) => {
+          const tracker = active.goalTracker;
+          if (!tracker?.shouldEmitGoalSettlement) {
+            return undefined;
+          }
+          const decision = tracker.evaluateForSettlement({
+            outcome: runResult.outcome,
+            settled: runResult.settled,
+            aborted: active.abortController.signal.aborted,
+          });
+          if (decision.action === 'none') {
+            return freezeGoalSettlement({ status: 'no_proposal' });
+          }
+          const bound = tracker.boundGoal;
+          if (decision.action === 'reject') {
+            return freezeGoalSettlement({
+              status: 'rejected',
+              reason: decision.reason,
+              ...(bound !== undefined ? { goalId: bound.goalId } : {}),
+              ...(decision.proposal !== undefined
+                ? {
+                    targetStatus: decision.proposal.targetStatus,
+                    toolName: decision.proposal.toolName,
+                  }
+                : {}),
+            });
+          }
+          if (!bound) {
+            return freezeGoalSettlement({
+              status: 'rejected',
+              reason: 'goal_not_bound',
+              targetStatus: decision.proposal.targetStatus,
+              toolName: decision.proposal.toolName,
+            });
+          }
+          const canCommitRun = (): boolean =>
+            !this.#isRuntimeClosed() &&
+            this.#phase() === 'running' &&
+            !active.abortController.signal.aborted;
+          if (!canCommitRun()) {
+            return freezeGoalSettlement({
+              status: 'rejected',
+              reason: 'run_not_completed',
+              goalId: bound.goalId,
+              targetStatus: decision.proposal.targetStatus,
+              toolName: decision.proposal.toolName,
+            });
+          }
+          return this.#settleGoal({
+            sessionId: this.sessionId,
+            expectedGoalId: bound.goalId,
+            expectedRevision: bound.revision,
+            targetStatus: decision.proposal.targetStatus,
+            toolName: decision.proposal.toolName,
+            text: decision.proposal.text,
+            canCommit: canCommitRun,
+            isInvalidated: () => active.goalInvalidated === true,
+          });
+        },
+        finalizeNonCommittedGoal: (runResult) =>
+          active.goalTracker?.buildNonCommittedSettlement({
+            outcome: runResult?.outcome ?? 'failed',
+            settled: runResult?.settled ?? false,
+            aborted: active.abortController.signal.aborted,
           }),
         onPreExecCancelled: (reason) => {
           preExecCancellationReason = reason;
@@ -1666,6 +1889,8 @@ export class RuntimeSessionImpl implements RuntimeSession {
           persistence,
           goalTools: this.#goalTools,
           goalToolGuard: this.#goalToolGuard,
+          enabledDeclarationTools: this.#enabledDeclarationTools,
+          goalDeclarationSink: this.#goalDeclarationSink,
         });
       } catch (error) {
         mapEnginePersistenceError(error);
@@ -1805,11 +2030,17 @@ export class RuntimeSessionImpl implements RuntimeSession {
             ).catch(() => undefined);
             this.#record = buildInterruptedSessionRecord(this.#record, transcriptCreated, info);
 
+            const hungGoalSettlement = activeBeforeUnload.goalTracker?.buildNonCommittedSettlement({
+              outcome: 'unknown',
+              settled: false,
+              aborted: true,
+            });
             this.#emitRunSettled(activeBeforeUnload, {
               outcome: 'unknown',
               settled: false,
               sessionStatus: 'interrupted',
               interrupted: true,
+              ...(hungGoalSettlement !== undefined ? { goalSettlement: hungGoalSettlement } : {}),
             });
             this.#emitSessionInterrupted(
               'unsettled_run',

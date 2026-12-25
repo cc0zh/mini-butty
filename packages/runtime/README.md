@@ -95,3 +95,21 @@
 - **同轮只缩不扩与严格 `(goalId, revision)` 校验**：
   - Goal 写入成功后（写盘失败不发布）按精确会话实例同步可见性；若本轮已绑定 Goal 且最新 committed 状态不再满足 `status === 'active' && goalId === bound.goalId && revision === bound.revision`（含同 ID 改版、不同 ID 同版、暂停/取消、暂停再恢复），立即在当前实例隐藏 `goalTools` 使后续未发出的同轮回填请求立即摘除，并在执行前及异步 `authorize` 挂起返回后复检拦截（未开始的过期调用真实 `execute = 0`）；本轮目标正文快照保持固定，首次启用、暂停再恢复或换目标均在下一 Run 生效（无需 `unload + open`）。
 - **范围限制**：本阶段不包含 `goal_complete` / `goal_blocked` / `goal_wait`、完成裁决、`GoalResult`、自动续跑、工作流或消息关联。
+
+12. **内置 Goal 声明工具、内部结算裁决与六态持久化（阶段 3.3.2-B）**
+
+- **显式选用、Allowlist 交互与安全边界（`src/goalTools.ts`）**：
+  - `RuntimeHostSessionOptions.goalDeclarationTools?: boolean | readonly GoalDeclarationToolName[]` 默认关闭（`false`）；仅当显式传入 `true`（全部三个）或非空子集（`'goal_complete' | 'goal_blocked' | 'goal_wait'`）时，Runtime 注册对应的内置工具并自动将其并入本次会话的有效 `allowedTools` 与受控 `goalTools` 集合，调用方无需在 `policy.allowedTools` 中重复列出；未选中的内置工具与用户自定义工具（即使在 `policy.allowedTools` 中允许）绝不扩大授权，也不受影响。
+  - 若用户 `tools` 中存在与**已选中**内置声明工具同名的自定义工具，稳定抛出 `INVALID_CONFIG`；关闭或未被选中的同名自定义工具按普通工具处理，绝对不能伪造 Goal 声明。
+  - 内置声明工具完整遵守用户 `policy.authorize`、同实例永久 `revokeTool`/`revokeAllTools`、`resolveInterruption()` 重建同步及活跃目标可见性门控；仅当存在 `active` Goal 且至少一个声明工具当前可用时，才通过 `transientContext`（label `goal-declaration-rules`）注入简短使用规则，稳定系统提示词保持不变。
+  - 参数严格校验单字段白名单（`goal_complete({summary})`、`goal_blocked({reason})`、`goal_wait({reason})`，`additionalProperties: false`，禁止 `goalId`/`revision`/`sessionId`/`runId` 等额外字段）、非空白字符串、无 NUL 字节、最大长度 `4000`，并对后台 `credentials`/`secretValues` 执行脱敏替换；工具返回值仅告知已记录声明待结算，不立即改写 Goal、不回显参数原文；纯助手文本自称完成绝不改变 Goal。
+- **回合批次裁决、并行顺序无关与溢出兼容**：
+  - 声明归属绑定当次实际执行的 `RuntimeSession` 与出队时的 `(goalId, revision)` 快照，仅采信 Runtime 自建工具真实成功执行记录（不以全局 `runId` 或工具名识别），保留原始 `toolCallId`（含 OpenAI Responses `|` 后缀）。
+  - 复用 `turn_start`、`tool_call_start`、`tool_call_end`、`turn_end` 按同一助手消息批次裁决，与并行工具完成顺序无关：同批出现多条有效声明（含同类重复与矛盾）一律拒收（`conflicting_declarations`）；格式不合法或被拒调用不算有效声明，后续批次可重新提交；同批或声明后批次出现工具失败（`isError: true`）令该声明失效（`tool_failed_in_batch` / `tool_failed_after_declaration`），更早批次失败不封死后续干净批次，且不从冲突批次回退选中更早声明；正常上下文溢出恢复（`turn_end` 无工具失败 + `compaction_start/end` `overflow`）不等同于工具错误，不破坏既有有效声明。
+- **内部结算路径与双文件故障边界**：
+  - 裁决通过 Runtime 内部结算路径同步协调，仅当实际执行的 `prompt` 获 Host `outcome: 'completed'` 且 `settled: true`、未中断/未卸载/未关闭/未取消时才允许生效。先原子结算 `index.json` 为 `idle`，再在 `SerializedGoalStore` 串行队列内原子复核目标 `goalId`、活跃状态与 `revision` 并同一次原子写入目标状态与摘要/原因；完成 Goal 裁决与工具可见性同步后，再写入去重缓存、发送 `run_settled`、兑现调用结果并调度下一条队列消息（保证重试不重复裁决，下一条绝不读到已结束目标）。
+  - `RuntimeSendResult`（`executed: true`）与 `run_settled`（`kind: 'prompt'`）提供一致的可选冻结 `goalSettlement`（`committed` / `rejected` / `no_proposal` 及安全枚举字段，不含正文、原始原因、参数或异常原文）。
+  - 故障边界：`index.json` 结算失败按既有中断处理，不提交 Goal；`index.json` 成功后若 `goals.json` 写失败，保持原 Goal 不变，明确报告 `goalSettlement: { status: 'rejected', reason: 'write_failed' }`，不把正常会话误标 `interrupted` 也不谎报成功；两文件无跨文件事务，重启绝不自动重放。
+- **六态持久化与受控恢复/编辑（`src/goals.ts`）**：
+  - `completed` 为终态（记录 `completedAt` 与 `completionSummary`），不可变并释放非终态槽位；`blocked` / `waiting`（各自记录 `blockedAt`+`blockedReason` / `waitingAt`+`waitingReason`）占未结束槽位，支持显式 `resumeGoal`（转 `active` 并清除不相容字段，不自动运行）与 `cancelGoal`（转 `cancelled` 并清除不相容字段）；允许 `updateGoal` 编辑 `blocked`/`waiting` 正文并推进 `revision` 与 `updatedAt`，保留原状态、原原因与原进入时间（重载允许 `blockedAt`/`waitingAt` 早于 `updatedAt`），并持续拦截损坏状态组合与非法时间戳。
+  - **范围限制**：本阶段不包含 3.3.2-C、产物证据、`GoalResult`、自动续跑/唤醒、秘书编排或 `runId`→`entryId` 映射。

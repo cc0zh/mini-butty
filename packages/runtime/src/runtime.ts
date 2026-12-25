@@ -10,6 +10,7 @@ import {
 import { RuntimeError } from './errors.js';
 import { buildSessionInterruptedPayload, RuntimeEventDispatcher } from './events.js';
 import { createGoalController, SerializedGoalStore } from './goals.js';
+import { type GoalDeclarationSink, normalizeGoalDeclarationTools } from './goalTools.js';
 import { resolveQueueConfig } from './lifecycle.js';
 import {
   buildSessionMessageChunk,
@@ -312,8 +313,13 @@ export async function createSessionRuntime(
           ? validateIdentifier('sessionId', createOptions.sessionId)
           : randomUUID();
       const queueConfig = resolveQueueConfig(createOptions.queue, defaultQueue);
-      const goalTools = normalizeGoalTools(createOptions.goalTools);
+      const userGoalTools = normalizeGoalTools(createOptions.goalTools);
+      const enabledDeclarationTools = normalizeGoalDeclarationTools(
+        createOptions.goalDeclarationTools
+      );
+      const goalTools = new Set<string>([...userGoalTools, ...enabledDeclarationTools]);
       const goalToolGuard: GoalToolAuthorizationGuard = {};
+      const goalDeclarationSink: GoalDeclarationSink = {};
 
       const snapshot = indexStore.getSnapshot();
       if (snapshot.sessions[sessionId]) {
@@ -353,6 +359,8 @@ export async function createSessionRuntime(
           },
           goalTools,
           goalToolGuard,
+          enabledDeclarationTools,
+          goalDeclarationSink,
         });
 
         const plannedSessionFile = hostSession.persistenceInfo.sessionFile;
@@ -413,7 +421,10 @@ export async function createSessionRuntime(
           queueConfig,
           goalTools,
           goalToolGuard,
+          enabledDeclarationTools,
+          goalDeclarationSink,
           getActiveGoal: () => goalStore.getActiveGoalForSession(sessionId),
+          settleGoal: goalController.settleGoal,
           isRuntimeClosed: () => closed,
           emitEvent: (payload) => eventDispatcher.emit(payload),
           hasDetailSubscribers: () => eventDispatcher.hasDetailSubscribers(),
@@ -448,8 +459,13 @@ export async function createSessionRuntime(
       const workspace = validateWorkspace(openOptions.project?.workspace);
       const sessionId = validateIdentifier('sessionId', openOptions.sessionId);
       const queueConfig = resolveQueueConfig(openOptions.queue, defaultQueue);
-      const goalTools = normalizeGoalTools(openOptions.goalTools);
+      const userGoalTools = normalizeGoalTools(openOptions.goalTools);
+      const enabledDeclarationTools = normalizeGoalDeclarationTools(
+        openOptions.goalDeclarationTools
+      );
+      const goalTools = new Set<string>([...userGoalTools, ...enabledDeclarationTools]);
       const goalToolGuard: GoalToolAuthorizationGuard = {};
+      const goalDeclarationSink: GoalDeclarationSink = {};
 
       const snapshot = indexStore.getSnapshot();
       const initial = snapshot.sessions[sessionId];
@@ -504,6 +520,8 @@ export async function createSessionRuntime(
           persistence,
           goalTools,
           goalToolGuard,
+          enabledDeclarationTools,
+          goalDeclarationSink,
         });
 
         const activeSessionFile = hostSession.persistenceInfo.sessionFile;
@@ -545,7 +563,10 @@ export async function createSessionRuntime(
           queueConfig,
           goalTools,
           goalToolGuard,
+          enabledDeclarationTools,
+          goalDeclarationSink,
           getActiveGoal: () => goalStore.getActiveGoalForSession(sessionId),
+          settleGoal: goalController.settleGoal,
           isRuntimeClosed: () => closed,
           emitEvent: (payload) => eventDispatcher.emit(payload),
           hasDetailSubscribers: () => eventDispatcher.hasDetailSubscribers(),

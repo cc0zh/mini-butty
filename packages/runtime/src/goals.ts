@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { RuntimeError } from './errors.js';
+import { freezeGoalSettlement } from './goalTools.js';
 import type { SessionRegistry } from './registry.js';
 import {
   isPlainObject,
@@ -14,8 +15,10 @@ import {
 import type {
   CreateSessionGoalOptions,
   GetSessionGoalOptions,
+  GoalDeclarationToolName,
   ListSessionGoalsFilter,
   PersistedSessionRecord,
+  RuntimeGoalSettlement,
   RuntimeGoalsFile,
   RuntimeIndexFile,
   SessionGoal,
@@ -116,8 +119,22 @@ function validateGoalTimestampsAndStatus(params: {
   readonly updatedAt: string;
   readonly pausedAt?: string;
   readonly cancelledAt?: string;
+  readonly completedAt?: string;
+  readonly blockedAt?: string;
+  readonly waitingAt?: string;
 }): void {
-  const { goalId, status, revision, createdAt, updatedAt, pausedAt, cancelledAt } = params;
+  const {
+    goalId,
+    status,
+    revision,
+    createdAt,
+    updatedAt,
+    pausedAt,
+    cancelledAt,
+    completedAt,
+    blockedAt,
+    waitingAt,
+  } = params;
   const createdMs = parseStrictIsoTimestampMs(createdAt, `goal "${goalId}" createdAt`);
   const updatedMs = parseStrictIsoTimestampMs(updatedAt, `goal "${goalId}" updatedAt`);
 
@@ -128,6 +145,18 @@ function validateGoalTimestampsAndStatus(params: {
   const cancelledMs =
     cancelledAt !== undefined
       ? parseStrictIsoTimestampMs(cancelledAt, `goal "${goalId}" cancelledAt`)
+      : undefined;
+  const completedMs =
+    completedAt !== undefined
+      ? parseStrictIsoTimestampMs(completedAt, `goal "${goalId}" completedAt`)
+      : undefined;
+  const blockedMs =
+    blockedAt !== undefined
+      ? parseStrictIsoTimestampMs(blockedAt, `goal "${goalId}" blockedAt`)
+      : undefined;
+  const waitingMs =
+    waitingAt !== undefined
+      ? parseStrictIsoTimestampMs(waitingAt, `goal "${goalId}" waitingAt`)
       : undefined;
 
   // Revision 1 can only come from createGoal (active with createdAt === updatedAt).
@@ -142,10 +171,16 @@ function validateGoalTimestampsAndStatus(params: {
         `Goal "${goalId}" at revision 1 must have status "active", got "${status}".`
       );
     }
-    if (pausedMs !== undefined || cancelledMs !== undefined) {
+    if (
+      pausedMs !== undefined ||
+      cancelledMs !== undefined ||
+      completedMs !== undefined ||
+      blockedMs !== undefined ||
+      waitingMs !== undefined
+    ) {
       throw new RuntimeError(
         'GOAL_STORE_CORRUPT',
-        `Goal "${goalId}" with status "active" must not carry pausedAt or cancelledAt.`
+        `Goal "${goalId}" with status "active" must not carry status-specific timestamps.`
       );
     }
     if (updatedMs !== createdMs) {
@@ -159,34 +194,102 @@ function validateGoalTimestampsAndStatus(params: {
 
   switch (status) {
     case 'active':
-      if (pausedMs !== undefined || cancelledMs !== undefined) {
+      if (
+        pausedMs !== undefined ||
+        cancelledMs !== undefined ||
+        completedMs !== undefined ||
+        blockedMs !== undefined ||
+        waitingMs !== undefined
+      ) {
         throw new RuntimeError(
           'GOAL_STORE_CORRUPT',
-          `Goal "${goalId}" with status "active" must not carry pausedAt or cancelledAt.`
+          `Goal "${goalId}" with status "active" must not carry status-specific timestamps.`
         );
       }
       return;
     case 'completed':
-    case 'blocked':
-    case 'waiting':
-      if (pausedMs !== undefined || cancelledMs !== undefined) {
+      if (
+        completedMs === undefined ||
+        pausedMs !== undefined ||
+        cancelledMs !== undefined ||
+        blockedMs !== undefined ||
+        waitingMs !== undefined
+      ) {
         throw new RuntimeError(
           'GOAL_STORE_CORRUPT',
-          `Goal "${goalId}" with status "${status}" must not carry pausedAt or cancelledAt.`
+          `Goal "${goalId}" with status "completed" must carry completedAt only.`
         );
       }
-      if (updatedMs < createdMs) {
+      if (updatedMs < createdMs || completedMs !== updatedMs) {
         throw new RuntimeError(
           'GOAL_STORE_CORRUPT',
-          `Goal "${goalId}" updatedAt "${updatedAt}" precedes createdAt "${createdAt}".`
+          `Goal "${goalId}" completedAt/updatedAt timestamps are inconsistent.`
+        );
+      }
+      return;
+    case 'blocked':
+      if (
+        blockedMs === undefined ||
+        pausedMs !== undefined ||
+        cancelledMs !== undefined ||
+        completedMs !== undefined ||
+        waitingMs !== undefined
+      ) {
+        throw new RuntimeError(
+          'GOAL_STORE_CORRUPT',
+          `Goal "${goalId}" with status "blocked" must carry blockedAt only.`
+        );
+      }
+      if (blockedMs < createdMs || updatedMs < blockedMs) {
+        throw new RuntimeError(
+          'GOAL_STORE_CORRUPT',
+          `Goal "${goalId}" blockedAt/updatedAt timestamps are inconsistent.`
+        );
+      }
+      if (revision === 2 && blockedMs !== updatedMs) {
+        throw new RuntimeError(
+          'GOAL_STORE_CORRUPT',
+          `Goal "${goalId}" blocked at revision 2 must have blockedAt equal to updatedAt.`
+        );
+      }
+      return;
+    case 'waiting':
+      if (
+        waitingMs === undefined ||
+        pausedMs !== undefined ||
+        cancelledMs !== undefined ||
+        completedMs !== undefined ||
+        blockedMs !== undefined
+      ) {
+        throw new RuntimeError(
+          'GOAL_STORE_CORRUPT',
+          `Goal "${goalId}" with status "waiting" must carry waitingAt only.`
+        );
+      }
+      if (waitingMs < createdMs || updatedMs < waitingMs) {
+        throw new RuntimeError(
+          'GOAL_STORE_CORRUPT',
+          `Goal "${goalId}" waitingAt/updatedAt timestamps are inconsistent.`
+        );
+      }
+      if (revision === 2 && waitingMs !== updatedMs) {
+        throw new RuntimeError(
+          'GOAL_STORE_CORRUPT',
+          `Goal "${goalId}" waiting at revision 2 must have waitingAt equal to updatedAt.`
         );
       }
       return;
     case 'paused':
-      if (pausedMs === undefined || cancelledMs !== undefined) {
+      if (
+        pausedMs === undefined ||
+        cancelledMs !== undefined ||
+        completedMs !== undefined ||
+        blockedMs !== undefined ||
+        waitingMs !== undefined
+      ) {
         throw new RuntimeError(
           'GOAL_STORE_CORRUPT',
-          `Goal "${goalId}" with status "paused" must carry pausedAt and must not carry cancelledAt.`
+          `Goal "${goalId}" with status "paused" must carry pausedAt only.`
         );
       }
       if (revision === 2 && pausedMs !== updatedMs) {
@@ -197,10 +300,16 @@ function validateGoalTimestampsAndStatus(params: {
       }
       return;
     case 'cancelled':
-      if (cancelledMs === undefined || pausedMs !== undefined) {
+      if (
+        cancelledMs === undefined ||
+        pausedMs !== undefined ||
+        completedMs !== undefined ||
+        blockedMs !== undefined ||
+        waitingMs !== undefined
+      ) {
         throw new RuntimeError(
           'GOAL_STORE_CORRUPT',
-          `Goal "${goalId}" with status "cancelled" must carry cancelledAt and must not carry pausedAt.`
+          `Goal "${goalId}" with status "cancelled" must carry cancelledAt only.`
         );
       }
       if (cancelledMs !== updatedMs) {
@@ -226,7 +335,19 @@ function resolveMonotonicGoalTimestamp(existing: SessionGoal): string {
     existing.pausedAt !== undefined
       ? parseStrictIsoTimestampMs(existing.pausedAt, `goal "${existing.goalId}" pausedAt`)
       : 0;
-  const floorMs = Math.max(createdMs, updatedMs, pausedMs);
+  const completedMs =
+    existing.completedAt !== undefined
+      ? parseStrictIsoTimestampMs(existing.completedAt, `goal "${existing.goalId}" completedAt`)
+      : 0;
+  const blockedMs =
+    existing.blockedAt !== undefined
+      ? parseStrictIsoTimestampMs(existing.blockedAt, `goal "${existing.goalId}" blockedAt`)
+      : 0;
+  const waitingMs =
+    existing.waitingAt !== undefined
+      ? parseStrictIsoTimestampMs(existing.waitingAt, `goal "${existing.goalId}" waitingAt`)
+      : 0;
+  const floorMs = Math.max(createdMs, updatedMs, pausedMs, completedMs, blockedMs, waitingMs);
   return new Date(Math.max(Date.now(), floorMs)).toISOString();
 }
 
@@ -277,6 +398,12 @@ function cloneFrozenGoal(goal: SessionGoal): SessionGoal {
     updatedAt: goal.updatedAt,
     ...(goal.pausedAt !== undefined ? { pausedAt: goal.pausedAt } : {}),
     ...(goal.cancelledAt !== undefined ? { cancelledAt: goal.cancelledAt } : {}),
+    ...(goal.completedAt !== undefined ? { completedAt: goal.completedAt } : {}),
+    ...(goal.completionSummary !== undefined ? { completionSummary: goal.completionSummary } : {}),
+    ...(goal.blockedAt !== undefined ? { blockedAt: goal.blockedAt } : {}),
+    ...(goal.blockedReason !== undefined ? { blockedReason: goal.blockedReason } : {}),
+    ...(goal.waitingAt !== undefined ? { waitingAt: goal.waitingAt } : {}),
+    ...(goal.waitingReason !== undefined ? { waitingReason: goal.waitingReason } : {}),
   });
 }
 
@@ -309,6 +436,23 @@ function validateOptionalTimestamp(
     return undefined;
   }
   if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new RuntimeError(
+      'GOAL_STORE_CORRUPT',
+      `Corrupt ${fieldName} field for goal "${goalId}" in goals store.`
+    );
+  }
+  return value;
+}
+
+function validateOptionalDeclarationText(
+  value: unknown,
+  fieldName: string,
+  goalId: string
+): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== 'string' || value.includes('\0') || value.trim().length === 0) {
     throw new RuntimeError(
       'GOAL_STORE_CORRUPT',
       `Corrupt ${fieldName} field for goal "${goalId}" in goals store.`
@@ -401,7 +545,62 @@ function validatePersistedGoalRecord(
 
   const pausedAt = validateOptionalTimestamp(value.pausedAt, 'pausedAt', goalId);
   const cancelledAt = validateOptionalTimestamp(value.cancelledAt, 'cancelledAt', goalId);
+  const completedAt = validateOptionalTimestamp(value.completedAt, 'completedAt', goalId);
+  const blockedAt = validateOptionalTimestamp(value.blockedAt, 'blockedAt', goalId);
+  const waitingAt = validateOptionalTimestamp(value.waitingAt, 'waitingAt', goalId);
+  const completionSummary = validateOptionalDeclarationText(
+    value.completionSummary,
+    'completionSummary',
+    goalId
+  );
+  const blockedReason = validateOptionalDeclarationText(
+    value.blockedReason,
+    'blockedReason',
+    goalId
+  );
+  const waitingReason = validateOptionalDeclarationText(
+    value.waitingReason,
+    'waitingReason',
+    goalId
+  );
   const status = value.status as SessionGoalStatus;
+
+  if (status === 'completed' && completionSummary === undefined) {
+    throw new RuntimeError(
+      'GOAL_STORE_CORRUPT',
+      `Goal "${goalId}" with status "completed" must carry completionSummary.`
+    );
+  }
+  if (status !== 'completed' && completionSummary !== undefined) {
+    throw new RuntimeError(
+      'GOAL_STORE_CORRUPT',
+      `Goal "${goalId}" with status "${status}" must not carry completionSummary.`
+    );
+  }
+  if (status === 'blocked' && blockedReason === undefined) {
+    throw new RuntimeError(
+      'GOAL_STORE_CORRUPT',
+      `Goal "${goalId}" with status "blocked" must carry blockedReason.`
+    );
+  }
+  if (status !== 'blocked' && blockedReason !== undefined) {
+    throw new RuntimeError(
+      'GOAL_STORE_CORRUPT',
+      `Goal "${goalId}" with status "${status}" must not carry blockedReason.`
+    );
+  }
+  if (status === 'waiting' && waitingReason === undefined) {
+    throw new RuntimeError(
+      'GOAL_STORE_CORRUPT',
+      `Goal "${goalId}" with status "waiting" must carry waitingReason.`
+    );
+  }
+  if (status !== 'waiting' && waitingReason !== undefined) {
+    throw new RuntimeError(
+      'GOAL_STORE_CORRUPT',
+      `Goal "${goalId}" with status "${status}" must not carry waitingReason.`
+    );
+  }
 
   validateGoalTimestampsAndStatus({
     goalId,
@@ -411,6 +610,9 @@ function validatePersistedGoalRecord(
     updatedAt: value.updatedAt,
     ...(pausedAt !== undefined ? { pausedAt } : {}),
     ...(cancelledAt !== undefined ? { cancelledAt } : {}),
+    ...(completedAt !== undefined ? { completedAt } : {}),
+    ...(blockedAt !== undefined ? { blockedAt } : {}),
+    ...(waitingAt !== undefined ? { waitingAt } : {}),
   });
 
   return {
@@ -425,6 +627,12 @@ function validatePersistedGoalRecord(
     updatedAt: value.updatedAt,
     ...(pausedAt !== undefined ? { pausedAt } : {}),
     ...(cancelledAt !== undefined ? { cancelledAt } : {}),
+    ...(completedAt !== undefined ? { completedAt } : {}),
+    ...(completionSummary !== undefined ? { completionSummary } : {}),
+    ...(blockedAt !== undefined ? { blockedAt } : {}),
+    ...(blockedReason !== undefined ? { blockedReason } : {}),
+    ...(waitingAt !== undefined ? { waitingAt } : {}),
+    ...(waitingReason !== undefined ? { waitingReason } : {}),
   };
 }
 
@@ -582,6 +790,24 @@ export class SerializedGoalStore {
       readonly onCommitted?: (result: T, committed: RuntimeGoalsFile) => void;
     }
   ): Promise<T> {
+    return this.tryMutate(
+      (draft, index) => ({
+        commit: true,
+        result: mutator(draft, index),
+      }),
+      options
+    );
+  }
+
+  async tryMutate<T>(
+    mutator: (
+      draft: { sessions: Record<string, SessionGoal[]> },
+      index: RuntimeIndexFile
+    ) => { readonly commit: boolean; readonly result: T },
+    options?: {
+      readonly onCommitted?: (result: T, committed: RuntimeGoalsFile) => void;
+    }
+  ): Promise<T> {
     if (this.#closed) {
       throw new RuntimeError('RUNTIME_CLOSED', 'SessionRuntime has been closed.');
     }
@@ -599,7 +825,12 @@ export class SerializedGoalStore {
       }
 
       const index = this.#getIndexSnapshot();
-      const result = mutator({ sessions: draftSessions }, index);
+      const decision = mutator({ sessions: draftSessions }, index);
+      if (!decision.commit) {
+        outcome = decision.result;
+        return;
+      }
+
       let floorMs = parseStrictIsoTimestampMs(current.updatedAt, 'goals store header updatedAt');
       for (const list of Object.values(draftSessions)) {
         for (const goal of list) {
@@ -619,8 +850,8 @@ export class SerializedGoalStore {
       };
       writeJsonAtomically(join(this.#dataDir, GOALS_FILENAME), next, 'runtime goals');
       this.#cached = next;
-      outcome = result;
-      options?.onCommitted?.(result, next);
+      outcome = decision.result;
+      options?.onCommitted?.(decision.result, next);
     });
 
     this.#tail = run.then(
@@ -654,6 +885,17 @@ function hasGoalIdAnywhere(
   return false;
 }
 
+export interface SettleSessionGoalOptions {
+  readonly sessionId: string;
+  readonly expectedGoalId: string;
+  readonly expectedRevision: number;
+  readonly targetStatus: 'completed' | 'blocked' | 'waiting';
+  readonly toolName: GoalDeclarationToolName;
+  readonly text: string;
+  readonly canCommit: () => boolean;
+  readonly isInvalidated?: () => boolean;
+}
+
 export interface GoalController {
   createGoal(options: CreateSessionGoalOptions): Promise<SessionGoal>;
   getGoal(options: GetSessionGoalOptions): Promise<SessionGoal | undefined>;
@@ -662,6 +904,7 @@ export interface GoalController {
   pauseGoal(options: TransitionSessionGoalOptions): Promise<SessionGoal>;
   resumeGoal(options: TransitionSessionGoalOptions): Promise<SessionGoal>;
   cancelGoal(options: TransitionSessionGoalOptions): Promise<SessionGoal>;
+  settleGoal(options: SettleSessionGoalOptions): Promise<RuntimeGoalSettlement>;
 }
 
 export function createGoalController(params: {
@@ -1002,7 +1245,12 @@ export function createGoalController(params: {
         goalId,
         expectedRevision,
         apply(existing, now) {
-          if (existing.status !== 'active' && existing.status !== 'paused') {
+          if (
+            existing.status !== 'active' &&
+            existing.status !== 'paused' &&
+            existing.status !== 'blocked' &&
+            existing.status !== 'waiting'
+          ) {
             throw new RuntimeError(
               'GOAL_INVALID_TRANSITION',
               `Cannot update goal "${existing.goalId}" while status is "${existing.status}".`
@@ -1059,7 +1307,11 @@ export function createGoalController(params: {
         goalId,
         expectedRevision,
         apply(existing, now) {
-          if (existing.status !== 'paused') {
+          if (
+            existing.status !== 'paused' &&
+            existing.status !== 'blocked' &&
+            existing.status !== 'waiting'
+          ) {
             throw new RuntimeError(
               'GOAL_INVALID_TRANSITION',
               `Cannot resume goal "${existing.goalId}" from status "${existing.status}".`
@@ -1092,7 +1344,12 @@ export function createGoalController(params: {
         goalId,
         expectedRevision,
         apply(existing, now) {
-          if (existing.status !== 'active' && existing.status !== 'paused') {
+          if (
+            existing.status !== 'active' &&
+            existing.status !== 'paused' &&
+            existing.status !== 'blocked' &&
+            existing.status !== 'waiting'
+          ) {
             throw new RuntimeError(
               'GOAL_INVALID_TRANSITION',
               `Cannot cancel goal "${existing.goalId}" from status "${existing.status}".`
@@ -1112,6 +1369,176 @@ export function createGoalController(params: {
           };
         },
       });
+    },
+
+    async settleGoal(options: SettleSessionGoalOptions): Promise<RuntimeGoalSettlement> {
+      try {
+        return await goalStore.tryMutate(
+          (draft, index) => {
+            if (!options.canCommit()) {
+              return {
+                commit: false,
+                result: freezeGoalSettlement({
+                  status: 'rejected',
+                  reason: 'run_not_completed',
+                  goalId: options.expectedGoalId,
+                  targetStatus: options.targetStatus,
+                  toolName: options.toolName,
+                }),
+              };
+            }
+
+            const sessionRecord = index.sessions[options.sessionId];
+            if (!sessionRecord) {
+              return {
+                commit: false,
+                result: freezeGoalSettlement({
+                  status: 'rejected',
+                  reason: 'goal_not_found',
+                  goalId: options.expectedGoalId,
+                  targetStatus: options.targetStatus,
+                  toolName: options.toolName,
+                }),
+              };
+            }
+
+            const list = draft.sessions[options.sessionId];
+            const idx = list ? list.findIndex((g) => g.goalId === options.expectedGoalId) : -1;
+            if (!list || idx < 0) {
+              return {
+                commit: false,
+                result: freezeGoalSettlement({
+                  status: 'rejected',
+                  reason: 'goal_not_found',
+                  goalId: options.expectedGoalId,
+                  targetStatus: options.targetStatus,
+                  toolName: options.toolName,
+                }),
+              };
+            }
+
+            const existing = list[idx];
+            if (!existing) {
+              return {
+                commit: false,
+                result: freezeGoalSettlement({
+                  status: 'rejected',
+                  reason: 'goal_not_found',
+                  goalId: options.expectedGoalId,
+                  targetStatus: options.targetStatus,
+                  toolName: options.toolName,
+                }),
+              };
+            }
+
+            if (existing.status !== 'active') {
+              return {
+                commit: false,
+                result: freezeGoalSettlement({
+                  status: 'rejected',
+                  reason: 'goal_not_active',
+                  goalId: existing.goalId,
+                  targetStatus: options.targetStatus,
+                  toolName: options.toolName,
+                }),
+              };
+            }
+
+            if (existing.revision !== options.expectedRevision || options.isInvalidated?.()) {
+              return {
+                commit: false,
+                result: freezeGoalSettlement({
+                  status: 'rejected',
+                  reason: 'goal_conflict',
+                  goalId: existing.goalId,
+                  targetStatus: options.targetStatus,
+                  toolName: options.toolName,
+                }),
+              };
+            }
+
+            const now = resolveMonotonicGoalTimestamp(existing);
+            const nextBase = {
+              goalId: existing.goalId,
+              sessionId: existing.sessionId,
+              projectId: existing.projectId,
+              workspace: existing.workspace,
+              text: existing.text,
+              revision: existing.revision + 1,
+              createdAt: existing.createdAt,
+              updatedAt: now,
+            };
+
+            let next: SessionGoal;
+            if (options.targetStatus === 'completed') {
+              next = {
+                ...nextBase,
+                status: 'completed',
+                completedAt: now,
+                completionSummary: options.text,
+              };
+            } else if (options.targetStatus === 'blocked') {
+              next = {
+                ...nextBase,
+                status: 'blocked',
+                blockedAt: now,
+                blockedReason: options.text,
+              };
+            } else {
+              next = {
+                ...nextBase,
+                status: 'waiting',
+                waitingAt: now,
+                waitingReason: options.text,
+              };
+            }
+
+            validateGoalTimestampsAndStatus(next);
+            list[idx] = next;
+
+            return {
+              commit: true,
+              result: freezeGoalSettlement({
+                status: 'committed',
+                goalId: next.goalId,
+                revision: next.revision,
+                targetStatus: options.targetStatus,
+                toolName: options.toolName,
+              }),
+            };
+          },
+          {
+            onCommitted: (settlement, committed) => {
+              if (settlement.status === 'committed') {
+                onSessionGoalCommitted?.(
+                  options.sessionId,
+                  getActiveGoalFromSnapshot(committed, options.sessionId)
+                );
+              }
+            },
+          }
+        );
+      } catch (error) {
+        if (error instanceof RuntimeError && error.code === 'WRITE_FAILED') {
+          return freezeGoalSettlement({
+            status: 'rejected',
+            reason: 'write_failed',
+            goalId: options.expectedGoalId,
+            targetStatus: options.targetStatus,
+            toolName: options.toolName,
+          });
+        }
+        if (error instanceof RuntimeError && error.code === 'RUNTIME_CLOSED') {
+          return freezeGoalSettlement({
+            status: 'rejected',
+            reason: 'run_not_completed',
+            goalId: options.expectedGoalId,
+            targetStatus: options.targetStatus,
+            toolName: options.toolName,
+          });
+        }
+        throw error;
+      }
     },
   };
 }

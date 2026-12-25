@@ -229,6 +229,31 @@ export type RuntimeToolsInput =
   | readonly HostToolInput[]
   | ((context: { readonly credentials?: RuntimeCredentialStore }) => readonly HostToolInput[]);
 
+export type GoalDeclarationToolName = 'goal_complete' | 'goal_blocked' | 'goal_wait';
+
+export type GoalSettlementStatus = 'committed' | 'rejected' | 'no_proposal';
+
+export type GoalSettlementRejectionReason =
+  | 'conflicting_declarations'
+  | 'tool_failed_in_batch'
+  | 'tool_failed_after_declaration'
+  | 'incomplete_evidence'
+  | 'run_not_completed'
+  | 'goal_not_bound'
+  | 'goal_not_active'
+  | 'goal_conflict'
+  | 'goal_not_found'
+  | 'write_failed';
+
+export interface RuntimeGoalSettlement {
+  readonly status: GoalSettlementStatus;
+  readonly goalId?: string;
+  readonly revision?: number;
+  readonly targetStatus?: 'completed' | 'blocked' | 'waiting';
+  readonly toolName?: GoalDeclarationToolName;
+  readonly reason?: GoalSettlementRejectionReason;
+}
+
 export interface RuntimeHostSessionOptions {
   readonly project: RuntimeProjectContext;
   readonly magpie: MagpieConfig;
@@ -245,6 +270,13 @@ export interface RuntimeHostSessionOptions {
    * Never grants tools omitted from `tools` or `policy.allowedTools`.
    */
   readonly goalTools?: readonly string[];
+  /**
+   * Explicit opt-in for Runtime's built-in Goal declaration tools (`goal_complete`,
+   * `goal_blocked`, `goal_wait`). Default: disabled (`false`).
+   * Enabled built-in declaration tools are automatically added to the session's allowed tools
+   * and `goalTools` visibility set without expanding user tool allowlists.
+   */
+  readonly goalDeclarationTools?: boolean | readonly GoalDeclarationToolName[];
   /** Optional background credentials injected strictly on host tool execution side. */
   readonly credentials?: RuntimeCredentialStore;
   readonly redaction?: HostRedactionOptions;
@@ -311,6 +343,7 @@ export type RuntimeSendResult =
   | (EngineRunResult & {
       readonly deliveryId: string;
       readonly executed: true;
+      readonly goalSettlement?: RuntimeGoalSettlement;
     })
   | {
       readonly sessionId: string;
@@ -519,6 +552,7 @@ export type RuntimeEvent =
       readonly interrupted: boolean;
       readonly compacted?: boolean;
       readonly errorCode?: RuntimeErrorCode;
+      readonly goalSettlement?: RuntimeGoalSettlement;
     })
   | (RuntimeEventBase & {
       readonly type: 'tool_started';
@@ -575,6 +609,12 @@ export interface SessionGoal {
   readonly updatedAt: string;
   readonly pausedAt?: string;
   readonly cancelledAt?: string;
+  readonly completedAt?: string;
+  readonly completionSummary?: string;
+  readonly blockedAt?: string;
+  readonly blockedReason?: string;
+  readonly waitingAt?: string;
+  readonly waitingReason?: string;
 }
 
 export interface RuntimeGoalsFile {

@@ -13,6 +13,7 @@ import type {
   RuntimeEventListener,
   RuntimeEventType,
   RuntimeExecutionDetailEventType,
+  RuntimeGoalSettlement,
   RuntimeSubscribeOptions,
   RuntimeUnsubscribe,
 } from './types.js';
@@ -319,6 +320,7 @@ export type BuildRunSettledPayloadParams =
       readonly sessionStatus: PersistedSessionStatus;
       readonly interrupted: boolean;
       readonly errorCode?: RuntimeErrorCode;
+      readonly goalSettlement?: RuntimeGoalSettlement;
     }
   | {
       readonly projectId: string;
@@ -348,6 +350,9 @@ export function buildRunSettledPayload(params: BuildRunSettledPayloadParams): Ru
       sessionStatus: params.sessionStatus,
       interrupted: params.interrupted,
       ...(params.errorCode !== undefined ? { errorCode: params.errorCode } : {}),
+      ...(params.goalSettlement !== undefined
+        ? { goalSettlement: Object.freeze({ ...params.goalSettlement }) }
+        : {}),
     };
   }
   return {

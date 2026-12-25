@@ -5,6 +5,7 @@ import type {
   TransientContextItem,
 } from '@mini-butty/engine';
 import { RuntimeError } from './errors.js';
+import type { GoalRunDeclarationTracker } from './goalTools.js';
 import type {
   InterruptionResolutionStrategy,
   PersistedInterruptionInfo,
@@ -71,6 +72,7 @@ export interface ActiveRunHandle {
   goalBound?: boolean;
   boundGoal?: SessionGoal | undefined;
   goalInvalidated?: boolean;
+  goalTracker?: GoalRunDeclarationTracker;
   /** Resolved once pre-host cancellation or host execution + index settlement complete. */
   readonly done: DeferredSignal<void>;
 }
