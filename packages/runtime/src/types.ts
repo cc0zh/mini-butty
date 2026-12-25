@@ -88,6 +88,66 @@ export interface ListRuntimeSessionsFilter {
   readonly workspace?: string;
 }
 
+export type MessageOffsetUnit = 'codePoint';
+
+export interface ReadSessionMessagesOptions extends RuntimeSessionLookup {
+  /** Maximum visible messages to return in chronological order. Default: `6`, hard max: `20`. */
+  readonly limit?: number;
+  /** Exclusive backward-pagination anchor (`SessionEntry.id`); strictly excludes the anchor itself. */
+  readonly beforeEntryId?: string;
+  /** Maximum Unicode code points per message preview. Default: `2000`, hard max: `20000`. */
+  readonly previewMaxChars?: number;
+  /** Total Unicode code-point budget across previews in one page. Default: `16000`, hard max: `64000`. */
+  readonly pageMaxChars?: number;
+}
+
+export interface RuntimeSessionMessageItem {
+  readonly entryId: string;
+  readonly role: 'user' | 'assistant';
+  readonly timestamp?: string;
+  readonly text: string;
+  readonly totalChars: number;
+  readonly truncated: boolean;
+  readonly contentHash: string;
+}
+
+export interface RuntimeSessionMessagesPage {
+  readonly sessionId: string;
+  readonly projectId: string;
+  readonly workspace: string;
+  readonly offsetUnit: MessageOffsetUnit;
+  readonly items: readonly RuntimeSessionMessageItem[];
+  readonly hasMore: boolean;
+  readonly nextBeforeEntryId?: string;
+}
+
+export interface ReadSessionMessageOptions extends RuntimeSessionLookup {
+  /** Stable Pi `SessionEntry.id` of a visible `user` or `assistant` message on the active branch. */
+  readonly entryId: string;
+  /** 0-based Unicode code-point offset into the visible message text. Default: `0`. */
+  readonly offset?: number;
+  /** Maximum Unicode code points to return in this segment. Default: `20000`, hard max: `30000`. */
+  readonly maxChars?: number;
+}
+
+export interface RuntimeSessionMessageChunk {
+  readonly sessionId: string;
+  readonly projectId: string;
+  readonly workspace: string;
+  readonly entryId: string;
+  readonly role: 'user' | 'assistant';
+  readonly timestamp?: string;
+  readonly offsetUnit: MessageOffsetUnit;
+  readonly offset: number;
+  readonly text: string;
+  readonly returnedChars: number;
+  readonly totalChars: number;
+  readonly truncated: boolean;
+  readonly hasMore: boolean;
+  readonly nextOffset?: number;
+  readonly contentHash: string;
+}
+
 export interface PersistedInterruptionInfo {
   readonly status: 'interrupted';
   readonly reason: InterruptionReason;
@@ -335,6 +395,8 @@ export interface SessionRuntime {
       readonly redaction?: HostRedactionOptions;
     }
   ): Promise<readonly AgentMessage[]>;
+  readSessionMessages(options: ReadSessionMessagesOptions): Promise<RuntimeSessionMessagesPage>;
+  readSessionMessage(options: ReadSessionMessageOptions): Promise<RuntimeSessionMessageChunk>;
   unloadSession(identity: RuntimeSessionLookup): Promise<boolean>;
   close(): Promise<RuntimeCloseResult>;
 }

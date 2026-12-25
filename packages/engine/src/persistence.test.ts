@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -9,6 +10,7 @@ import {
   type HostToolDefinition,
   REDACTED_VALUE,
   readSanitizedPersistedMessages,
+  readSanitizedPersistedVisibleMessages,
   validateAndInspectTranscriptFile,
   validateSessionDirPath,
 } from './index.js';
@@ -198,6 +200,186 @@ describe('[Engine Persistence] SessionManager create/open, path isolation, and s
     writeFileSync(outsideFile, rawJsonl, 'utf8');
     expect(() =>
       validateAndInspectTranscriptFile({ sessionDir, sessionFile: outsideFile })
+    ).toThrow(EnginePersistenceError);
+  });
+
+  it('reads active-branch visible user/assistant texts across compaction and cross-boundary context_edits while excluding side branches, rollbacks, omissions, and non-body blocks', () => {
+    const root = createExactTempRoot('mini-butty-eng-visible-');
+    const sessionDir = join(root, 'proj-vis', 'sessions');
+    mkdirSync(sessionDir, { recursive: true });
+
+    const sm = SessionManager.create('/virtual/proj-vis', sessionDir, { id: 'eng-vis-01' });
+    const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+    const zeroUsage = {
+      input: 10,
+      output: 5,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 15,
+      cost: zeroCost,
+    };
+
+    const u1 = sm.appendMessage({
+      role: 'user',
+      content: '  indented u1\n    line2',
+      timestamp: 1_700_000_001_000,
+    });
+    const a1 = sm.appendMessage({
+      role: 'assistant',
+      content: [
+        { type: 'thinking', thinking: 'SECRET_THINKING_SHOULD_NOT_SHOW' },
+        { type: 'text', text: '   \n\t  ' },
+        { type: 'text', text: '  first para a1' },
+        { type: 'toolCall', id: 'tc-1', name: 'hidden_tool', arguments: { secret: 'ARG_SECRET' } },
+        { type: 'text', text: '    second para a1' },
+      ],
+      api: 'openai-completions',
+      provider: 'magpie',
+      model: 'mock',
+      usage: zeroUsage,
+      stopReason: 'toolUse',
+      timestamp: 1_700_000_002_000,
+    });
+    sm.appendMessage({
+      role: 'toolResult',
+      toolCallId: 'tc-1',
+      toolName: 'hidden_tool',
+      content: [{ type: 'text', text: 'TOOL_RESULT_SHOULD_NOT_SHOW' }],
+      isError: false,
+      timestamp: 1_700_000_003_000,
+    });
+
+    // Side branch created and abandoned from u1 (including a side context_edit targeting u1)
+    sm.branch(u1);
+    const sideAssistant = sm.appendMessage({
+      role: 'assistant',
+      content: [{ type: 'text', text: 'SIDE_BRANCH_ASSISTANT' }],
+      api: 'openai-completions',
+      provider: 'magpie',
+      model: 'mock',
+      usage: zeroUsage,
+      stopReason: 'stop',
+      timestamp: 1_700_000_004_000,
+    });
+    sm.appendContextEdit(u1, { content: 'SIDE_EDIT_MUST_NOT_APPLY' });
+
+    // Branch back to active main chain after toolResult, add more entries, compact, then edit pre-compaction u1
+    sm.branch(a1);
+    // Edit a1 BEFORE compaction, then edit a1 AGAIN AFTER compaction (final edit must win)
+    sm.appendContextEdit(a1, { content: 'a1-edited-before-compact' });
+    const u2 = sm.appendMessage({
+      role: 'user',
+      content: [
+        { type: 'text', text: 'u2-keep-part-1' },
+        { type: 'image', data: 'AAAA', mimeType: 'image/png' },
+        { type: 'text', text: 'u2-keep-part-2' },
+      ],
+      timestamp: 1_700_000_005_000,
+    });
+    // Pure whitespace assistant + thinking-only assistant (must be skipped)
+    sm.appendMessage({
+      role: 'assistant',
+      content: [{ type: 'text', text: '   \n\t ' }],
+      api: 'openai-completions',
+      provider: 'magpie',
+      model: 'mock',
+      usage: zeroUsage,
+      stopReason: 'stop',
+      timestamp: 1_700_000_006_000,
+    });
+    sm.appendMessage({
+      role: 'assistant',
+      content: [{ type: 'thinking', thinking: 'ONLY_THINKING' }],
+      api: 'openai-completions',
+      provider: 'magpie',
+      model: 'mock',
+      usage: zeroUsage,
+      stopReason: 'stop',
+      timestamp: 1_700_000_007_000,
+    });
+    // Custom message & branch summary (must be excluded)
+    sm.appendCustomMessageEntry('host_note', 'CUSTOM_MESSAGE_EXCLUDED', true);
+    sm.appendCompaction('COMPACTION_SUMMARY_EXCLUDED', u2, 500);
+
+    const u3ToDiscard = sm.appendMessage({
+      role: 'user',
+      content: 'u3-will-be-omitted',
+      timestamp: 1_700_000_008_000,
+    });
+    // Cross-compaction-boundary edits on active branch:
+    sm.appendContextEdit(u1, { content: '  u1-final-edited\n  kept-indent' });
+    sm.appendContextEdit(a1, {
+      content: [{ type: 'text', text: 'a1-final-edited-after-compact' }],
+    });
+    sm.appendContextEdit(u3ToDiscard, null);
+
+    const sessionFile = sm.getSessionFile() as string;
+    const rawBeforeRead = readFileSync(sessionFile, 'utf8');
+
+    const visible = readSanitizedPersistedVisibleMessages({
+      sessionDir,
+      sessionFile,
+      expectedSessionId: 'eng-vis-01',
+      expectedCwd: '/virtual/proj-vis',
+    });
+
+    // JSONL on disk must remain untouched
+    expect(readFileSync(sessionFile, 'utf8')).toBe(rawBeforeRead);
+
+    expect(visible.map((m) => ({ id: m.entryId, role: m.role, text: m.text }))).toEqual([
+      { id: u1, role: 'user', text: '  u1-final-edited\n  kept-indent' },
+      { id: a1, role: 'assistant', text: 'a1-final-edited-after-compact' },
+      { id: u2, role: 'user', text: 'u2-keep-part-1\nu2-keep-part-2' },
+    ]);
+    const serialized = JSON.stringify(visible);
+    expect(serialized).not.toContain('SIDE_BRANCH_ASSISTANT');
+    expect(serialized).not.toContain('SIDE_EDIT_MUST_NOT_APPLY');
+    expect(serialized).not.toContain('a1-edited-before-compact');
+    expect(serialized).not.toContain('SECRET_THINKING_SHOULD_NOT_SHOW');
+    expect(serialized).not.toContain('ARG_SECRET');
+    expect(serialized).not.toContain('TOOL_RESULT_SHOULD_NOT_SHOW');
+    expect(serialized).not.toContain('CUSTOM_MESSAGE_EXCLUDED');
+    expect(serialized).not.toContain('COMPACTION_SUMMARY_EXCLUDED');
+    expect(serialized).not.toContain('u3-will-be-omitted');
+    expect(visible.some((m) => m.entryId === sideAssistant || m.entryId === u3ToDiscard)).toBe(
+      false
+    );
+
+    // Cycle in parentId chain must fail closed as TRANSCRIPT_CORRUPT (no infinite loop)
+    const cycleFile = join(sessionDir, 'cycle.jsonl');
+    writeFileSync(
+      cycleFile,
+      [
+        JSON.stringify({
+          type: 'session',
+          version: 3,
+          id: 'eng-cycle',
+          timestamp: '2026-12-25T00:00:00.000Z',
+          cwd: '/virtual/proj-vis',
+        }),
+        JSON.stringify({
+          type: 'message',
+          id: 'e1',
+          parentId: 'e2',
+          timestamp: '2026-12-25T00:00:01.000Z',
+          message: { role: 'user', content: 'loop', timestamp: 1 },
+        }),
+        JSON.stringify({
+          type: 'message',
+          id: 'e2',
+          parentId: 'e1',
+          timestamp: '2026-12-25T00:00:02.000Z',
+          message: { role: 'user', content: 'loop2', timestamp: 2 },
+        }),
+      ].join('\n'),
+      'utf8'
+    );
+    expect(() =>
+      readSanitizedPersistedVisibleMessages({
+        sessionDir,
+        sessionFile: cycleFile,
+        expectedSessionId: 'eng-cycle',
+      })
     ).toThrow(EnginePersistenceError);
   });
 });

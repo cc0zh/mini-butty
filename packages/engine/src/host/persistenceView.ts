@@ -1,6 +1,6 @@
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { buildSessionProjection } from '@earendil-works/pi-coding-agent';
-import { readValidatedTranscriptEntries } from '../persistence.js';
+import { readPersistedBranchMessages, readValidatedTranscriptEntries } from '../persistence.js';
 import { normalizeExplicitCwd, projectSystemMessageCwd } from '../session.js';
 import {
   buildRedactorConfig,
@@ -9,6 +9,20 @@ import {
   type ToolRedactionRule,
 } from './redaction.js';
 import type { HostRedactionOptions, HostToolInput, HostToolRegistration } from './types.js';
+
+export interface PersistedVisibleMessageRecord {
+  readonly entryId: string;
+  readonly role: 'user' | 'assistant';
+  readonly timestamp?: string;
+  readonly text: string;
+}
+
+export interface ReadSanitizedPersistedVisibleMessagesOptions {
+  readonly sessionDir: string;
+  readonly sessionFile: string;
+  readonly expectedSessionId?: string;
+  readonly expectedCwd?: string;
+}
 
 export interface ReadSanitizedPersistedMessagesOptions {
   readonly sessionDir: string;
@@ -103,4 +117,84 @@ export function readSanitizedPersistedMessages(
     undefined,
     knownSensitiveValues
   );
+}
+
+function extractReadableTextFromMessage(message: AgentMessage): string | undefined {
+  if (typeof message !== 'object' || message === null || !('role' in message)) {
+    return undefined;
+  }
+  if (message.role !== 'user' && message.role !== 'assistant') {
+    return undefined;
+  }
+  const content = (message as { content?: unknown }).content;
+  if (typeof content === 'string') {
+    return content.trim().length > 0 ? content : undefined;
+  }
+  if (!Array.isArray(content)) {
+    return undefined;
+  }
+  const parts: string[] = [];
+  for (const block of content) {
+    if (
+      typeof block === 'object' &&
+      block !== null &&
+      (block as { type?: unknown }).type === 'text' &&
+      typeof (block as { text?: unknown }).text === 'string'
+    ) {
+      const text = (block as { text: string }).text;
+      if (text.trim().length > 0) {
+        parts.push(text);
+      }
+    }
+  }
+  if (parts.length === 0) {
+    return undefined;
+  }
+  return parts.length === 1 ? parts[0] : parts.join('\n');
+}
+
+/**
+ * Reads active-branch visible `user` / `assistant` text records from a persisted Pi JSONL
+ * transcript strictly in read-only mode (including pre-compaction entries, applying all
+ * `context_edit`s across the branch, excluding omitted/side-branch/non-body entries),
+ * applying Host outward message sanitization BEFORE extracting readable body text.
+ */
+export function readSanitizedPersistedVisibleMessages(
+  options: ReadSanitizedPersistedVisibleMessagesOptions
+): readonly PersistedVisibleMessageRecord[] {
+  const branch = readPersistedBranchMessages({
+    sessionDir: options.sessionDir,
+    sessionFile: options.sessionFile,
+    ...(options.expectedSessionId !== undefined
+      ? { expectedSessionId: options.expectedSessionId }
+      : {}),
+    ...(options.expectedCwd !== undefined ? { expectedCwd: options.expectedCwd } : {}),
+  });
+
+  if (branch.messages.length === 0) {
+    return [];
+  }
+
+  const redactorConfig = buildRedactorConfig(undefined, new Map());
+  const emptyScrubMap = new Map<string, readonly string[]>();
+  const out: PersistedVisibleMessageRecord[] = [];
+
+  for (const item of branch.messages) {
+    const [sanitized] = sanitizeEngineMessages([item.message], redactorConfig, emptyScrubMap);
+    if (!sanitized) {
+      continue;
+    }
+    const text = extractReadableTextFromMessage(sanitized);
+    if (text === undefined) {
+      continue;
+    }
+    out.push({
+      entryId: item.entryId,
+      role: item.role,
+      ...(item.timestamp !== undefined ? { timestamp: item.timestamp } : {}),
+      text,
+    });
+  }
+
+  return out;
 }

@@ -52,3 +52,16 @@
    - **Runtime 级队列查询**：`getSessionQueue(identity)` 按与 `getSession` / `readSessionHistory` 一致的 `projectId`/`workspace` 所有权规则校验，已加载时直接复用 `session.getQueueSnapshot()`，未加载或 `opening`/`unloading` 时返回冻结空数组 `[]`，未知会话抛出 `SESSION_NOT_FOUND`。
    - **阶段与空值契约**：`phase` 取值明确区分为 `'unloaded'`（未加载，需结合 `status`/`interruption` 查看持久化中断状态）、`'opening'`（加载/创建中，`isLoaded: false`）、`'idle'`、`'running'`、`'aborting'`、`'interrupted'`（已加载待处理）、`'resolving'`（中断恢复中）、`'unloading'`（卸载中，`isLoaded: false`）与 `'unknown'`（无有效实例且无法判定时的防御回退）。查询不隐式创建/重开会话、不触发模型或工具调用、不为实时字段写入 `index.json` 或 JSONL，也不返回提示正文、工具参数、回调或底层实例；跨实例重开与并发卸载交错下只从同一纪元实例读取，避免拼接不同纪元状态或阻塞在业务执行/卸载释放上。
    - **范围限制**：阶段 3.2.2-A 不包含历史消息分页与稳定条目读取（3.2.2-B，保留既有 `readSessionHistory()`）以及 Runtime 级事件订阅（3.2.2-C），也不根据无依据的猜测推断更细粒度的工具/生成子阶段。
+
+8. **只读分支可见正文读取与分页（阶段 3.2.2-B）**
+   - **只读入口与职责边界**：`runtime.readSessionMessages(options)` 与 `runtime.readSessionMessage(options)` 仅接收业务身份（`projectId`、`sessionId`、可选 `workspace`）和查询参数，不接受任意文件路径、工具配置或脱敏覆写，不暴露 Pi `SessionManager` 或原始记录；由 Engine 负责校验 JSONL、遍历当前持久化分支并应用全链 `context_edit`，由 Host 先执行对外安全处理后再提取可读正文，Runtime 负责身份鉴权、分页与分段切片。保留 `readSessionHistory()` 与 `getMessages()` 的现有模型上下文语义。
+   - **查询范围与可见性规则**：
+     - 以 Pi `SessionEntry.id` 作为稳定 `entryId`（独立于 `runId` 与 `deliveryId`）。
+     - 仅沿当前持久化分支（leaf → root）返回带有非空白可读正文的 `user` / `assistant` 文本，保留原始缩进、换行与多段顺序（多段非空文本块按序以 `\n` 拼接），跳过纯空白及非正文块，不返回思考（`thinking`）、工具调用参数（`toolCall`）、工具结果（`toolResult`）、系统消息（`system`）、压缩摘要（`compactionSummary`）、旁支、回退退出记录或被 `context_edit(null)` / `discard-unsettled-turn` 弃置的条目。
+     - 压缩仅影响模型投影，当前分支上压缩前的原文仍可读取；整条持久化分支上的 `context_edit`（含跨压缩边界的编辑）按时间顺序生效，以最终生效版本为准。
+     - 仅读取已完整落盘记录：运行中已落盘的用户消息可读，内存排队项与未结算流式回复不进入历史；查询不自动加载 Host、不等待运行/打开/卸载锁、不触发模型/工具、不对账写盘、不改变 `index.json` 或 JSONL；空会话尚未落盘返回空列表（或单条 `MESSAGE_NOT_FOUND`），而 `transcriptCreated: true` 却缺文件或文件损坏时显式抛出 `TRANSCRIPT_MISSING` / `TRANSCRIPT_CORRUPT`。
+   - **默认值、硬上限与偏移单位**：
+     - 列表分页 `readSessionMessages`：按对话先后顺序返回最近消息；`limit` 默认 `6`（硬上限 `20`），`previewMaxChars` 默认 `2000`（硬上限 `20000`），`pageMaxChars` 默认 `16000`（硬上限 `64000`）。向前翻页使用严格排除锚点的 `beforeEntryId`（锚点不可见时抛出 `INVALID_CURSOR`）；单条超长首项按 `min(previewMaxChars, pageMaxChars)`（至少 1 个码点）切片以保证翻页前进不死循环；返回 `entryId`、`role`、可用 `timestamp`、`text`、`totalChars`、`truncated`、`contentHash`、`hasMore`、`nextBeforeEntryId`。
+     - 单条分段 `readSessionMessage`：按 `entryId` 读取，默认 `offset = 0`、`maxChars = 20000`（硬上限 `30000`）；记录不可见抛出 `MESSAGE_NOT_FOUND`，非法分页/偏移/预算参数抛出 `INVALID_CONFIG`。
+     - **偏移单位（`offsetUnit: 'codePoint'`）**：所有 `offset`、`maxChars`、`previewMaxChars`、`pageMaxChars`、`totalChars` 与 `returnedChars` 均以 **Unicode 码点（code point）** 计量，保证中文与 emoji（如 `🚀`）跨段切片不拆坏 UTF-16 代理对，按 `nextOffset` 连续拼接可精确还原可见全文；同时返回基于当前生效全文计算的 `contentHash`（SHA-256），当同一 `entryId` 的文本被 `context_edit` 替换后不会返回旧版缓存分片。
+   - **冷读成本说明**：为遵守“不建第二套数据库、索引或缓存”边界，每次查询直接对持久化 Pi JSONL 执行只读冷扫描（时间与内存复杂度为底层 JSONL 文件字节数与条目数 `O(N)`），输出侧受上述条数与码点上限约束；因此长会话下输出大小有界，但底层冷读耗时随历史条目总数线性增长。

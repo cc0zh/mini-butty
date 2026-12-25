@@ -1,7 +1,10 @@
 export { createExecutionHostSession } from './executionHost.js';
 export {
+  type PersistedVisibleMessageRecord,
   type ReadSanitizedPersistedMessagesOptions,
+  type ReadSanitizedPersistedVisibleMessagesOptions,
   readSanitizedPersistedMessages,
+  readSanitizedPersistedVisibleMessages,
 } from './persistenceView.js';
 export {
   type AssembledHostPrompt,

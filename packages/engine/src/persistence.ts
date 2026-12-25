@@ -4,10 +4,13 @@ import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import {
   buildSessionProjection,
+  type ContextEditEntry,
   type FileEntry,
+  migrateSessionEntries,
   type SessionEntry,
   type SessionHeader,
   SessionManager,
+  sessionEntryToContextMessages,
 } from '@earendil-works/pi-coding-agent';
 import type { EngineSessionPersistenceConfig } from './types.js';
 
@@ -48,6 +51,20 @@ export interface InspectTranscriptOptions {
   readonly sessionFile: string;
   readonly expectedSessionId?: string;
   readonly expectedCwd?: string;
+}
+
+export interface PersistedBranchVisibleMessage {
+  readonly entryId: string;
+  readonly role: 'user' | 'assistant';
+  readonly timestamp?: string;
+  readonly message: AgentMessage;
+}
+
+export interface PersistedBranchMessagesResult {
+  readonly sessionId: string;
+  readonly cwd: string;
+  readonly entryCount: number;
+  readonly messages: readonly PersistedBranchVisibleMessage[];
 }
 
 export interface ResolveInterruptedTranscriptOptions extends InspectTranscriptOptions {
@@ -287,6 +304,37 @@ function checkExpectedCwd(headerCwd: string, expectedCwd: string): boolean {
   return normalizeForComparison(headerCwd) === normalizeForComparison(expectedCwd);
 }
 
+function assertNoActiveBranchCycle(entries: readonly SessionEntry[], filePath: string): void {
+  if (entries.length === 0) {
+    return;
+  }
+  const byId = new Map<string, SessionEntry>();
+  for (const entry of entries) {
+    if (typeof entry.id !== 'string' || entry.id.trim().length === 0) {
+      throw new EnginePersistenceError(
+        'TRANSCRIPT_CORRUPT',
+        `Transcript entry missing valid string id in "${filePath}".`
+      );
+    }
+    byId.set(entry.id, entry);
+  }
+  const visited = new Set<string>();
+  let current: SessionEntry | undefined = entries[entries.length - 1];
+  while (current) {
+    if (visited.has(current.id)) {
+      throw new EnginePersistenceError(
+        'TRANSCRIPT_CORRUPT',
+        `Cycle detected in transcript parentId chain at entry "${current.id}" in "${filePath}".`
+      );
+    }
+    visited.add(current.id);
+    current =
+      typeof current.parentId === 'string' && current.parentId.length > 0
+        ? byId.get(current.parentId)
+        : undefined;
+  }
+}
+
 /**
  * Validates transcript integrity, path containment, session identity, and inspects the active
  * branch for unpaired tool calls without mutating the file or executing models/tools.
@@ -311,6 +359,7 @@ export function validateAndInspectTranscriptFile(
     );
   }
 
+  assertNoActiveBranchCycle(entries, resolvedFile);
   const projection = buildSessionProjection([...entries]);
   const unpairedToolCalls = collectUnpairedToolCallsFromMessages(projection.messages);
 
@@ -346,6 +395,153 @@ export function readValidatedTranscriptEntries(options: InspectTranscriptOptions
   const inspection = validateAndInspectTranscriptFile(options);
   const { header, entries } = parseAndValidateJsonlEntries(inspection.resolvedFile);
   return { header, entries, inspection };
+}
+
+function extractAvailableMessageTimestamp(
+  entryTimestamp: unknown,
+  message: AgentMessage
+): string | undefined {
+  if (typeof entryTimestamp === 'string') {
+    const trimmed = entryTimestamp.trim();
+    if (trimmed.length > 0 && !Number.isNaN(Date.parse(trimmed))) {
+      return trimmed;
+    }
+  }
+  if (
+    typeof message === 'object' &&
+    message !== null &&
+    'timestamp' in message &&
+    typeof message.timestamp === 'number' &&
+    Number.isFinite(message.timestamp)
+  ) {
+    return new Date(message.timestamp).toISOString();
+  }
+  return undefined;
+}
+
+function projectEntryWithEdit(
+  entry: SessionEntry,
+  edit: ContextEditEntry | undefined
+): readonly AgentMessage[] {
+  const messages = sessionEntryToContextMessages(entry);
+  if (!edit) {
+    return messages;
+  }
+  const { replacement } = edit;
+  if (replacement === null) {
+    return [];
+  }
+  return messages.map((message) => {
+    if (
+      message.role !== 'user' &&
+      message.role !== 'assistant' &&
+      message.role !== 'toolResult' &&
+      message.role !== 'custom'
+    ) {
+      return message;
+    }
+    const content =
+      (message.role === 'assistant' || message.role === 'toolResult') &&
+      typeof replacement.content === 'string'
+        ? [{ type: 'text' as const, text: replacement.content }]
+        : replacement.content;
+    return { ...message, content } as AgentMessage;
+  });
+}
+
+/**
+ * Reads all active-branch `user` and `assistant` messages from a persisted Pi JSONL transcript
+ * strictly in read-only mode:
+ * - Walks the active branch from current leaf to root (excluding side branches and rolled-back paths)
+ * - Preserves pre-compaction messages on the active branch (compaction only affects model projection)
+ * - Applies every `context_edit` across the entire active branch in chronological order (including
+ *   edits targeting pre-compaction entries or crossing compaction boundaries, latest edit wins)
+ * - Excludes omitted/discarded entries (`replacement: null`) and non-user/assistant entries
+ */
+export function readPersistedBranchMessages(
+  options: InspectTranscriptOptions
+): PersistedBranchMessagesResult {
+  const { header, entries, inspection } = readValidatedTranscriptEntries(options);
+  if (entries.length === 0) {
+    return {
+      sessionId: inspection.sessionId,
+      cwd: inspection.cwd,
+      entryCount: 0,
+      messages: [],
+    };
+  }
+
+  let effectiveEntries: readonly SessionEntry[] = entries;
+  if ((header.version ?? 1) < 3) {
+    const clonedFileEntries: FileEntry[] = [structuredClone(header), ...structuredClone(entries)];
+    migrateSessionEntries(clonedFileEntries);
+    effectiveEntries = clonedFileEntries.filter(
+      (entry): entry is SessionEntry => entry.type !== 'session'
+    );
+  }
+
+  const byId = new Map<string, SessionEntry>();
+  for (const entry of effectiveEntries) {
+    if (typeof entry.id !== 'string' || entry.id.trim().length === 0) {
+      throw new EnginePersistenceError(
+        'TRANSCRIPT_CORRUPT',
+        `Transcript entry missing valid string id in "${inspection.resolvedFile}".`
+      );
+    }
+    byId.set(entry.id, entry);
+  }
+
+  const activePath: SessionEntry[] = [];
+  const visited = new Set<string>();
+  let current: SessionEntry | undefined = effectiveEntries[effectiveEntries.length - 1];
+  while (current) {
+    if (visited.has(current.id)) {
+      throw new EnginePersistenceError(
+        'TRANSCRIPT_CORRUPT',
+        `Cycle detected in transcript parentId chain at entry "${current.id}" in "${inspection.resolvedFile}".`
+      );
+    }
+    visited.add(current.id);
+    activePath.push(current);
+    current =
+      typeof current.parentId === 'string' && current.parentId.length > 0
+        ? byId.get(current.parentId)
+        : undefined;
+  }
+  activePath.reverse();
+
+  const edits = new Map<string, ContextEditEntry>();
+  for (const entry of activePath) {
+    if (entry.type === 'context_edit') {
+      edits.set(entry.targetId, entry);
+    }
+  }
+
+  const messages: PersistedBranchVisibleMessage[] = [];
+  for (const entry of activePath) {
+    if (entry.type !== 'message') {
+      continue;
+    }
+    const projected = projectEntryWithEdit(entry, edits.get(entry.id));
+    for (const msg of projected) {
+      if (msg.role === 'user' || msg.role === 'assistant') {
+        const timestamp = extractAvailableMessageTimestamp(entry.timestamp, msg);
+        messages.push({
+          entryId: entry.id,
+          role: msg.role,
+          ...(timestamp !== undefined ? { timestamp } : {}),
+          message: msg,
+        });
+      }
+    }
+  }
+
+  return {
+    sessionId: inspection.sessionId,
+    cwd: inspection.cwd,
+    entryCount: effectiveEntries.length,
+    messages,
+  };
 }
 
 /**

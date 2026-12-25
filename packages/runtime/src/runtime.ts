@@ -3,10 +3,18 @@ import { existsSync, mkdirSync } from 'node:fs';
 import {
   type AgentMessage,
   type EngineSessionPersistenceConfig,
+  type PersistedVisibleMessageRecord,
   readSanitizedPersistedMessages,
+  readSanitizedPersistedVisibleMessages,
 } from '@mini-butty/engine';
 import { RuntimeError } from './errors.js';
 import { resolveQueueConfig } from './lifecycle.js';
+import {
+  buildSessionMessageChunk,
+  buildSessionMessagesPage,
+  parseReadSessionMessageQuery,
+  parseReadSessionMessagesQuery,
+} from './messageQuery.js';
 import {
   buildOpeningSessionSummary,
   mapEnginePersistenceError,
@@ -36,10 +44,14 @@ import type {
   OpenRuntimeSessionOptions,
   PersistedSessionRecord,
   PersistedSessionSummary,
+  ReadSessionMessageOptions,
+  ReadSessionMessagesOptions,
   RuntimeCloseResult,
   RuntimeQueuedDelivery,
   RuntimeSession,
   RuntimeSessionLookup,
+  RuntimeSessionMessageChunk,
+  RuntimeSessionMessagesPage,
   SessionRuntime,
 } from './types.js';
 
@@ -167,6 +179,73 @@ export async function createSessionRuntime(
     }
 
     return toSessionSummary(reconciled, false);
+  }
+
+  async function loadVisibleSessionMessages(identity: RuntimeSessionLookup): Promise<{
+    readonly sessionId: string;
+    readonly projectId: string;
+    readonly workspace: string;
+    readonly messages: readonly PersistedVisibleMessageRecord[];
+  }> {
+    assertOpen();
+    const projectId = validateIdentifier('projectId', identity.projectId);
+    const sessionId = validateIdentifier('sessionId', identity.sessionId);
+    const workspace =
+      identity.workspace !== undefined ? validateWorkspace(identity.workspace) : undefined;
+
+    const slot = registry.getSlot(sessionId);
+    if (slot) {
+      registry.verifySlotOwnership(slot, sessionId, projectId, workspace);
+    }
+
+    const record = indexStore.getSnapshot().sessions[sessionId];
+    if (!record) {
+      if (slot?.kind === 'opening') {
+        return {
+          sessionId,
+          projectId: slot.projectId,
+          workspace: slot.workspace,
+          messages: [],
+        };
+      }
+      throw new RuntimeError('SESSION_NOT_FOUND', `Session "${sessionId}" was not found.`);
+    }
+
+    verifySessionOwnership(record, projectId, workspace);
+
+    const { resolvedDir, resolvedFile } = resolveAndVerifySessionPaths(dataDir, record);
+    const fileExists = existsSync(resolvedFile);
+    if (!record.transcriptCreated && !fileExists) {
+      return {
+        sessionId: record.sessionId,
+        projectId: record.projectId,
+        workspace: record.workspace,
+        messages: [],
+      };
+    }
+    if (record.transcriptCreated && !fileExists) {
+      throw new RuntimeError(
+        'TRANSCRIPT_MISSING',
+        `Transcript file missing for session "${record.sessionId}" at "${resolvedFile}". Refusing to silently create replacement history.`
+      );
+    }
+
+    try {
+      const messages = readSanitizedPersistedVisibleMessages({
+        sessionDir: resolvedDir,
+        sessionFile: resolvedFile,
+        expectedSessionId: record.sessionId,
+        expectedCwd: record.workspace,
+      });
+      return {
+        sessionId: record.sessionId,
+        projectId: record.projectId,
+        workspace: record.workspace,
+        messages,
+      };
+    } catch (error) {
+      mapEnginePersistenceError(error);
+    }
   }
 
   return {
@@ -578,6 +657,36 @@ export async function createSessionRuntime(
       } catch (error) {
         mapEnginePersistenceError(error);
       }
+    },
+
+    async readSessionMessages(
+      options: ReadSessionMessagesOptions
+    ): Promise<RuntimeSessionMessagesPage> {
+      assertOpen();
+      const query = parseReadSessionMessagesQuery(options);
+      const loaded = await loadVisibleSessionMessages(options);
+      return buildSessionMessagesPage({
+        sessionId: loaded.sessionId,
+        projectId: loaded.projectId,
+        workspace: loaded.workspace,
+        records: loaded.messages,
+        query,
+      });
+    },
+
+    async readSessionMessage(
+      options: ReadSessionMessageOptions
+    ): Promise<RuntimeSessionMessageChunk> {
+      assertOpen();
+      const query = parseReadSessionMessageQuery(options);
+      const loaded = await loadVisibleSessionMessages(options);
+      return buildSessionMessageChunk({
+        sessionId: loaded.sessionId,
+        projectId: loaded.projectId,
+        workspace: loaded.workspace,
+        records: loaded.messages,
+        query,
+      });
     },
 
     async unloadSession(identity: RuntimeSessionLookup): Promise<boolean> {
