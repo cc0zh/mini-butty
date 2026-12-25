@@ -15,6 +15,19 @@ export const GOAL_DECLARATION_TOOL_NAMES = [
 
 export const MAX_GOAL_DECLARATION_TEXT_LENGTH = 4_000;
 
+/**
+ * Shared new-write constraint for `goal_complete.summary`, `goal_blocked.reason`, and
+ * `goal_wait.reason` (4000 UTF-16 code units, matching Pi schema `maxLength`).
+ */
+export function isValidGoalDeclarationFinalText(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    !value.includes('\0') &&
+    value.trim().length > 0 &&
+    value.length <= MAX_GOAL_DECLARATION_TEXT_LENGTH
+  );
+}
+
 const GOAL_DECLARATION_TOOL_SET: ReadonlySet<string> = new Set(GOAL_DECLARATION_TOOL_NAMES);
 
 const GOAL_TOOL_PARAM_KEY: Readonly<Record<GoalDeclarationToolName, 'summary' | 'reason'>> = {
@@ -144,19 +157,15 @@ function validateAndScrubDeclarationText(
   getSecretValues?: () => Iterable<string>
 ): string {
   const rawValue = validateDeclarationArgsShape(toolName, fieldName, rawParams);
-  if (
-    rawValue.includes('\0') ||
-    rawValue.trim().length === 0 ||
-    rawValue.length > MAX_GOAL_DECLARATION_TEXT_LENGTH
-  ) {
+  if (!isValidGoalDeclarationFinalText(rawValue)) {
     throw new Error(
-      `Invalid ${toolName} arguments: "${fieldName}" must be a non-empty, non-whitespace string without NUL bytes and at most ${MAX_GOAL_DECLARATION_TEXT_LENGTH} characters.`
+      `Invalid ${toolName} arguments: "${fieldName}" must be a non-empty, non-whitespace string without NUL bytes and at most ${MAX_GOAL_DECLARATION_TEXT_LENGTH} UTF-16 code units.`
     );
   }
   const scrubbed = scrubRegisteredSecrets(rawValue, getSecretValues);
-  if (scrubbed.includes('\0') || scrubbed.trim().length === 0) {
+  if (!isValidGoalDeclarationFinalText(scrubbed)) {
     throw new Error(
-      `Invalid ${toolName} arguments: "${fieldName}" cannot be blank after sanitization.`
+      `Invalid ${toolName} arguments: "${fieldName}" after sanitization must remain a non-empty, non-whitespace string without NUL bytes and at most ${MAX_GOAL_DECLARATION_TEXT_LENGTH} UTF-16 code units.`
     );
   }
   return scrubbed;
@@ -329,40 +338,56 @@ export type GoalTrackerSettlementDecision =
       readonly proposal?: GoalDeclarationProposal;
     };
 
+interface StartedToolCallEntry {
+  readonly toolCallId: string;
+  readonly toolName: string;
+  closed: boolean;
+}
+
+interface EndedToolCallEntry {
+  readonly toolCallId: string;
+  readonly toolName: string;
+  readonly isError: boolean;
+}
+
 /**
  * Per-run turn-batch declaration adjudicator bound to one prompt execution.
  * - Matches raw `toolCallId` verbatim (including Responses `call_...|fc_...` suffixes).
  * - Adjudicates at `turn_end` over the whole assistant message batch so parallel completion order
  *   never affects the outcome (multiple valid declarations in one batch are always rejected).
- * - Invalid-format/denied calls do not count as valid declarations; any failed tool call in the
- *   same batch or after a valid declaration invalidates that declaration until a clean newer batch
- *   submits a valid declaration.
+ * - Distinguishes single-batch closed ordinary-tool anomalies (e.g. duplicate `toolCallId`
+ *   across ordinary tool calls in one closed turn) from cross-batch disorder, missing closure,
+ *   unattributable events, or declaration-ID collisions.
  * - Context-overflow turns (`toolResultCount === 0` with no tool errors) do not invalidate a prior
  *   valid declaration.
  */
 export class GoalRunDeclarationTracker {
   readonly #boundGoal: SessionGoal | undefined;
   readonly #emitGoalSettlement: boolean;
+  readonly #enabledDeclarationTools: ReadonlySet<GoalDeclarationToolName>;
 
   #inTurn = false;
-  #corruptedEvidence = false;
-  #batchDuplicateCallId = false;
-  #sawAnyDeclarationRecord = false;
-  readonly #startedCalls = new Map<string, string>();
-  readonly #endedCalls = new Map<
-    string,
-    { readonly toolName: string; readonly isError: boolean }
-  >();
-  readonly #executedDeclarations = new Map<string, BuiltInGoalDeclarationRecord>();
+  #runEvidenceCorrupted = false;
+  #batchUnmatchedEvent = false;
+  #batchDeclarationCollision = false;
+  #sawAnyDeclarationAttempt = false;
+  readonly #startedCalls: StartedToolCallEntry[] = [];
+  readonly #endedCalls: EndedToolCallEntry[] = [];
+  readonly #startedIdCounts = new Map<string, number>();
+  readonly #executedDeclarations: BuiltInGoalDeclarationRecord[] = [];
   #candidate: TrackerCandidate = { kind: 'none' };
 
   constructor(params: {
     readonly boundGoal: SessionGoal | undefined;
     readonly enabledDeclarationToolsCount: number;
+    readonly enabledDeclarationTools?: ReadonlySet<GoalDeclarationToolName>;
   }) {
     this.#boundGoal = params.boundGoal;
     this.#emitGoalSettlement =
       params.boundGoal !== undefined || params.enabledDeclarationToolsCount > 0;
+    this.#enabledDeclarationTools =
+      params.enabledDeclarationTools ??
+      (params.enabledDeclarationToolsCount > 0 ? new Set(GOAL_DECLARATION_TOOL_NAMES) : new Set());
   }
 
   get shouldEmitGoalSettlement(): boolean {
@@ -374,21 +399,31 @@ export class GoalRunDeclarationTracker {
   }
 
   recordBuiltInExecution(record: BuiltInGoalDeclarationRecord): boolean {
-    this.#sawAnyDeclarationRecord = true;
+    this.#sawAnyDeclarationAttempt = true;
     if (!this.#inTurn || typeof record.toolCallId !== 'string' || record.toolCallId.length === 0) {
-      this.#corruptedEvidence = true;
+      this.#runEvidenceCorrupted = true;
       return false;
     }
-    const startedToolName = this.#startedCalls.get(record.toolCallId);
+    const hasOpenStart = this.#startedCalls.some(
+      (entry) =>
+        !entry.closed &&
+        entry.toolCallId === record.toolCallId &&
+        entry.toolName === record.toolName
+    );
+    if (!hasOpenStart) {
+      this.#runEvidenceCorrupted = true;
+      return false;
+    }
+    const idCount = this.#startedIdCounts.get(record.toolCallId) ?? 0;
     if (
-      startedToolName !== record.toolName ||
-      this.#executedDeclarations.has(record.toolCallId) ||
-      this.#endedCalls.has(record.toolCallId)
+      idCount !== 1 ||
+      this.#executedDeclarations.some((d) => d.toolCallId === record.toolCallId)
     ) {
-      this.#corruptedEvidence = true;
+      this.#batchDeclarationCollision = true;
+      this.#runEvidenceCorrupted = true;
       return false;
     }
-    this.#executedDeclarations.set(record.toolCallId, record);
+    this.#executedDeclarations.push(record);
     return true;
   }
 
@@ -396,13 +431,15 @@ export class GoalRunDeclarationTracker {
     switch (event.type) {
       case 'turn_start':
         if (this.#inTurn) {
-          this.#corruptedEvidence = true;
+          this.#runEvidenceCorrupted = true;
         }
         this.#inTurn = true;
-        this.#batchDuplicateCallId = false;
-        this.#startedCalls.clear();
-        this.#endedCalls.clear();
-        this.#executedDeclarations.clear();
+        this.#batchUnmatchedEvent = false;
+        this.#batchDeclarationCollision = false;
+        this.#startedCalls.length = 0;
+        this.#endedCalls.length = 0;
+        this.#startedIdCounts.clear();
+        this.#executedDeclarations.length = 0;
         break;
 
       case 'tool_call_start':
@@ -411,14 +448,24 @@ export class GoalRunDeclarationTracker {
           typeof event.toolCallId !== 'string' ||
           event.toolCallId.length === 0
         ) {
-          this.#corruptedEvidence = true;
+          this.#runEvidenceCorrupted = true;
           return;
         }
-        if (this.#startedCalls.has(event.toolCallId)) {
-          this.#batchDuplicateCallId = true;
-          return;
+        if (
+          isGoalDeclarationToolName(event.toolName) &&
+          this.#enabledDeclarationTools.has(event.toolName)
+        ) {
+          this.#sawAnyDeclarationAttempt = true;
         }
-        this.#startedCalls.set(event.toolCallId, event.toolName);
+        this.#startedCalls.push({
+          toolCallId: event.toolCallId,
+          toolName: event.toolName,
+          closed: false,
+        });
+        this.#startedIdCounts.set(
+          event.toolCallId,
+          (this.#startedIdCounts.get(event.toolCallId) ?? 0) + 1
+        );
         break;
 
       case 'tool_call_end': {
@@ -427,19 +474,28 @@ export class GoalRunDeclarationTracker {
           typeof event.toolCallId !== 'string' ||
           event.toolCallId.length === 0
         ) {
-          this.#corruptedEvidence = true;
+          this.#runEvidenceCorrupted = true;
           return;
         }
-        const startedName = this.#startedCalls.get(event.toolCallId);
         if (
-          startedName === undefined ||
-          startedName !== event.toolName ||
-          this.#endedCalls.has(event.toolCallId)
+          isGoalDeclarationToolName(event.toolName) &&
+          this.#enabledDeclarationTools.has(event.toolName)
         ) {
-          this.#corruptedEvidence = true;
+          this.#sawAnyDeclarationAttempt = true;
+        }
+        const match = this.#startedCalls.find(
+          (entry) =>
+            !entry.closed &&
+            entry.toolCallId === event.toolCallId &&
+            entry.toolName === event.toolName
+        );
+        if (!match) {
+          this.#batchUnmatchedEvent = true;
           return;
         }
-        this.#endedCalls.set(event.toolCallId, {
+        match.closed = true;
+        this.#endedCalls.push({
+          toolCallId: event.toolCallId,
           toolName: event.toolName,
           isError: event.isError,
         });
@@ -457,29 +513,69 @@ export class GoalRunDeclarationTracker {
 
   #finalizeTurnBatch(toolResultCount: number): void {
     if (!this.#inTurn) {
-      this.#corruptedEvidence = true;
+      this.#runEvidenceCorrupted = true;
       return;
     }
     this.#inTurn = false;
 
-    if (
-      this.#corruptedEvidence ||
-      this.#batchDuplicateCallId ||
-      this.#startedCalls.size !== this.#endedCalls.size ||
-      toolResultCount !== this.#endedCalls.size
-    ) {
-      this.#corruptedEvidence = true;
-      if (this.#sawAnyDeclarationRecord || this.#candidate.kind !== 'none') {
+    const allStartedClosed = this.#startedCalls.every((entry) => entry.closed);
+    const countsMatch =
+      toolResultCount === this.#endedCalls.length &&
+      this.#startedCalls.length === this.#endedCalls.length;
+
+    if (!allStartedClosed || !countsMatch || this.#batchUnmatchedEvent) {
+      this.#runEvidenceCorrupted = true;
+      if (this.#sawAnyDeclarationAttempt || this.#candidate.kind !== 'none') {
         this.#candidate = { kind: 'rejected', reason: 'incomplete_evidence' };
       }
       return;
     }
 
+    const hasDuplicateId = [...this.#startedIdCounts.values()].some((count) => count > 1);
+    const batchInvolvedDeclaration =
+      this.#executedDeclarations.length > 0 ||
+      this.#batchDeclarationCollision ||
+      this.#startedCalls.some(
+        (entry) =>
+          isGoalDeclarationToolName(entry.toolName) &&
+          this.#enabledDeclarationTools.has(entry.toolName)
+      );
+
+    if (hasDuplicateId || this.#batchDeclarationCollision) {
+      if (batchInvolvedDeclaration) {
+        this.#runEvidenceCorrupted = true;
+        this.#candidate = { kind: 'rejected', reason: 'incomplete_evidence' };
+        return;
+      }
+      // Single-batch closed ordinary-tool duplicate-ID anomaly: invalidate any earlier
+      // proposal so it can never be resurrected, while keeping later clean batches usable.
+      if (this.#candidate.kind === 'proposal') {
+        this.#candidate = {
+          kind: 'rejected',
+          reason: 'incomplete_evidence',
+          proposal: this.#candidate.proposal,
+        };
+      }
+      return;
+    }
+
+    if (this.#runEvidenceCorrupted) {
+      if (this.#sawAnyDeclarationAttempt || this.#candidate.kind !== 'none') {
+        this.#candidate = { kind: 'rejected', reason: 'incomplete_evidence' };
+      }
+      return;
+    }
+
+    const endedById = new Map<string, EndedToolCallEntry>();
+    for (const endRecord of this.#endedCalls) {
+      endedById.set(endRecord.toolCallId, endRecord);
+    }
+
     const validDeclarations: BuiltInGoalDeclarationRecord[] = [];
-    for (const [toolCallId, execRecord] of this.#executedDeclarations.entries()) {
-      const endRecord = this.#endedCalls.get(toolCallId);
+    for (const execRecord of this.#executedDeclarations) {
+      const endRecord = endedById.get(execRecord.toolCallId);
       if (!endRecord || endRecord.toolName !== execRecord.toolName) {
-        this.#corruptedEvidence = true;
+        this.#runEvidenceCorrupted = true;
         this.#candidate = { kind: 'rejected', reason: 'incomplete_evidence' };
         return;
       }
@@ -489,7 +585,7 @@ export class GoalRunDeclarationTracker {
     }
 
     let failedToolCalls = 0;
-    for (const endRecord of this.#endedCalls.values()) {
+    for (const endRecord of this.#endedCalls) {
       if (endRecord.isError) {
         failedToolCalls += 1;
       }
@@ -531,8 +627,8 @@ export class GoalRunDeclarationTracker {
     readonly settled: boolean;
     readonly aborted: boolean;
   }): GoalTrackerSettlementDecision {
-    if (this.#inTurn || this.#corruptedEvidence) {
-      if (this.#sawAnyDeclarationRecord || this.#candidate.kind !== 'none') {
+    if (this.#inTurn || this.#runEvidenceCorrupted) {
+      if (this.#sawAnyDeclarationAttempt || this.#candidate.kind !== 'none') {
         return { action: 'reject', reason: 'incomplete_evidence' };
       }
       return { action: 'none' };

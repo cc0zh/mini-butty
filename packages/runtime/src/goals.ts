@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { RuntimeError } from './errors.js';
-import { freezeGoalSettlement } from './goalTools.js';
+import { freezeGoalSettlement, isValidGoalDeclarationFinalText } from './goalTools.js';
 import type { SessionRegistry } from './registry.js';
 import {
   isPlainObject,
@@ -1372,6 +1372,15 @@ export function createGoalController(params: {
     },
 
     async settleGoal(options: SettleSessionGoalOptions): Promise<RuntimeGoalSettlement> {
+      if (!isValidGoalDeclarationFinalText(options.text)) {
+        return freezeGoalSettlement({
+          status: 'rejected',
+          reason: 'invalid_declaration_text',
+          goalId: options.expectedGoalId,
+          targetStatus: options.targetStatus,
+          toolName: options.toolName,
+        });
+      }
       try {
         return await goalStore.tryMutate(
           (draft, index) => {

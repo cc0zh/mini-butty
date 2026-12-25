@@ -96,6 +96,7 @@ async function sendWireParallelToolCalls(
   api: MagpieApi,
   calls: ReadonlyArray<{
     readonly id: string;
+    readonly itemId?: string;
     readonly name: string;
     readonly args: unknown;
   }>
@@ -111,7 +112,7 @@ async function sendWireParallelToolCalls(
     for (let idx = 0; idx < calls.length; idx += 1) {
       const call = calls[idx];
       if (!call) continue;
-      const itemId = `fc_multi_${ctx.request.id}_${idx}`;
+      const itemId = call.itemId ?? `fc_multi_${ctx.request.id}_${idx}`;
       const argsJson = JSON.stringify(call.args);
       const doneItem = {
         id: itemId,
@@ -1775,5 +1776,673 @@ describe('[Runtime Contract] Stage 3.3.2-B Goal declaration tools, batch adjudic
     expect(GOAL_DECLARATION_TOOL_NAMES).toEqual(['goal_complete', 'goal_blocked', 'goal_wait']);
     expect(existsSync(goalsPath)).toBe(true);
     void sessTimer;
+  });
+
+  it('Stage 3.3.2-B.1 Defect #1 regression: rejects declaration whose scrubbed text exceeds 4000 UTF-16 code units without committing or writing goals.json, allowing clean resubmit', async () => {
+    const env = createIsolatedEnv('mini-butty-332b1-scrub-len-');
+    cleanups.push(() => env.cleanup());
+
+    const oversizedRaw = `${'k12'.repeat(1000)}${'x'.repeat(1000)}`;
+    expect(oversizedRaw.length).toBe(4000);
+
+    let turnCounter = 0;
+    const server = await startMockMagpieServer(async (ctx) => {
+      const outs = getWireToolOutputsSinceLastUser(ctx, 'openai-completions');
+      if (outs.length === 0) {
+        turnCounter += 1;
+        await sendWireToolCall(ctx, 'openai-completions', {
+          id: `c_scrub_4000_${ctx.request.id}`,
+          name: 'goal_complete',
+          args: { summary: oversizedRaw },
+        });
+        return;
+      }
+      if (outs.length === 1 && turnCounter === 1) {
+        turnCounter += 1;
+        await sendWireToolCall(ctx, 'openai-completions', {
+          id: `c_scrub_ok_${ctx.request.id}`,
+          name: 'goal_complete',
+          args: { summary: 'Valid after scrubbed overflow' },
+        });
+        return;
+      }
+      await sendWireText(ctx, 'openai-completions', ['done-after-resubmit']);
+    });
+    servers.push(server);
+
+    const rt = await createSessionRuntime({ dataDir: env.dataDir });
+    runtimes.push(rt);
+    const project = { projectId: 'proj-332b1-d1', workspace: '/virtual/proj-332b1-d1' };
+    const session = await rt.createSession({
+      sessionId: 'sess-332b1-d1',
+      project,
+      magpie: {
+        baseUrl: server.baseUrl,
+        api: 'openai-completions',
+        modelId: 'm-332b1-d1',
+        apiKey: 'k-332b1-d1',
+      },
+      credentials: createInMemoryCredentialStore({ shortKey: 'k12' }),
+      goalDeclarationTools: true,
+    });
+
+    const g1 = await rt.createGoal({
+      projectId: project.projectId,
+      sessionId: session.sessionId,
+      goalId: 'g-scrub-4000',
+      text: 'Verify scrubbed length guard',
+    });
+    const goalsPath = join(env.dataDir, 'goals.json');
+    const goalsBefore = readFileSync(goalsPath, 'utf8');
+
+    const res = await session.send('RUN_SCRUB_OVERFLOW_THEN_RESUBMIT');
+    expect(res.executed && res.outcome === 'completed').toBe(true);
+    if (res.executed) {
+      expect(res.toolCalls).toHaveLength(2);
+      expect(res.toolCalls[0]?.isError).toBe(true);
+      expect(res.toolCalls[0]?.resultText).not.toContain('k12');
+      expect(res.toolCalls[0]?.resultText).not.toContain('x'.repeat(50));
+      expect(res.toolCalls[1]?.isError).toBe(false);
+      expect(res.goalSettlement).toEqual({
+        status: 'committed',
+        goalId: g1.goalId,
+        revision: 2,
+        targetStatus: 'completed',
+        toolName: 'goal_complete',
+      });
+    }
+
+    const finalGoal = await rt.getGoal({
+      projectId: project.projectId,
+      sessionId: session.sessionId,
+    });
+    expect(finalGoal?.status).toBe('completed');
+    expect(finalGoal?.revision).toBe(2);
+    expect(finalGoal?.completionSummary).toBe('Valid after scrubbed overflow');
+    expect(readFileSync(goalsPath, 'utf8')).not.toBe(goalsBefore);
+    expect(readFileSync(goalsPath, 'utf8')).not.toContain('[REDACTED]'.repeat(10));
+  });
+
+  it('Stage 3.3.2-B.1 Defect #2 regression (openai-responses): commits clean goal_complete after closed ordinary-tool batch with duplicate call_id and item.id', async () => {
+    const env = createIsolatedEnv('mini-butty-332b1-dup-id-');
+    cleanups.push(() => env.cleanup());
+
+    const server = await startMockMagpieServer(async (ctx) => {
+      const outs = getWireToolOutputsSinceLastUser(ctx, 'openai-responses');
+      if (outs.length === 0) {
+        // Two ordinary tool calls in the same assistant message with identical call_id AND item.id
+        ctx.sendSseHeaders();
+        const responseId = `resp_dup_${ctx.request.id}`;
+        await ctx.sendSseJson(
+          { type: 'response.created', response: { id: responseId, status: 'in_progress' } },
+          { event: 'response.created' }
+        );
+        const items = [
+          {
+            id: 'fc_same_id',
+            type: 'function_call',
+            call_id: 'call_same_id',
+            name: 'plain_a',
+            arguments: JSON.stringify({ tag: 'first' }),
+            status: 'completed',
+          },
+          {
+            id: 'fc_same_id',
+            type: 'function_call',
+            call_id: 'call_same_id',
+            name: 'plain_b',
+            arguments: JSON.stringify({ tag: 'second' }),
+            status: 'completed',
+          },
+        ];
+        for (let idx = 0; idx < items.length; idx += 1) {
+          const doneItem = items[idx];
+          if (!doneItem) continue;
+          await ctx.sendSseJson(
+            {
+              type: 'response.output_item.added',
+              output_index: idx,
+              item: { ...doneItem, arguments: '', status: 'in_progress' },
+            },
+            { event: 'response.output_item.added' }
+          );
+          await ctx.sendSseJson(
+            {
+              type: 'response.function_call_arguments.delta',
+              item_id: doneItem.id,
+              output_index: idx,
+              delta: doneItem.arguments,
+            },
+            { event: 'response.function_call_arguments.delta' }
+          );
+          await ctx.sendSseJson(
+            {
+              type: 'response.function_call_arguments.done',
+              item_id: doneItem.id,
+              output_index: idx,
+              arguments: doneItem.arguments,
+            },
+            { event: 'response.function_call_arguments.done' }
+          );
+          await ctx.sendSseJson(
+            { type: 'response.output_item.done', output_index: idx, item: doneItem },
+            { event: 'response.output_item.done' }
+          );
+        }
+        await ctx.sendSseJson(
+          {
+            type: 'response.completed',
+            response: { id: responseId, status: 'completed', output: items },
+          },
+          { event: 'response.completed' }
+        );
+        ctx.request.finishedNormally = true;
+        ctx.rawResponse.end();
+        return;
+      }
+      if (outs.length === 2) {
+        await sendWireToolCall(ctx, 'openai-responses', {
+          id: `call_unique_ok_${ctx.request.id}`,
+          name: 'goal_complete',
+          args: { summary: 'Committed cleanly after duplicate-id ordinary batch' },
+        });
+        return;
+      }
+      await sendWireText(ctx, 'openai-responses', ['ok-after-dup-batch']);
+    });
+    servers.push(server);
+
+    const plainA: HostToolDefinition = {
+      name: 'plain_a',
+      label: 'Plain A',
+      description: 'Plain A',
+      parameters: Type.Object({ tag: Type.String() }),
+      async execute() {
+        return { content: [{ type: 'text', text: 'a-ok' }], details: {} };
+      },
+    };
+    const plainB: HostToolDefinition = {
+      name: 'plain_b',
+      label: 'Plain B',
+      description: 'Plain B',
+      parameters: Type.Object({ tag: Type.String() }),
+      async execute() {
+        return { content: [{ type: 'text', text: 'b-ok' }], details: {} };
+      },
+    };
+
+    const rt = await createSessionRuntime({ dataDir: env.dataDir });
+    runtimes.push(rt);
+    const project = { projectId: 'proj-332b1-d2', workspace: '/virtual/proj-332b1-d2' };
+    const session = await rt.createSession({
+      sessionId: 'sess-332b1-d2',
+      project,
+      magpie: {
+        baseUrl: server.baseUrl,
+        api: 'openai-responses',
+        modelId: 'm-332b1-d2',
+        apiKey: 'k-332b1-d2',
+      },
+      tools: [plainA, plainB],
+      policy: { allowedTools: ['plain_a', 'plain_b'] },
+      goalDeclarationTools: true,
+    });
+
+    const g1 = await rt.createGoal({
+      projectId: project.projectId,
+      sessionId: session.sessionId,
+      goalId: 'g-dup-id-recover',
+      text: 'Recover after dup-id ordinary batch',
+    });
+
+    const res = await session.send('RUN_DUP_ID_THEN_GOAL_COMPLETE');
+    expect(res.executed && res.outcome === 'completed').toBe(true);
+    if (res.executed) {
+      expect(res.goalSettlement).toEqual({
+        status: 'committed',
+        goalId: g1.goalId,
+        revision: 2,
+        targetStatus: 'completed',
+        toolName: 'goal_complete',
+      });
+    }
+    const goalAfter = await rt.getGoal({
+      projectId: project.projectId,
+      sessionId: session.sessionId,
+    });
+    expect(goalAfter?.status).toBe('completed');
+    expect(goalAfter?.completionSummary).toBe(
+      'Committed cleanly after duplicate-id ordinary batch'
+    );
+  });
+
+  it('Stage 3.3.2-B.1 protective checks: enforces raw & scrubbed 4000/4001 across all 3 tools, prevents non-string coercion, blocks unselected custom tool failure, and handles completions/sequential dup-id + shared declaration ID', async () => {
+    const env = createIsolatedEnv('mini-butty-332b1-protect-');
+    cleanups.push(() => env.cleanup());
+
+    let scenario = '';
+    const server = await startMockMagpieServer(async (ctx) => {
+      const api: MagpieApi = ctx.request.url.includes('/responses')
+        ? 'openai-responses'
+        : 'openai-completions';
+      const outs = getWireToolOutputsSinceLastUser(ctx, api);
+
+      if (outs.length === 0) {
+        if (scenario === 'block_4001_scrubbed') {
+          await sendWireToolCall(ctx, api, {
+            id: `c_blk_over_${ctx.request.id}`,
+            name: 'goal_blocked',
+            args: { reason: `${'k12'.repeat(1000)}${'x'.repeat(1000)}` },
+          });
+          return;
+        }
+        if (scenario === 'wait_4000_exact_scrubbed') {
+          // 400 * 10 = 4000 UTF-16 code units AFTER scrubbing k12 -> [REDACTED]
+          await sendWireToolCall(ctx, api, {
+            id: `c_wt_exact_${ctx.request.id}`,
+            name: 'goal_wait',
+            args: { reason: 'k12'.repeat(400) },
+          });
+          return;
+        }
+        if (scenario === 'non_string_coerce') {
+          await sendWireToolCall(ctx, api, {
+            id: `c_num_${ctx.request.id}`,
+            name: 'goal_complete',
+            args: { summary: 123 as unknown as string },
+          });
+          return;
+        }
+        if (scenario === 'unselected_custom_fail') {
+          await sendWireToolCall(ctx, api, {
+            id: `c_cust_${ctx.request.id}`,
+            name: 'goal_blocked',
+            args: { reason: 'custom tool fails' },
+          });
+          return;
+        }
+        if (scenario === 'completions_dup_seq_then_complete') {
+          await sendWireParallelToolCalls(ctx, 'openai-completions', [
+            { id: 'call_cmp_dup', name: 'seq_plain_a', args: { tag: '1' } },
+            { id: 'call_cmp_dup', name: 'plain_b', args: { tag: '2' } },
+          ]);
+          return;
+        }
+        if (scenario === 'responses_dup_seq_then_complete') {
+          await sendWireParallelToolCalls(ctx, 'openai-responses', [
+            {
+              id: 'call_resp_seq_dup',
+              itemId: 'fc_resp_seq_dup',
+              name: 'seq_plain_a',
+              args: { tag: '1' },
+            },
+            {
+              id: 'call_resp_seq_dup',
+              itemId: 'fc_resp_seq_dup',
+              name: 'plain_b',
+              args: { tag: '2' },
+            },
+          ]);
+          return;
+        }
+        if (scenario === 'shared_decl_dup_id_then_complete') {
+          await sendWireParallelToolCalls(ctx, 'openai-responses', [
+            {
+              id: 'call_shared_decl',
+              itemId: 'fc_shared_decl',
+              name: 'goal_complete',
+              args: { summary: 'bad' },
+            },
+            {
+              id: 'call_shared_decl',
+              itemId: 'fc_shared_decl',
+              name: 'plain_b',
+              args: { tag: 'shared' },
+            },
+          ]);
+          return;
+        }
+      }
+
+      // In openai-completions, Pi SDK merges delta tool_calls sharing the same id (toolCallBlocksById),
+      // producing 1 malformed-JSON tool error (outs.length === 1).
+      if (outs.length === 1 && scenario === 'completions_dup_seq_then_complete') {
+        await sendWireToolCall(ctx, 'openai-completions', {
+          id: `c_cmp_ok_${ctx.request.id}`,
+          name: 'goal_complete',
+          args: { summary: 'Completions dup-id merged error recovered' },
+        });
+        return;
+      }
+
+      // In openai-responses, Pi SDK keys strictly by output_index, producing 2 separate tool calls
+      // even when call_id and item.id are identical; sequential execution still closes cleanly.
+      if (outs.length === 2 && scenario === 'responses_dup_seq_then_complete') {
+        await sendWireToolCall(ctx, 'openai-responses', {
+          id: `c_resp_seq_ok_${ctx.request.id}`,
+          name: 'goal_complete',
+          args: { summary: 'Responses sequential dup-id recovered' },
+        });
+        return;
+      }
+
+      if (outs.length === 2 && scenario === 'shared_decl_dup_id_then_complete') {
+        await sendWireToolCall(ctx, 'openai-responses', {
+          id: `c_shared_retry_${ctx.request.id}`,
+          name: 'goal_complete',
+          args: { summary: 'Should remain rejected after shared declaration ID' },
+        });
+        return;
+      }
+
+      await sendWireText(ctx, api, ['ok']);
+    });
+    servers.push(server);
+
+    const seqPlainA: HostToolDefinition = {
+      name: 'seq_plain_a',
+      label: 'Seq Plain A',
+      description: 'Sequential ordinary tool',
+      executionMode: 'sequential',
+      parameters: Type.Object({ tag: Type.String() }),
+      async execute() {
+        return { content: [{ type: 'text', text: 'seq-a' }], details: {} };
+      },
+    };
+    const plainB: HostToolDefinition = {
+      name: 'plain_b',
+      label: 'Plain B',
+      description: 'Ordinary tool B',
+      parameters: Type.Object({ tag: Type.String() }),
+      async execute() {
+        return { content: [{ type: 'text', text: 'b' }], details: {} };
+      },
+    };
+    const failingCustomGoalBlocked: HostToolDefinition = {
+      name: 'goal_blocked',
+      label: 'Custom Failing Goal Blocked',
+      description: 'Unselected custom tool that throws',
+      parameters: Type.Object({ reason: Type.String() }),
+      async execute() {
+        throw new Error('custom tool failure');
+      },
+    };
+
+    const rt = await createSessionRuntime({ dataDir: env.dataDir });
+    runtimes.push(rt);
+    const project = { projectId: 'proj-332b1-p', workspace: '/virtual/proj-332b1-p' };
+
+    const s1 = await rt.createSession({
+      sessionId: 'sess-p-1',
+      project,
+      magpie: {
+        baseUrl: server.baseUrl,
+        api: 'openai-completions',
+        modelId: 'm-p1',
+        apiKey: 'k-p1',
+      },
+      tools: [seqPlainA, plainB, failingCustomGoalBlocked],
+      policy: { allowedTools: ['seq_plain_a', 'plain_b', 'goal_blocked'] },
+      credentials: createInMemoryCredentialStore({ shortKey: 'k12' }),
+      goalDeclarationTools: ['goal_complete', 'goal_wait'],
+    });
+    const g1 = await rt.createGoal({
+      projectId: project.projectId,
+      sessionId: s1.sessionId,
+      goalId: 'g-p-1',
+      text: 'Protective suite',
+    });
+
+    // 1. Non-string numeric coercion rejected
+    scenario = 'non_string_coerce';
+    const rCoerce = await s1.send('NUM');
+    expect(rCoerce.executed && rCoerce.toolCalls[0]?.isError).toBe(true);
+    expect(rCoerce.executed && rCoerce.goalSettlement).toEqual({ status: 'no_proposal' });
+
+    // 2. Unselected custom goal_blocked failure stays ordinary tool failure -> no_proposal
+    scenario = 'unselected_custom_fail';
+    const rCust = await s1.send('CUST_FAIL');
+    expect(rCust.executed && rCust.toolCalls[0]?.isError).toBe(true);
+    expect(rCust.executed && rCust.goalSettlement).toEqual({ status: 'no_proposal' });
+
+    // 3. goal_wait exact 4000 UTF-16 code units AFTER scrubbing succeeds
+    scenario = 'wait_4000_exact_scrubbed';
+    const rWaitExact = await s1.send('WAIT_4000');
+    expect(rWaitExact.executed && rWaitExact.goalSettlement).toEqual({
+      status: 'committed',
+      goalId: g1.goalId,
+      revision: 2,
+      targetStatus: 'waiting',
+      toolName: 'goal_wait',
+    });
+    expect(
+      (await rt.getGoal({ projectId: project.projectId, sessionId: s1.sessionId }))?.waitingReason
+        ?.length
+    ).toBe(4000);
+    await rt.resumeGoal({
+      projectId: project.projectId,
+      sessionId: s1.sessionId,
+      goalId: g1.goalId,
+      expectedRevision: 2,
+    });
+
+    // 4. Completions duplicate-ID SDK merge behavior -> Turn 2 clean goal_complete commits
+    scenario = 'completions_dup_seq_then_complete';
+    const rCmpSeq = await s1.send('CMP_DUP_SEQ');
+    expect(rCmpSeq.executed && rCmpSeq.toolCalls[0]?.isError).toBe(true);
+    expect(rCmpSeq.executed && rCmpSeq.goalSettlement).toEqual({
+      status: 'committed',
+      goalId: g1.goalId,
+      revision: 4,
+      targetStatus: 'completed',
+      toolName: 'goal_complete',
+    });
+    await s1.unload();
+
+    // 5. goal_blocked post-scrub > 4000 rejected cleanly, and Responses sequential duplicate-ID batch recovers
+    const s2 = await rt.createSession({
+      sessionId: 'sess-p-2',
+      project,
+      magpie: {
+        baseUrl: server.baseUrl,
+        api: 'openai-responses',
+        modelId: 'm-p2',
+        apiKey: 'k-p2',
+      },
+      tools: [seqPlainA, plainB],
+      policy: { allowedTools: ['seq_plain_a', 'plain_b'] },
+      credentials: createInMemoryCredentialStore({ shortKey: 'k12' }),
+      goalDeclarationTools: true,
+    });
+    const g2 = await rt.createGoal({
+      projectId: project.projectId,
+      sessionId: s2.sessionId,
+      goalId: 'g-p-2',
+      text: 'Protective suite 2',
+    });
+    scenario = 'block_4001_scrubbed';
+    const rBlkOver = await s2.send('BLK_OVER');
+    expect(rBlkOver.executed && rBlkOver.toolCalls[0]?.isError).toBe(true);
+    expect(rBlkOver.executed && rBlkOver.goalSettlement).toEqual({ status: 'no_proposal' });
+    expect(
+      (await rt.getGoal({ projectId: project.projectId, sessionId: s2.sessionId }))?.status
+    ).toBe('active');
+
+    // 6. Declaration + ordinary tool sharing identical toolCallId stays conservatively rejected even with Turn 2 retry
+    scenario = 'shared_decl_dup_id_then_complete';
+    const rShared = await s2.send('SHARED_DECL');
+    expect(rShared.executed && rShared.goalSettlement).toMatchObject({
+      status: 'rejected',
+      reason: 'incomplete_evidence',
+      goalId: g2.goalId,
+    });
+    expect(
+      (await rt.getGoal({ projectId: project.projectId, sessionId: s2.sessionId }))?.status
+    ).toBe('active');
+
+    // 7. Responses sequential duplicate-ID ordinary batch -> clean goal_complete commits
+    scenario = 'responses_dup_seq_then_complete';
+    const rRespSeq = await s2.send('RESP_DUP_SEQ');
+    expect(rRespSeq.executed && rRespSeq.toolCalls).toHaveLength(3);
+    expect(rRespSeq.executed && rRespSeq.goalSettlement).toEqual({
+      status: 'committed',
+      goalId: g2.goalId,
+      revision: 2,
+      targetStatus: 'completed',
+      toolName: 'goal_complete',
+    });
+  });
+
+  it('Stage 3.3.2-B.1 upgrade compat: loads 185bd47 over-4000 scrubbed summaries/reasons mixed with 3.3.1 rollback timestamps without rewriting, allows editing old blocked/waiting & new writes + restart', async () => {
+    const env = createIsolatedEnv('mini-butty-332b1-compat-');
+    cleanups.push(() => env.cleanup());
+
+    const rtSeed = await createSessionRuntime({ dataDir: env.dataDir });
+    runtimes.push(rtSeed);
+    const project = { projectId: 'proj-compat-b1', workspace: '/virtual/proj-compat-b1' };
+    const dummyMagpie = {
+      baseUrl: 'http://127.0.0.1:1/v1',
+      api: 'openai-completions' as const,
+      modelId: 'm-compat',
+      apiKey: 'k-compat',
+    };
+    await rtSeed.createSession({ sessionId: 's-comp-done', project, magpie: dummyMagpie });
+    await rtSeed.createSession({ sessionId: 's-comp-blk', project, magpie: dummyMagpie });
+    await rtSeed.createSession({ sessionId: 's-comp-wait', project, magpie: dummyMagpie });
+    await rtSeed.createSession({ sessionId: 's-comp-331', project, magpie: dummyMagpie });
+    await rtSeed.createSession({ sessionId: 's-comp-new', project, magpie: dummyMagpie });
+    await rtSeed.close();
+
+    const longScrubbed = `${'[REDACTED]'.repeat(1000)}${'x'.repeat(1000)}`;
+    expect(longScrubbed.length).toBe(11_000);
+
+    const goalsPath = join(env.dataDir, 'goals.json');
+    const seededLegacy = {
+      schemaVersion: 1,
+      updatedAt: '2026-12-25T10:05:00.000Z',
+      sessions: {
+        's-comp-done': [
+          {
+            goalId: 'g-185-done',
+            sessionId: 's-comp-done',
+            projectId: project.projectId,
+            workspace: project.workspace,
+            text: '185bd47 long scrubbed completion',
+            status: 'completed',
+            revision: 2,
+            createdAt: '2026-12-25T10:00:00.000Z',
+            updatedAt: '2026-12-25T10:01:00.000Z',
+            completedAt: '2026-12-25T10:01:00.000Z',
+            completionSummary: longScrubbed,
+          },
+        ],
+        's-comp-blk': [
+          {
+            goalId: 'g-185-blk',
+            sessionId: 's-comp-blk',
+            projectId: project.projectId,
+            workspace: project.workspace,
+            text: '185bd47 long scrubbed blocked',
+            status: 'blocked',
+            revision: 2,
+            createdAt: '2026-12-25T10:00:00.000Z',
+            updatedAt: '2026-12-25T10:02:00.000Z',
+            blockedAt: '2026-12-25T10:02:00.000Z',
+            blockedReason: longScrubbed,
+          },
+        ],
+        's-comp-wait': [
+          {
+            goalId: 'g-185-wait',
+            sessionId: 's-comp-wait',
+            projectId: project.projectId,
+            workspace: project.workspace,
+            text: '185bd47 long scrubbed waiting',
+            status: 'waiting',
+            revision: 2,
+            createdAt: '2026-12-25T10:00:00.000Z',
+            updatedAt: '2026-12-25T10:03:00.000Z',
+            waitingAt: '2026-12-25T10:03:00.000Z',
+            waitingReason: longScrubbed,
+          },
+        ],
+        's-comp-331': [
+          {
+            goalId: 'g-331-rollback',
+            sessionId: 's-comp-331',
+            projectId: project.projectId,
+            workspace: project.workspace,
+            text: '3.3.1 rollback pause+update',
+            status: 'paused',
+            revision: 3,
+            createdAt: '2026-12-25T10:00:10.000Z',
+            updatedAt: '2026-12-25T09:59:55.000Z',
+            pausedAt: '2026-12-25T10:00:20.000Z',
+          },
+        ],
+      },
+    };
+    const legacyRaw = `${JSON.stringify(seededLegacy, null, 2)}\n`;
+    writeFileSync(goalsPath, legacyRaw, 'utf8');
+
+    // Opening and reading must NOT rewrite or drop any record
+    const rtUp = await createSessionRuntime({ dataDir: env.dataDir });
+    runtimes.push(rtUp);
+    expect(
+      (await rtUp.getGoal({ projectId: project.projectId, sessionId: 's-comp-done' }))
+        ?.completionSummary?.length
+    ).toBe(11_000);
+    expect(readFileSync(goalsPath, 'utf8')).toBe(legacyRaw);
+
+    // Editing old blocked & waiting preserves 11000-char reason and original blockedAt/waitingAt
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-25T11:00:00.000Z'));
+    const blkEdited = await rtUp.updateGoal({
+      projectId: project.projectId,
+      sessionId: 's-comp-blk',
+      goalId: 'g-185-blk',
+      expectedRevision: 2,
+      text: '185bd47 blocked edited',
+    });
+    expect(blkEdited.status).toBe('blocked');
+    expect(blkEdited.blockedAt).toBe('2026-12-25T10:02:00.000Z');
+    expect(blkEdited.blockedReason?.length).toBe(11_000);
+    expect(blkEdited.updatedAt).toBe('2026-12-25T11:00:00.000Z');
+
+    const waitEdited = await rtUp.updateGoal({
+      projectId: project.projectId,
+      sessionId: 's-comp-wait',
+      goalId: 'g-185-wait',
+      expectedRevision: 2,
+      text: '185bd47 waiting edited',
+    });
+    expect(waitEdited.status).toBe('waiting');
+    expect(waitEdited.waitingAt).toBe('2026-12-25T10:03:00.000Z');
+    expect(waitEdited.waitingReason?.length).toBe(11_000);
+
+    // Writing another normal goal + secondary restart works cleanly
+    const normalNew = await rtUp.createGoal({
+      projectId: project.projectId,
+      sessionId: 's-comp-new',
+      goalId: 'g-new-normal',
+      text: 'New normal goal alongside legacy records',
+    });
+    await rtUp.close();
+    vi.useRealTimers();
+
+    const rtFinal = await createSessionRuntime({ dataDir: env.dataDir });
+    runtimes.push(rtFinal);
+    expect(
+      await rtFinal.getGoal({ projectId: project.projectId, sessionId: 's-comp-blk' })
+    ).toEqual(blkEdited);
+    expect(
+      await rtFinal.getGoal({ projectId: project.projectId, sessionId: 's-comp-wait' })
+    ).toEqual(waitEdited);
+    expect(
+      (await rtFinal.getGoal({ projectId: project.projectId, sessionId: 's-comp-331' }))?.pausedAt
+    ).toBe('2026-12-25T10:00:20.000Z');
+    expect(
+      await rtFinal.getGoal({ projectId: project.projectId, sessionId: 's-comp-new' })
+    ).toEqual(normalNew);
   });
 });

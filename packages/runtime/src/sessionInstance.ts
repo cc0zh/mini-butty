@@ -1298,6 +1298,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
           active.goalTracker = new GoalRunDeclarationTracker({
             boundGoal,
             enabledDeclarationToolsCount: this.#enabledDeclarationTools.size,
+            enabledDeclarationTools: this.#enabledDeclarationTools,
           });
 
           this.#syncHostGoalToolsVisibility(

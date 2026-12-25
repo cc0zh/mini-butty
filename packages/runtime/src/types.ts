@@ -238,6 +238,7 @@ export type GoalSettlementRejectionReason =
   | 'tool_failed_in_batch'
   | 'tool_failed_after_declaration'
   | 'incomplete_evidence'
+  | 'invalid_declaration_text'
   | 'run_not_completed'
   | 'goal_not_bound'
   | 'goal_not_active'
