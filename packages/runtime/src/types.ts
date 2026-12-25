@@ -61,7 +61,8 @@ export type QueueCancellationReason =
   | 'runtime_closed'
   | 'session_interrupted'
   | 'delivery_withdrawn'
-  | 'goal_stale';
+  | 'goal_stale'
+  | 'user_preempted';
 
 export interface SessionQueueConfig {
   /** Behavior when session is busy (active run, active compaction, or draining). Default: `'queue'`. */
@@ -260,6 +261,59 @@ export interface RuntimeGoalSettlement {
   readonly reason?: GoalSettlementRejectionReason;
 }
 
+export interface GoalAutoContinuationConfig {
+  /** Explicitly opt in to automatic Goal continuation after settled runs. Default: `false`. */
+  readonly enabled?: boolean;
+  /**
+   * Maximum consecutive automatic continuation runs in a single chain (excluding the initiating
+   * user run). Default: `25`. Must be a positive safe integer >= 1.
+   */
+  readonly maxConsecutiveRuns?: number;
+  /**
+   * Maximum model-issued tool calls (`tool_call_start`) allowed within a single automatic
+   * continuation run before controlled abort stops the tool loop. Default: `25`.
+   * Must be a positive safe integer >= 1.
+   */
+  readonly maxToolCallsPerRun?: number;
+}
+
+export type GoalAutoContinuationStopReason =
+  | 'disabled'
+  | 'runtime_closed'
+  | 'session_unloaded'
+  | 'not_prompt_run'
+  | 'not_executed'
+  | 'run_not_completed'
+  | 'run_not_settled'
+  | 'session_interrupted'
+  | 'run_aborted'
+  | 'max_tool_calls_per_run'
+  | 'goal_not_bound'
+  | 'goal_completed'
+  | 'goal_blocked'
+  | 'goal_waiting'
+  | 'goal_paused'
+  | 'goal_cancelled'
+  | 'goal_not_active'
+  | 'goal_changed'
+  | 'declaration_rejected'
+  | 'declaration_channel_unavailable'
+  | 'declaration_denied'
+  | 'max_consecutive_runs'
+  | 'user_input_pending'
+  | 'session_busy';
+
+export type RuntimeRunOrigin = 'user' | 'internal_continuation';
+
+export interface RuntimeRunAutoContinuationStatus {
+  readonly origin: RuntimeRunOrigin;
+  readonly status: 'scheduled' | 'stopped';
+  readonly reason?: GoalAutoContinuationStopReason;
+  readonly goalId?: string;
+  readonly goalRevision?: number;
+  readonly consecutiveRuns: number;
+}
+
 export interface RuntimeHostSessionOptions {
   readonly project: RuntimeProjectContext;
   readonly magpie: MagpieConfig;
@@ -283,6 +337,11 @@ export interface RuntimeHostSessionOptions {
    * and `goalTools` visibility set without expanding user tool allowlists.
    */
   readonly goalDeclarationTools?: boolean | readonly GoalDeclarationToolName[];
+  /**
+   * Explicit opt-in for automatic Goal continuation after settled runs. Default: disabled (`false`).
+   * Requires `goalDeclarationTools` to enable at least `'goal_complete'` (never auto-grants tools).
+   */
+  readonly goalAutoContinuation?: boolean | GoalAutoContinuationConfig;
   /** Optional background credentials injected strictly on host tool execution side. */
   readonly credentials?: RuntimeCredentialStore;
   readonly redaction?: HostRedactionOptions;
@@ -441,7 +500,8 @@ export type RuntimeStatusEventType =
   | 'delivery_cancelled'
   | 'run_started'
   | 'run_finished'
-  | 'run_settled';
+  | 'run_settled'
+  | 'goal_auto_continuation_stopped';
 
 export type RuntimeExecutionDetailEventType =
   'tool_started' | 'tool_finished' | 'compaction_started' | 'compaction_finished';
@@ -559,6 +619,14 @@ export type RuntimeEvent =
       readonly compacted?: boolean;
       readonly errorCode?: RuntimeErrorCode;
       readonly goalSettlement?: RuntimeGoalSettlement;
+      readonly autoContinuation?: RuntimeRunAutoContinuationStatus;
+    })
+  | (RuntimeEventBase & {
+      readonly type: 'goal_auto_continuation_stopped';
+      readonly reason: GoalAutoContinuationStopReason;
+      readonly goalId?: string;
+      readonly goalRevision?: number;
+      readonly consecutiveRuns: number;
     })
   | (RuntimeEventBase & {
       readonly type: 'tool_started';

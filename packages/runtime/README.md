@@ -138,3 +138,20 @@
 - **包内单次内部续跑入口（`runInternalContinuation`）**：仅在包内（`src/sessionInstance.ts`，不从 `@mini-butty/runtime` 公开导出）提供受控单次执行入口，强制绑定已成功提交的 `active` 目标 `(expectedGoalId, expectedGoalRevision)`，完全复用现有内存 FIFO 队列、`DeliveryLedger`（含不同来源同 `deliveryId` 冲突检测）、Host 权限与异步撤权守卫、按轮目标快照、内置声明结算与生命周期事件。若排队期间或入 Host 前绑定目标不再满足活跃与精确版本要求，自动以 `cancellationReason: 'goal_stale'` 安全取消（零模型/工具请求，零 JSONL 落盘）。
 - **可证恢复边界记录与兼容性**：每次运行在写入 `in_flight` 前通过 Engine `readPersistedBranchBaseline` 记录当前持久化分支基线（已知空历史 `{ kind: 'empty' }` 或确切持久化尾 `leafId`）并随 `activeRun.baseline` / `interruption.baseline` 持久化（无 `baseline` 字段的旧版 `index.json` 保持完全兼容）。显式 `resolveInterruption({ strategy: 'discard-unsettled-turn' })` 严格按 `baseline` 仅舍弃该次未结算尾部，保护此前所有用户消息、助手回复及未关联 `custom_message`；若基线无法证明（如混杂历史无基线、基线不在当前活跃分支、基线后存在 `compaction`/`branch_summary` 或跨界编辑），则明确抛出 `UNSETTLED_BOUNDARY_UNPROVABLE` 拒绝破坏性舍弃并完整保留历史，绝不擅自 `acknowledge` 或自动重放。
 - **范围限制**：阶段 3.3.3-A 仅建立单次受控续跑输入与恢复基础，不包含自动调度循环、预算、无进展算法、唤醒、Task/秘书或 `runId`→`entryId` 完整映射。
+
+15. **显式启用、受控有限的 Goal 自动续跑（阶段 3.3.3-B）**
+
+- **显式开启方式与权限前置（`RuntimeHostSessionOptions.goalAutoContinuation`）**：
+  - 默认关闭（`false`）；仅当在 `createSession` / `openSession` 中显式传入 `goalAutoContinuation: true` 或 `{ enabled: true, maxConsecutiveRuns?, maxToolCallsPerRun? }` 时启用。
+  - 启用要求 `goalDeclarationTools` 已启用且至少包含 `'goal_complete'`（否则抛出 `INVALID_CONFIG`），绝不自动授予或扩大任何工具权限；运行前及每次续跑前均校验 `'goal_complete'` 未被永久撤权或隐藏。
+  - 仅由外部有效用户输入（`send` / `deliver`）实际执行结算后触发续跑链；`createGoal`、`updateGoal`、`pauseGoal`、`resumeGoal`、`openSession`、`resolveInterruption`、查询、`subscribe`、手动 `compact`、去重重试或单凭 `active + idle` 均绝不自行发模型请求。普通 `send` / `deliver` 仅等待自身本轮结算，不阻塞等待整条自动续跑链。
+- **用户优先与抢占边界**：
+  - 自动续跑不占用内存 FIFO 用户队列名额，在当前用户 FIFO 队列全空、让出当前微任务/调度轮并再次复核最后边界后才调度 `runInternalContinuation`。
+  - 若用户在 `run_finished`、`run_settled`（同步或微任务）、`await send()` 后立即再发、以及内部续跑尚未进入 Host 的 `pre_host`（等待 `index.json` 写盘）或 `run_started` 期间发起新请求，尚未进入 Host 的自动续跑会被立即抢占取消（`user_preempted` / `user_input_pending`，零 Host 执行与零模型请求），且无论 `busyPolicy` 为 `'reject'` 还是 `'queue'`，都不会挤掉本可接受的第一条用户输入或使其误报 `SESSION_BUSY` / `QUEUE_FULL`。一旦自动续跑已真正进入 Host（`in_host`），则沿用原有 `queue` / `reject` 与 `abort()` 契约，不擅自打断已开始的工具。
+- **叫停、失效与再启动语义**：
+  - `session.abort()` 为明确全局叫停（含两轮之间让出窗口、`pre_host`、`run_started`、`in_host` 及 `host_finished` 收尾期间）：立即终止待触发与在途续跑且不改变已承诺的 Goal 状态；`pauseGoal` / `cancelGoal` / `updateGoal` / `revokeTool('goal_complete')` 仅使当前续跑资格立即失效，不冒充 `abort()` 清空用户排队消息。
+  - 任何已停止、到限、中断、失败、被拒或被叫停的旧链不会因自身回调、暂停恢复、恢复中断、手动压缩、去重重试或 `unload` + `openSession` 擅自重启；仅当用户主动发出新的有效 `send` / `deliver` 时才会按新起链重新开始。
+- **有限硬上限、终止原因与已知边界（`src/goalAutoContinuation.ts`）**：
+  - **连续自动 Run 上限（`maxConsecutiveRuns`）**：默认 `25`（正整数，测试可配置低值），计量单位为单条续跑链内连续自动执行的内部续跑 Run 次数（不含触发该链的用户输入 Run）；达到上限后立即停止并保持 `idle`，由上层从 `run_settled.autoContinuation`（或前序 `pre_host` / 让出窗口取消时的 `goal_auto_continuation_stopped` 事件）读取精确终止原因（如 `max_consecutive_runs`、`max_tool_calls_per_run`、`goal_completed`、`goal_blocked`、`goal_waiting`、`goal_paused`、`goal_cancelled`、`goal_changed`、`declaration_rejected`、`declaration_denied`、`declaration_channel_unavailable`、`user_input_pending`、`run_aborted`、`run_not_completed`、`session_interrupted` 等）。
+  - **单次自动 Run 内工具调用上界（`maxToolCallsPerRun`）**：默认 `25`（正整数），计量单位为单次自动续跑 Run 内 `tool_call_start` 触发次数。一旦超过 `maxToolCallsPerRun`，在进入第 `maxToolCallsPerRun + 1` 次真实工具执行前通过受控 `AbortController` / `AgentSession.abort()` 立即中止当前 Run：后续工具与后续回合模型请求均不再发出，当前 Run 以 `outcome: 'aborted', settled: true, sessionStatus: 'idle'` 收敛（不标记 `interrupted`、不提交 Goal 声明），并终止续跑链（`max_tool_calls_per_run`）。注：同一并行工具批次中早于超限调用已进入异步 `execute` 的工具通过共享 `AbortSignal` 协同中止，单次工具内部耗时仍受其对 `signal` 响应性与网关 `timeoutMs` 约束。
+  - **范围限制**：仅提供上述单实例内存基础保险；跨重启累计预算、连续无进展检测、复杂重复指纹、定时唤醒、秘书编排工作流与 `runId`→`entryId` 映射留待后续阶段。

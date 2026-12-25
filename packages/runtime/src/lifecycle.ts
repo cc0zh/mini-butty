@@ -75,12 +75,17 @@ export interface ActiveRunHandle {
   readonly hostInstance: ExecutionHostSession;
   readonly abortController: AbortController;
   readonly continuationTarget?: ContinuationGoalTarget;
+  readonly autoContinuationDepth?: number;
   baseline?: PersistedTurnBaseline;
   executionStage: ActiveExecutionStage;
   goalBound?: boolean;
   boundGoal?: SessionGoal | undefined;
   goalInvalidated?: boolean;
   goalTracker?: GoalRunDeclarationTracker;
+  preemptedByUser?: boolean;
+  userAborted?: boolean;
+  toolCallCount?: number;
+  toolCallLimitExceeded?: boolean;
   /** Resolved once pre-host cancellation or host execution + index settlement complete. */
   readonly done: DeferredSignal<void>;
 }
@@ -107,6 +112,7 @@ export interface QueuedSendItem {
   readonly id: string;
   readonly input: string;
   readonly continuationTarget?: ContinuationGoalTarget;
+  readonly autoContinuationDepth?: number;
   readonly transientContext: readonly TransientContextItem[] | undefined;
   readonly signal: AbortSignal | undefined;
   readonly onEvent: ((event: EngineEvent) => void) | undefined;

@@ -9,6 +9,7 @@ import {
 } from '@mini-butty/engine';
 import { RuntimeError } from './errors.js';
 import { buildSessionInterruptedPayload, RuntimeEventDispatcher } from './events.js';
+import { resolveGoalAutoContinuationConfig } from './goalAutoContinuation.js';
 import { createGoalController, SerializedGoalStore } from './goals.js';
 import { type GoalDeclarationSink, normalizeGoalDeclarationTools } from './goalTools.js';
 import { resolveQueueConfig } from './lifecycle.js';
@@ -317,6 +318,10 @@ export async function createSessionRuntime(
       const enabledDeclarationTools = normalizeGoalDeclarationTools(
         createOptions.goalDeclarationTools
       );
+      const autoContinuationConfig = resolveGoalAutoContinuationConfig(
+        createOptions.goalAutoContinuation,
+        enabledDeclarationTools
+      );
       const goalTools = new Set<string>([...userGoalTools, ...enabledDeclarationTools]);
       const goalToolGuard: GoalToolAuthorizationGuard = {};
       const goalDeclarationSink: GoalDeclarationSink = {};
@@ -423,6 +428,7 @@ export async function createSessionRuntime(
           goalToolGuard,
           enabledDeclarationTools,
           goalDeclarationSink,
+          autoContinuationConfig,
           getActiveGoal: () => goalStore.getActiveGoalForSession(sessionId),
           getGoalById: (goalId) => goalStore.getGoalForSession(sessionId, goalId),
           settleGoal: goalController.settleGoal,
@@ -463,6 +469,10 @@ export async function createSessionRuntime(
       const userGoalTools = normalizeGoalTools(openOptions.goalTools);
       const enabledDeclarationTools = normalizeGoalDeclarationTools(
         openOptions.goalDeclarationTools
+      );
+      const autoContinuationConfig = resolveGoalAutoContinuationConfig(
+        openOptions.goalAutoContinuation,
+        enabledDeclarationTools
       );
       const goalTools = new Set<string>([...userGoalTools, ...enabledDeclarationTools]);
       const goalToolGuard: GoalToolAuthorizationGuard = {};
@@ -566,6 +576,7 @@ export async function createSessionRuntime(
           goalToolGuard,
           enabledDeclarationTools,
           goalDeclarationSink,
+          autoContinuationConfig,
           getActiveGoal: () => goalStore.getActiveGoalForSession(sessionId),
           getGoalById: (goalId) => goalStore.getGoalForSession(sessionId, goalId),
           settleGoal: goalController.settleGoal,

@@ -6,6 +6,7 @@ import {
 import { RuntimeError, type RuntimeErrorCode } from './errors.js';
 import { validateIdentifier } from './storage.js';
 import type {
+  GoalAutoContinuationStopReason,
   InterruptionReason,
   PersistedSessionStatus,
   QueueCancellationReason,
@@ -14,6 +15,7 @@ import type {
   RuntimeEventType,
   RuntimeExecutionDetailEventType,
   RuntimeGoalSettlement,
+  RuntimeRunAutoContinuationStatus,
   RuntimeSubscribeOptions,
   RuntimeUnsubscribe,
 } from './types.js';
@@ -323,6 +325,7 @@ export type BuildRunSettledPayloadParams =
       readonly interrupted: boolean;
       readonly errorCode?: RuntimeErrorCode;
       readonly goalSettlement?: RuntimeGoalSettlement;
+      readonly autoContinuation?: RuntimeRunAutoContinuationStatus;
     }
   | {
       readonly projectId: string;
@@ -355,6 +358,9 @@ export function buildRunSettledPayload(params: BuildRunSettledPayloadParams): Ru
       ...(params.goalSettlement !== undefined
         ? { goalSettlement: Object.freeze({ ...params.goalSettlement }) }
         : {}),
+      ...(params.autoContinuation !== undefined
+        ? { autoContinuation: Object.freeze({ ...params.autoContinuation }) }
+        : {}),
     };
   }
   return {
@@ -369,6 +375,25 @@ export function buildRunSettledPayload(params: BuildRunSettledPayloadParams): Ru
     interrupted: params.interrupted,
     ...(params.compacted !== undefined ? { compacted: params.compacted } : {}),
     ...(params.errorCode !== undefined ? { errorCode: params.errorCode } : {}),
+  };
+}
+
+export function buildGoalAutoContinuationStoppedPayload(params: {
+  readonly projectId: string;
+  readonly sessionId: string;
+  readonly reason: GoalAutoContinuationStopReason;
+  readonly goalId?: string;
+  readonly goalRevision?: number;
+  readonly consecutiveRuns: number;
+}): RuntimeEventPayload {
+  return {
+    type: 'goal_auto_continuation_stopped',
+    projectId: params.projectId,
+    sessionId: params.sessionId,
+    reason: params.reason,
+    ...(params.goalId !== undefined ? { goalId: params.goalId } : {}),
+    ...(params.goalRevision !== undefined ? { goalRevision: params.goalRevision } : {}),
+    consecutiveRuns: params.consecutiveRuns,
   };
 }
 

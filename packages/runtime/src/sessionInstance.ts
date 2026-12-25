@@ -36,6 +36,7 @@ import {
 import { RuntimeError, type RuntimeErrorCode } from './errors.js';
 import {
   buildDeliveryTerminalPayload,
+  buildGoalAutoContinuationStoppedPayload,
   buildRunFinishedPayload,
   buildRunSettledPayload,
   buildRunStartedPayload,
@@ -44,6 +45,14 @@ import {
   type RuntimeEventPayload,
   sanitizeRuntimeErrorCode,
 } from './events.js';
+import {
+  evaluatePendingAutoContinuationGate,
+  evaluatePostRunAutoContinuation,
+  isDeclarationToolDeniedInRun,
+  mapCancellationReasonToStopReason,
+  mapGoalMismatchToStopReason,
+  type ResolvedGoalAutoContinuationConfig,
+} from './goalAutoContinuation.js';
 import type { SettleSessionGoalOptions } from './goals.js';
 import {
   type BuiltInGoalDeclarationRecord,
@@ -83,6 +92,7 @@ import {
   validateIdentifier,
 } from './storage.js';
 import type {
+  GoalAutoContinuationStopReason,
   GoalDeclarationToolName,
   InterruptionReason,
   PersistedInterruptionInfo,
@@ -97,6 +107,8 @@ import type {
   RuntimeGoalSettlement,
   RuntimeHostSessionOptions,
   RuntimeQueuedDelivery,
+  RuntimeRunAutoContinuationStatus,
+  RuntimeRunOrigin,
   RuntimeSendOptions,
   RuntimeSendResult,
   RuntimeSession,
@@ -392,6 +404,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
   readonly #goalToolGuard: GoalToolAuthorizationGuard;
   readonly #enabledDeclarationTools: ReadonlySet<GoalDeclarationToolName>;
   readonly #goalDeclarationSink: GoalDeclarationSink;
+  readonly #autoContinuationConfig: ResolvedGoalAutoContinuationConfig;
   readonly #getActiveGoal: () => SessionGoal | undefined;
   readonly #getGoalById: (goalId: string) => SessionGoal | undefined;
   readonly #settleGoal: (options: SettleSessionGoalOptions) => Promise<RuntimeGoalSettlement>;
@@ -400,6 +413,18 @@ export class RuntimeSessionImpl implements RuntimeSession {
   #record: PersistedSessionRecord;
   #state: SessionLifecycleState;
   #eventsClosed = false;
+  #abortEpoch = 0;
+  #autoContinuationEpoch = 0;
+  #activeDispatchAutoDepth: number | undefined;
+  #pendingAutoContinuation:
+    | {
+        readonly epoch: number;
+        readonly abortEpoch: number;
+        readonly target: ContinuationGoalTarget;
+        readonly nextConsecutiveRuns: number;
+        readonly timer: ReturnType<typeof setImmediate>;
+      }
+    | undefined;
   readonly #instanceGrantedTools: Set<string>;
   readonly #queue: QueuedSendItem[] = [];
   readonly #deliveryLedger = new DeliveryLedger();
@@ -415,6 +440,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
     readonly goalToolGuard: GoalToolAuthorizationGuard;
     readonly enabledDeclarationTools: ReadonlySet<GoalDeclarationToolName>;
     readonly goalDeclarationSink: GoalDeclarationSink;
+    readonly autoContinuationConfig?: ResolvedGoalAutoContinuationConfig;
     readonly getActiveGoal: () => SessionGoal | undefined;
     readonly getGoalById: (goalId: string) => SessionGoal | undefined;
     readonly settleGoal: (options: SettleSessionGoalOptions) => Promise<RuntimeGoalSettlement>;
@@ -437,6 +463,11 @@ export class RuntimeSessionImpl implements RuntimeSession {
     this.#goalToolGuard = params.goalToolGuard;
     this.#enabledDeclarationTools = params.enabledDeclarationTools;
     this.#goalDeclarationSink = params.goalDeclarationSink;
+    this.#autoContinuationConfig = params.autoContinuationConfig ?? {
+      enabled: false,
+      maxConsecutiveRuns: 25,
+      maxToolCallsPerRun: 25,
+    };
     this.#getActiveGoal = params.getActiveGoal;
     this.#getGoalById = params.getGoalById;
     this.#settleGoal = params.settleGoal;
@@ -533,6 +564,9 @@ export class RuntimeSessionImpl implements RuntimeSession {
     if (this.#state.phase === 'resolving' && this.#state.resolving.candidateHost) {
       this.#state.resolving.candidateHost.revokeTool(toolName);
     }
+    if (toolName === 'goal_complete') {
+      this.#cancelPendingAutoContinuation('declaration_channel_unavailable', true);
+    }
     return true;
   }
 
@@ -546,6 +580,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
     if (this.#state.phase === 'resolving' && this.#state.resolving.candidateHost) {
       this.#state.resolving.candidateHost.revokeAllTools();
     }
+    this.#cancelPendingAutoContinuation('declaration_channel_unavailable', true);
   }
 
   getInterruption(): PersistedInterruptionInfo | undefined {
@@ -647,6 +682,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
       readonly compacted?: boolean;
       readonly errorCode?: RuntimeErrorCode;
       readonly goalSettlement?: RuntimeGoalSettlement;
+      readonly autoContinuation?: RuntimeRunAutoContinuationStatus;
     }
   ): void {
     if (active.kind === 'prompt') {
@@ -664,6 +700,9 @@ export class RuntimeSessionImpl implements RuntimeSession {
           interrupted: fields.interrupted,
           ...(fields.errorCode !== undefined ? { errorCode: fields.errorCode } : {}),
           ...(fields.goalSettlement !== undefined ? { goalSettlement: fields.goalSettlement } : {}),
+          ...(fields.autoContinuation !== undefined
+            ? { autoContinuation: fields.autoContinuation }
+            : {}),
         })
       );
       return;
@@ -763,10 +802,12 @@ export class RuntimeSessionImpl implements RuntimeSession {
     kind: 'prompt' | 'compact',
     externalSignal: AbortSignal | undefined,
     deliveryId?: string,
-    continuationTarget?: ContinuationGoalTarget
+    continuationTarget?: ContinuationGoalTarget,
+    autoContinuationDepth?: number
   ): { readonly handle: ActiveRunHandle; readonly cleanupSignal: () => void } {
     const abortController = new AbortController();
     const onExternalAbort = (): void => {
+      handle.userAborted = true;
       abortController.abort();
     };
     externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
@@ -779,6 +820,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
       hostInstance: this.#hostSession,
       abortController,
       ...(continuationTarget !== undefined ? { continuationTarget } : {}),
+      ...(autoContinuationDepth !== undefined ? { autoContinuationDepth } : {}),
       executionStage: 'pre_host',
       goalBound: false,
       boundGoal: undefined,
@@ -791,6 +833,123 @@ export class RuntimeSessionImpl implements RuntimeSession {
         externalSignal?.removeEventListener('abort', onExternalAbort);
       },
     };
+  }
+
+  #isDeclarationChannelAvailableForAutoContinuation(
+    latestActiveGoal: SessionGoal | undefined
+  ): boolean {
+    if (
+      !this.#enabledDeclarationTools.has('goal_complete') ||
+      !this.#instanceGrantedTools.has('goal_complete') ||
+      !this.#hostSession.isToolGranted('goal_complete')
+    ) {
+      return false;
+    }
+    if (latestActiveGoal !== undefined && latestActiveGoal.status === 'active') {
+      return this.#hostSession.getVisibleTools().includes('goal_complete');
+    }
+    return true;
+  }
+
+  #cancelPendingAutoContinuation(
+    reason: GoalAutoContinuationStopReason,
+    emitStopEvent: boolean
+  ): void {
+    const pending = this.#pendingAutoContinuation;
+    if (!pending) {
+      return;
+    }
+    clearImmediate(pending.timer);
+    this.#pendingAutoContinuation = undefined;
+    this.#autoContinuationEpoch += 1;
+    if (emitStopEvent && !this.#eventsClosed && !this.#isRuntimeClosed()) {
+      const phase = this.#phase();
+      if (phase !== 'unloading' && phase !== 'unloaded') {
+        this.#emit(
+          buildGoalAutoContinuationStoppedPayload({
+            projectId: this.projectId,
+            sessionId: this.sessionId,
+            reason,
+            goalId: pending.target.goalId,
+            goalRevision: pending.target.revision,
+            consecutiveRuns: Math.max(0, pending.nextConsecutiveRuns - 1),
+          })
+        );
+      }
+    }
+  }
+
+  #armAutoContinuation(target: ContinuationGoalTarget, nextConsecutiveRuns: number): void {
+    this.#cancelPendingAutoContinuation('session_busy', false);
+    this.#autoContinuationEpoch += 1;
+    const epoch = this.#autoContinuationEpoch;
+    const abortEpoch = this.#abortEpoch;
+    const timer = setImmediate(() => {
+      this.#dispatchPendingAutoContinuation(epoch, abortEpoch);
+    });
+    this.#pendingAutoContinuation = {
+      epoch,
+      abortEpoch,
+      target,
+      nextConsecutiveRuns,
+      timer,
+    };
+  }
+
+  #dispatchPendingAutoContinuation(epoch: number, expectedAbortEpoch: number): void {
+    const pending = this.#pendingAutoContinuation;
+    if (!pending || pending.epoch !== epoch) {
+      return;
+    }
+    this.#pendingAutoContinuation = undefined;
+
+    const currentActiveGoal = this.#getActiveGoal();
+    const latestGoal = currentActiveGoal ?? this.#getGoalById(pending.target.goalId);
+    const gate = evaluatePendingAutoContinuationGate({
+      enabled: this.#autoContinuationConfig.enabled,
+      maxConsecutiveRuns: this.#autoContinuationConfig.maxConsecutiveRuns,
+      nextConsecutiveRuns: pending.nextConsecutiveRuns,
+      target: pending.target,
+      runtimeClosed: this.#isRuntimeClosed(),
+      sessionUnloaded: this.#phase() === 'unloading' || this.#phase() === 'unloaded',
+      aborted: expectedAbortEpoch !== this.#abortEpoch,
+      sessionPhase: this.#phase(),
+      userQueueLength: this.#queue.length,
+      latestGoal,
+      declarationChannelAvailable:
+        this.#isDeclarationChannelAvailableForAutoContinuation(latestGoal),
+    });
+
+    if (!gate.shouldStart) {
+      if (!this.#eventsClosed && !this.#isRuntimeClosed()) {
+        const phase = this.#phase();
+        if (phase !== 'unloading' && phase !== 'unloaded') {
+          this.#emit(
+            buildGoalAutoContinuationStoppedPayload({
+              projectId: this.projectId,
+              sessionId: this.sessionId,
+              reason: gate.reason,
+              goalId: pending.target.goalId,
+              goalRevision: pending.target.revision,
+              consecutiveRuns: Math.max(0, pending.nextConsecutiveRuns - 1),
+            })
+          );
+        }
+      }
+      return;
+    }
+
+    this.#activeDispatchAutoDepth = pending.nextConsecutiveRuns;
+    let continuationPromise: Promise<RuntimeSendResult>;
+    try {
+      continuationPromise = runInternalContinuation(this, {
+        expectedGoalId: pending.target.goalId,
+        expectedGoalRevision: pending.target.revision,
+      });
+    } finally {
+      this.#activeDispatchAutoDepth = undefined;
+    }
+    continuationPromise.catch(() => undefined);
   }
 
   #matchesContinuationTarget(target: ContinuationGoalTarget): boolean {
@@ -819,9 +978,15 @@ export class RuntimeSessionImpl implements RuntimeSession {
     readonly callerSignalAborted?: () => boolean;
   }): QueueCancellationReason | undefined {
     const phase = this.#phase();
+    const isAutoRun = params.active.autoContinuationDepth !== undefined;
+    const isContinuation = params.active.continuationTarget !== undefined;
     const staleGoal =
       params.active.continuationTarget !== undefined &&
       !this.#matchesContinuationTarget(params.active.continuationTarget);
+    const preemptedByUser =
+      isContinuation && (params.active.preemptedByUser === true || this.#queue.length > 0);
+    const channelUnavailable =
+      isAutoRun && !this.#isDeclarationChannelAvailableForAutoContinuation(this.#getActiveGoal());
     const cancelled =
       params.isItemCancelled?.() ||
       params.active.abortController.signal.aborted ||
@@ -829,7 +994,9 @@ export class RuntimeSessionImpl implements RuntimeSession {
       this.#hostSession !== params.active.hostInstance ||
       phase !== 'running' ||
       this.#isRuntimeClosed() ||
-      staleGoal;
+      preemptedByUser ||
+      staleGoal ||
+      channelUnavailable;
     if (!cancelled) {
       return undefined;
     }
@@ -842,7 +1009,14 @@ export class RuntimeSessionImpl implements RuntimeSession {
     if (params.callerSignalAborted?.() && phase !== 'aborting') {
       return 'caller_signal_aborted';
     }
-    if (staleGoal && phase === 'running' && !params.active.abortController.signal.aborted) {
+    if (preemptedByUser && phase === 'running' && !params.active.abortController.signal.aborted) {
+      return 'user_preempted';
+    }
+    if (
+      (staleGoal || channelUnavailable) &&
+      phase === 'running' &&
+      !params.active.abortController.signal.aborted
+    ) {
       return 'goal_stale';
     }
     return 'session_aborted';
@@ -931,6 +1105,22 @@ export class RuntimeSessionImpl implements RuntimeSession {
   }
 
   onGoalCommitted(latestActiveGoal: SessionGoal | undefined): void {
+    const pending = this.#pendingAutoContinuation;
+    if (pending) {
+      const matchesPending =
+        latestActiveGoal !== undefined &&
+        latestActiveGoal.status === 'active' &&
+        latestActiveGoal.goalId === pending.target.goalId &&
+        latestActiveGoal.revision === pending.target.revision;
+      if (!matchesPending) {
+        const latestForPending = latestActiveGoal ?? this.#getGoalById(pending.target.goalId);
+        this.#cancelPendingAutoContinuation(
+          mapGoalMismatchToStopReason(pending.target, latestForPending),
+          true
+        );
+      }
+    }
+
     if (this.#goalTools.size === 0) {
       return;
     }
@@ -980,6 +1170,20 @@ export class RuntimeSessionImpl implements RuntimeSession {
     readonly finalizeNonCommittedGoal?: (
       result: TResult | undefined
     ) => RuntimeGoalSettlement | undefined;
+    readonly evaluateAutoContinuationOnSettled?: (params: {
+      readonly result: TResult;
+      readonly goalSettlement: RuntimeGoalSettlement | undefined;
+      readonly abortEpochAtStart: number;
+    }) => RuntimeRunAutoContinuationStatus | undefined;
+    readonly buildStoppedAutoContinuation?: (
+      reason: GoalAutoContinuationStopReason
+    ) => RuntimeRunAutoContinuationStatus | undefined;
+    readonly buildPreHostStoppedAutoContinuation?: (
+      reason: QueueCancellationReason | 'pre_exec_write_failed'
+    ) => RuntimeRunAutoContinuationStatus | undefined;
+    readonly onPreHostCancelledStoppedAutoContinuation?: (
+      reason: QueueCancellationReason | 'pre_exec_write_failed'
+    ) => void;
     readonly onPreExecCancelled: (reason: QueueCancellationReason) => TResult;
     readonly onDeliverySettled?: (
       outcome:
@@ -992,6 +1196,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
     ) => void;
   }): Promise<TResult> {
     const { active, cleanupSignal, runOnHost, onPreExecCancelled, onDeliverySettled } = params;
+    const abortEpochAtStart = this.#abortEpoch;
     const { resolvedDir, resolvedFile } = resolveAndVerifySessionPaths(this.#dataDir, this.#record);
     const deliveryId = active.kind === 'prompt' ? active.deliveryId : undefined;
     const baseRun = {
@@ -1033,6 +1238,8 @@ export class RuntimeSessionImpl implements RuntimeSession {
         const errorCode = sanitizeRuntimeErrorCode(revertError) ?? 'WRITE_FAILED';
         onDeliverySettled?.({ kind: 'rejected', error: revertError });
         if (hadEmittedRunStarted) {
+          const autoContinuation =
+            params.buildPreHostStoppedAutoContinuation?.('pre_exec_write_failed');
           this.#emitRunSettled(active, {
             outcome: 'failed',
             settled: false,
@@ -1040,18 +1247,22 @@ export class RuntimeSessionImpl implements RuntimeSession {
             interrupted: true,
             ...compactFallbackFlag,
             errorCode,
+            ...(autoContinuation !== undefined ? { autoContinuation } : {}),
           });
-        } else if (deliveryId !== undefined) {
-          this.#emit(
-            buildDeliveryTerminalPayload({
-              projectId: this.projectId,
-              sessionId: this.sessionId,
-              deliveryId,
-              runId: active.runId,
-              reason: 'pre_exec_write_failed',
-              errorCode,
-            })
-          );
+        } else {
+          params.onPreHostCancelledStoppedAutoContinuation?.('pre_exec_write_failed');
+          if (deliveryId !== undefined) {
+            this.#emit(
+              buildDeliveryTerminalPayload({
+                projectId: this.projectId,
+                sessionId: this.sessionId,
+                deliveryId,
+                runId: active.runId,
+                reason: 'pre_exec_write_failed',
+                errorCode,
+              })
+            );
+          }
         }
         this.#emitSessionInterrupted('unknown_state', active.runId, deliveryId);
         throw revertError;
@@ -1060,23 +1271,28 @@ export class RuntimeSessionImpl implements RuntimeSession {
       const cancelledResult = onPreExecCancelled(reason);
       onDeliverySettled?.({ kind: 'resolved', status: 'aborted', result: cancelledResult });
       if (hadEmittedRunStarted) {
+        const autoContinuation = params.buildPreHostStoppedAutoContinuation?.(reason);
         this.#emitRunSettled(active, {
           outcome: 'aborted',
           settled: true,
           sessionStatus: 'idle',
           interrupted: false,
           ...compactFallbackFlag,
+          ...(autoContinuation !== undefined ? { autoContinuation } : {}),
         });
-      } else if (deliveryId !== undefined) {
-        this.#emit(
-          buildDeliveryTerminalPayload({
-            projectId: this.projectId,
-            sessionId: this.sessionId,
-            deliveryId,
-            runId: active.runId,
-            reason,
-          })
-        );
+      } else {
+        params.onPreHostCancelledStoppedAutoContinuation?.(reason);
+        if (deliveryId !== undefined) {
+          this.#emit(
+            buildDeliveryTerminalPayload({
+              projectId: this.projectId,
+              sessionId: this.sessionId,
+              deliveryId,
+              runId: active.runId,
+              reason,
+            })
+          );
+        }
       }
       return cancelledResult;
     };
@@ -1116,6 +1332,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
           this.#state = { phase: 'idle' };
         }
         onDeliverySettled?.({ kind: 'rejected', error: preExecWriteError });
+        params.onPreHostCancelledStoppedAutoContinuation?.('pre_exec_write_failed');
         if (deliveryId !== undefined) {
           const errorCode = sanitizeRuntimeErrorCode(preExecWriteError);
           this.#emit(
@@ -1218,6 +1435,11 @@ export class RuntimeSessionImpl implements RuntimeSession {
           const finalResult =
             goalSettlement !== undefined ? ({ ...result, goalSettlement } as TResult) : result;
           onDeliverySettled?.({ kind: 'resolved', status: result.outcome, result: finalResult });
+          const autoContinuation = params.evaluateAutoContinuationOnSettled?.({
+            result,
+            goalSettlement,
+            abortEpochAtStart,
+          });
           this.#emitRunSettled(active, {
             outcome: result.outcome,
             settled: true,
@@ -1225,6 +1447,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
             interrupted: false,
             ...compactedField,
             ...(goalSettlement !== undefined ? { goalSettlement } : {}),
+            ...(autoContinuation !== undefined ? { autoContinuation } : {}),
           });
           return finalResult;
         } catch (settlementWriteError) {
@@ -1236,6 +1459,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
           );
           this.#record = buildInterruptedSessionRecord(this.#record, transcriptCreated, info);
           const goalSettlement = params.finalizeNonCommittedGoal?.(result);
+          const autoContinuation = params.buildStoppedAutoContinuation?.('session_interrupted');
           onDeliverySettled?.({ kind: 'rejected', error: settlementWriteError });
           this.#emitRunSettled(active, {
             outcome: 'failed',
@@ -1245,6 +1469,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
             ...compactedField,
             errorCode: sanitizeRuntimeErrorCode(settlementWriteError) ?? 'WRITE_FAILED',
             ...(goalSettlement !== undefined ? { goalSettlement } : {}),
+            ...(autoContinuation !== undefined ? { autoContinuation } : {}),
           });
           this.#emitSessionInterrupted('unknown_state', active.runId, deliveryId);
           throw settlementWriteError;
@@ -1259,6 +1484,11 @@ export class RuntimeSessionImpl implements RuntimeSession {
       ).catch(() => undefined);
 
       const nonCommittedGoal = params.finalizeNonCommittedGoal?.(hasHostError ? undefined : result);
+      const autoContinuation = params.buildStoppedAutoContinuation?.(
+        active.userAborted || abortEpochAtStart !== this.#abortEpoch
+          ? 'run_aborted'
+          : 'session_interrupted'
+      );
       const finalUnsettledResult =
         !hasHostError && result && nonCommittedGoal !== undefined
           ? ({ ...result, goalSettlement: nonCommittedGoal } as TResult)
@@ -1281,6 +1511,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
         ...compactedField,
         ...(hostErrorCode !== undefined ? { errorCode: hostErrorCode } : {}),
         ...(nonCommittedGoal !== undefined ? { goalSettlement: nonCommittedGoal } : {}),
+        ...(autoContinuation !== undefined ? { autoContinuation } : {}),
       });
       this.#emitSessionInterrupted(interruptReason, active.runId, deliveryId);
 
@@ -1329,7 +1560,8 @@ export class RuntimeSessionImpl implements RuntimeSession {
         'prompt',
         next.signal,
         next.deliveryId,
-        next.continuationTarget
+        next.continuationTarget,
+        next.autoContinuationDepth
       );
       this.#deliveryLedger.markRunning(next.deliveryId);
       this.#state = { phase: 'running', active: handle };
@@ -1437,6 +1669,18 @@ export class RuntimeSessionImpl implements RuntimeSession {
             onEvent: (event: EngineEvent) => {
               if (!item.settled && this.#canDeliverEventsFor(active)) {
                 active.goalTracker?.onEngineEvent(event);
+                if (
+                  event.type === 'tool_call_start' &&
+                  active.autoContinuationDepth !== undefined &&
+                  this.#autoContinuationConfig.enabled
+                ) {
+                  const nextToolCount = (active.toolCallCount ?? 0) + 1;
+                  active.toolCallCount = nextToolCount;
+                  if (nextToolCount > this.#autoContinuationConfig.maxToolCallsPerRun) {
+                    active.toolCallLimitExceeded = true;
+                    active.abortController.abort();
+                  }
+                }
                 this.#emitHostDetailEvent(active, event);
                 if (observer) {
                   return observer(event);
@@ -1518,6 +1762,164 @@ export class RuntimeSessionImpl implements RuntimeSession {
             settled: runResult?.settled ?? false,
             aborted: active.abortController.signal.aborted,
           }),
+        evaluateAutoContinuationOnSettled: ({ result, goalSettlement, abortEpochAtStart }) => {
+          if (!this.#autoContinuationConfig.enabled) {
+            return undefined;
+          }
+          const origin: RuntimeRunOrigin =
+            active.autoContinuationDepth !== undefined ? 'internal_continuation' : 'user';
+          const consecutiveRuns = active.autoContinuationDepth ?? 0;
+          const boundTarget = active.boundGoal
+            ? { goalId: active.boundGoal.goalId, revision: active.boundGoal.revision }
+            : active.continuationTarget;
+          const currentActiveGoal = this.#getActiveGoal();
+          const latestGoal =
+            currentActiveGoal ??
+            (boundTarget !== undefined ? this.#getGoalById(boundTarget.goalId) : undefined);
+
+          const decision = evaluatePostRunAutoContinuation({
+            enabled: this.#autoContinuationConfig.enabled,
+            maxConsecutiveRuns: this.#autoContinuationConfig.maxConsecutiveRuns,
+            currentConsecutiveRuns: consecutiveRuns,
+            runtimeClosed: this.#isRuntimeClosed(),
+            sessionUnloaded: this.#phase() === 'unloading' || this.#phase() === 'unloaded',
+            runKind: active.kind,
+            executed: hasEnteredHostExecution(active.executionStage),
+            outcome: result.outcome,
+            settled: result.settled,
+            aborted: active.abortController.signal.aborted,
+            userAborted: active.userAborted === true || abortEpochAtStart !== this.#abortEpoch,
+            toolCallLimitReached: active.toolCallLimitExceeded === true,
+            sessionStatus: this.status,
+            interrupted: this.status === 'interrupted',
+            boundGoal: boundTarget,
+            latestGoal,
+            goalSettlement,
+            declarationToolDeniedInRun: isDeclarationToolDeniedInRun(result.toolCalls),
+            declarationChannelAvailable:
+              this.#isDeclarationChannelAvailableForAutoContinuation(latestGoal),
+            userQueueLength: this.#queue.length,
+          });
+
+          if (decision.shouldContinue) {
+            this.#armAutoContinuation(decision.target, decision.nextConsecutiveRuns);
+            return {
+              origin,
+              status: 'scheduled',
+              goalId: decision.target.goalId,
+              goalRevision: decision.target.revision,
+              consecutiveRuns,
+            };
+          }
+          return {
+            origin,
+            status: 'stopped',
+            reason: decision.reason,
+            ...(boundTarget !== undefined
+              ? { goalId: boundTarget.goalId, goalRevision: boundTarget.revision }
+              : {}),
+            consecutiveRuns,
+          };
+        },
+        buildStoppedAutoContinuation: (reason) => {
+          if (!this.#autoContinuationConfig.enabled) {
+            return undefined;
+          }
+          const origin: RuntimeRunOrigin =
+            active.autoContinuationDepth !== undefined ? 'internal_continuation' : 'user';
+          const consecutiveRuns = active.autoContinuationDepth ?? 0;
+          const boundTarget = active.boundGoal
+            ? { goalId: active.boundGoal.goalId, revision: active.boundGoal.revision }
+            : active.continuationTarget;
+          return {
+            origin,
+            status: 'stopped',
+            reason,
+            ...(boundTarget !== undefined
+              ? { goalId: boundTarget.goalId, goalRevision: boundTarget.revision }
+              : {}),
+            consecutiveRuns,
+          };
+        },
+        buildPreHostStoppedAutoContinuation: (cancelReason) => {
+          if (!this.#autoContinuationConfig.enabled) {
+            return undefined;
+          }
+          const origin: RuntimeRunOrigin =
+            active.autoContinuationDepth !== undefined ? 'internal_continuation' : 'user';
+          const consecutiveRuns =
+            active.autoContinuationDepth !== undefined
+              ? Math.max(0, active.autoContinuationDepth - 1)
+              : 0;
+          const boundTarget = active.continuationTarget;
+          const currentActiveGoal = this.#getActiveGoal();
+          const latestGoal =
+            currentActiveGoal ??
+            (boundTarget !== undefined ? this.#getGoalById(boundTarget.goalId) : undefined);
+          let stopReason = mapCancellationReasonToStopReason(cancelReason, boundTarget, latestGoal);
+          if (
+            cancelReason === 'goal_stale' &&
+            boundTarget !== undefined &&
+            latestGoal !== undefined &&
+            latestGoal.status === 'active' &&
+            latestGoal.goalId === boundTarget.goalId &&
+            latestGoal.revision === boundTarget.revision &&
+            !this.#isDeclarationChannelAvailableForAutoContinuation(latestGoal)
+          ) {
+            stopReason = 'declaration_channel_unavailable';
+          }
+          return {
+            origin,
+            status: 'stopped',
+            reason: stopReason,
+            ...(boundTarget !== undefined
+              ? { goalId: boundTarget.goalId, goalRevision: boundTarget.revision }
+              : {}),
+            consecutiveRuns,
+          };
+        },
+        onPreHostCancelledStoppedAutoContinuation: (cancelReason) => {
+          if (
+            !this.#autoContinuationConfig.enabled ||
+            active.autoContinuationDepth === undefined ||
+            this.#eventsClosed ||
+            this.#isRuntimeClosed()
+          ) {
+            return;
+          }
+          const phaseNow = this.#phase();
+          if (phaseNow === 'unloading' || phaseNow === 'unloaded') {
+            return;
+          }
+          const boundTarget = active.continuationTarget;
+          const currentActiveGoal = this.#getActiveGoal();
+          const latestGoal =
+            currentActiveGoal ??
+            (boundTarget !== undefined ? this.#getGoalById(boundTarget.goalId) : undefined);
+          let stopReason = mapCancellationReasonToStopReason(cancelReason, boundTarget, latestGoal);
+          if (
+            cancelReason === 'goal_stale' &&
+            boundTarget !== undefined &&
+            latestGoal !== undefined &&
+            latestGoal.status === 'active' &&
+            latestGoal.goalId === boundTarget.goalId &&
+            latestGoal.revision === boundTarget.revision &&
+            !this.#isDeclarationChannelAvailableForAutoContinuation(latestGoal)
+          ) {
+            stopReason = 'declaration_channel_unavailable';
+          }
+          this.#emit(
+            buildGoalAutoContinuationStoppedPayload({
+              projectId: this.projectId,
+              sessionId: this.sessionId,
+              reason: stopReason,
+              ...(boundTarget !== undefined
+                ? { goalId: boundTarget.goalId, goalRevision: boundTarget.revision }
+                : {}),
+              consecutiveRuns: Math.max(0, active.autoContinuationDepth - 1),
+            })
+          );
+        },
         onPreExecCancelled: (reason) => {
           preExecCancellationReason = reason;
           return {
@@ -1692,7 +2094,30 @@ export class RuntimeSessionImpl implements RuntimeSession {
       );
     }
 
-    if (this.isBusy) {
+    const hasUnenteredAutoContinuation =
+      this.#state.phase === 'running' &&
+      this.#state.active.continuationTarget !== undefined &&
+      !hasEnteredHostExecution(this.#state.active.executionStage) &&
+      !this.#state.active.userAborted &&
+      !this.#state.active.abortController.signal.aborted;
+
+    if (origin.kind === 'user' && hasUnenteredAutoContinuation) {
+      if (this.#queue.length > 0) {
+        if (busyPolicy === 'reject') {
+          throw new RuntimeError(
+            'SESSION_BUSY',
+            `RuntimeSession "${this.sessionId}" is busy and busyPolicy is "reject".`
+          );
+        }
+        const effectiveQueueLength = this.#queue.length - 1;
+        if (effectiveQueueLength >= this.#queueConfig.maxQueueSize) {
+          throw new RuntimeError(
+            'QUEUE_FULL',
+            `RuntimeSession "${this.sessionId}" queue is full (maxQueueSize=${this.#queueConfig.maxQueueSize}).`
+          );
+        }
+      }
+    } else if (this.isBusy) {
       if (busyPolicy === 'reject') {
         throw new RuntimeError(
           'SESSION_BUSY',
@@ -1755,11 +2180,14 @@ export class RuntimeSessionImpl implements RuntimeSession {
     );
 
     const signal = options?.signal;
+    const autoContinuationDepth =
+      origin.kind === 'internal_continuation' ? this.#activeDispatchAutoDepth : undefined;
     const item: QueuedSendItem = {
       deliveryId,
       id: runId,
       input: inputText,
       ...(origin.kind === 'internal_continuation' ? { continuationTarget: origin.targetGoal } : {}),
+      ...(autoContinuationDepth !== undefined ? { autoContinuationDepth } : {}),
       transientContext: transientContextSnapshot,
       signal,
       onEvent: options?.onEvent,
@@ -1794,6 +2222,16 @@ export class RuntimeSessionImpl implements RuntimeSession {
       payloadDigest,
       settlement: settlementPromise,
     });
+    if (origin.kind === 'user') {
+      this.#cancelPendingAutoContinuation('user_input_pending', true);
+      if (
+        this.#state.phase === 'running' &&
+        this.#state.active.continuationTarget !== undefined &&
+        !hasEnteredHostExecution(this.#state.active.executionStage)
+      ) {
+        this.#state.active.preemptedByUser = true;
+      }
+    }
     this.#queue.push(item);
 
     if (this.#phase() === 'idle') {
@@ -1894,6 +2332,8 @@ export class RuntimeSessionImpl implements RuntimeSession {
       );
     }
 
+    this.#cancelPendingAutoContinuation('session_busy', true);
+
     const runId = (options?.runId ?? randomUUID()).trim() || randomUUID();
     const { handle: active, cleanupSignal } = this.#createActiveHandle(
       runId,
@@ -1949,6 +2389,9 @@ export class RuntimeSessionImpl implements RuntimeSession {
       return { clearedQueueCount: 0, abortedActiveRun: false };
     }
 
+    this.#abortEpoch += 1;
+    this.#cancelPendingAutoContinuation('run_aborted', true);
+
     const clearedQueueCount = this.#cancelQueuedItems('session_aborted');
 
     if (state.phase === 'idle' || state.phase === 'interrupted' || state.phase === 'resolving') {
@@ -1956,6 +2399,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
     }
 
     const active = state.active;
+    active.userAborted = true;
     if (state.phase === 'running') {
       this.#state = { phase: 'aborting', active };
     }
@@ -2186,6 +2630,11 @@ export class RuntimeSessionImpl implements RuntimeSession {
       reason: unloadReason,
     });
 
+    this.#abortEpoch += 1;
+    this.#cancelPendingAutoContinuation(
+      internalOptions?.fromRuntimeClose ? 'runtime_closed' : 'session_unloaded',
+      false
+    );
     this.#cancelQueuedItems(cancelReason);
     this.#deliveryLedger.clear();
     this.#instanceGrantedTools.clear();
@@ -2235,12 +2684,39 @@ export class RuntimeSessionImpl implements RuntimeSession {
               settled: false,
               aborted: true,
             });
+            const hungAutoContinuation =
+              this.#autoContinuationConfig.enabled && activeBeforeUnload.kind === 'prompt'
+                ? {
+                    origin: (activeBeforeUnload.autoContinuationDepth !== undefined
+                      ? 'internal_continuation'
+                      : 'user') as RuntimeRunOrigin,
+                    status: 'stopped' as const,
+                    reason: (internalOptions?.fromRuntimeClose
+                      ? 'runtime_closed'
+                      : 'session_unloaded') as GoalAutoContinuationStopReason,
+                    ...(activeBeforeUnload.boundGoal !== undefined
+                      ? {
+                          goalId: activeBeforeUnload.boundGoal.goalId,
+                          goalRevision: activeBeforeUnload.boundGoal.revision,
+                        }
+                      : activeBeforeUnload.continuationTarget !== undefined
+                        ? {
+                            goalId: activeBeforeUnload.continuationTarget.goalId,
+                            goalRevision: activeBeforeUnload.continuationTarget.revision,
+                          }
+                        : {}),
+                    consecutiveRuns: activeBeforeUnload.autoContinuationDepth ?? 0,
+                  }
+                : undefined;
             this.#emitRunSettled(activeBeforeUnload, {
               outcome: 'unknown',
               settled: false,
               sessionStatus: 'interrupted',
               interrupted: true,
               ...(hungGoalSettlement !== undefined ? { goalSettlement: hungGoalSettlement } : {}),
+              ...(hungAutoContinuation !== undefined
+                ? { autoContinuation: hungAutoContinuation }
+                : {}),
             });
             this.#emitSessionInterrupted(
               'unsettled_run',
