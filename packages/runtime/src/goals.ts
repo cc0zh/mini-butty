@@ -971,6 +971,27 @@ export interface SettleSessionGoalOptions {
   readonly isInvalidated?: () => boolean;
 }
 
+export interface PauseGoalIfMatchOptions {
+  readonly sessionId: string;
+  readonly expectedGoalId: string;
+  readonly expectedRevision: number;
+  readonly canCommit: () => boolean;
+  readonly isInvalidated?: () => boolean;
+}
+
+export type PauseGoalIfMatchResult =
+  | { readonly status: 'paused'; readonly goal: SessionGoal }
+  | { readonly status: 'write_failed'; readonly errorCode: 'WRITE_FAILED' }
+  | {
+      readonly status: 'skipped';
+      readonly reason:
+        | 'aborted_or_preempted'
+        | 'runtime_closed'
+        | 'goal_not_found'
+        | 'goal_not_active'
+        | 'goal_conflict';
+    };
+
 export interface GoalController {
   createGoal(options: CreateSessionGoalOptions): Promise<SessionGoal>;
   getGoal(options: GetSessionGoalOptions): Promise<SessionGoal | undefined>;
@@ -978,6 +999,7 @@ export interface GoalController {
   listGoals(filter?: ListSessionGoalsFilter): Promise<readonly SessionGoal[]>;
   updateGoal(options: UpdateSessionGoalOptions): Promise<SessionGoal>;
   pauseGoal(options: TransitionSessionGoalOptions): Promise<SessionGoal>;
+  pauseGoalIfMatch(options: PauseGoalIfMatchOptions): Promise<PauseGoalIfMatchResult>;
   resumeGoal(options: TransitionSessionGoalOptions): Promise<SessionGoal>;
   cancelGoal(options: TransitionSessionGoalOptions): Promise<SessionGoal>;
   settleGoal(options: SettleSessionGoalOptions): Promise<RuntimeGoalSettlement>;
@@ -1417,6 +1439,94 @@ export function createGoalController(params: {
           };
         },
       });
+    },
+
+    async pauseGoalIfMatch(options: PauseGoalIfMatchOptions): Promise<PauseGoalIfMatchResult> {
+      try {
+        return await goalStore.tryMutate<PauseGoalIfMatchResult>(
+          (draft, index) => {
+            if (!options.canCommit()) {
+              return {
+                commit: false,
+                result: { status: 'skipped', reason: 'aborted_or_preempted' } as const,
+              };
+            }
+
+            const sessionRecord = index.sessions[options.sessionId];
+            if (!sessionRecord) {
+              return {
+                commit: false,
+                result: { status: 'skipped', reason: 'goal_not_found' } as const,
+              };
+            }
+
+            const list = draft.sessions[options.sessionId];
+            const idx = list ? list.findIndex((g) => g.goalId === options.expectedGoalId) : -1;
+            if (!list || idx < 0) {
+              return {
+                commit: false,
+                result: { status: 'skipped', reason: 'goal_not_found' } as const,
+              };
+            }
+
+            const existing = list[idx];
+            if (!existing) {
+              return {
+                commit: false,
+                result: { status: 'skipped', reason: 'goal_not_found' } as const,
+              };
+            }
+
+            if (existing.status !== 'active') {
+              return {
+                commit: false,
+                result: { status: 'skipped', reason: 'goal_not_active' } as const,
+              };
+            }
+
+            if (existing.revision !== options.expectedRevision || options.isInvalidated?.()) {
+              return {
+                commit: false,
+                result: { status: 'skipped', reason: 'goal_conflict' } as const,
+              };
+            }
+
+            const now = resolveMonotonicGoalTimestamp(existing);
+            const next: SessionGoal = {
+              ...existing,
+              status: 'paused',
+              revision: existing.revision + 1,
+              updatedAt: now,
+              pausedAt: now,
+            };
+            validateGoalTimestampsAndStatus(next);
+            list[idx] = next;
+
+            return {
+              commit: true,
+              result: { status: 'paused', goal: cloneFrozenGoal(next) } as const,
+            };
+          },
+          {
+            onCommitted: (result, committed) => {
+              if (result.status === 'paused') {
+                onSessionGoalCommitted?.(
+                  options.sessionId,
+                  getActiveGoalFromSnapshot(committed, options.sessionId)
+                );
+              }
+            },
+          }
+        );
+      } catch (error) {
+        if (error instanceof RuntimeError && error.code === 'WRITE_FAILED') {
+          return { status: 'write_failed', errorCode: 'WRITE_FAILED' };
+        }
+        if (error instanceof RuntimeError && error.code === 'RUNTIME_CLOSED') {
+          return { status: 'skipped', reason: 'runtime_closed' };
+        }
+        throw error;
+      }
     },
 
     async resumeGoal(options: TransitionSessionGoalOptions): Promise<SessionGoal> {

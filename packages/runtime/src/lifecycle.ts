@@ -76,6 +76,7 @@ export interface ActiveRunHandle {
   readonly abortController: AbortController;
   readonly continuationTarget?: ContinuationGoalTarget;
   readonly autoContinuationDepth?: number;
+  readonly noProgressCorrection?: boolean;
   baseline?: PersistedTurnBaseline;
   executionStage: ActiveExecutionStage;
   goalBound?: boolean;
@@ -113,6 +114,7 @@ export interface QueuedSendItem {
   readonly input: string;
   readonly continuationTarget?: ContinuationGoalTarget;
   readonly autoContinuationDepth?: number;
+  readonly noProgressCorrection?: boolean;
   readonly transientContext: readonly TransientContextItem[] | undefined;
   readonly signal: AbortSignal | undefined;
   readonly onEvent: ((event: EngineEvent) => void) | undefined;

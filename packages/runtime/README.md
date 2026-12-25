@@ -154,4 +154,23 @@
 - **有限硬上限、终止原因与已知边界（`src/goalAutoContinuation.ts`）**：
   - **连续自动 Run 上限（`maxConsecutiveRuns`）**：默认 `25`（正整数，测试可配置低值），计量单位为单条续跑链内连续自动执行的内部续跑 Run 次数（不含触发该链的用户输入 Run）；达到上限后立即停止并保持 `idle`，由上层从 `run_settled.autoContinuation`（或前序 `pre_host` / 让出窗口取消时的 `goal_auto_continuation_stopped` 事件）读取精确终止原因（如 `max_consecutive_runs`、`max_tool_calls_per_run`、`goal_completed`、`goal_blocked`、`goal_waiting`、`goal_paused`、`goal_cancelled`、`goal_changed`、`declaration_rejected`、`declaration_denied`、`declaration_channel_unavailable`、`user_input_pending`、`run_aborted`、`run_not_completed`、`session_interrupted` 等）。
   - **单次自动 Run 内工具调用上界（`maxToolCallsPerRun`）**：默认 `25`（正整数），计量单位为单次自动续跑 Run 内 `tool_call_start` 触发次数。一旦超过 `maxToolCallsPerRun`，在进入第 `maxToolCallsPerRun + 1` 次真实工具执行前通过受控 `AbortController` / `AgentSession.abort()` 立即中止当前 Run：后续工具与后续回合模型请求均不再发出，当前 Run 以 `outcome: 'aborted', settled: true, sessionStatus: 'idle'` 收敛（不标记 `interrupted`、不提交 Goal 声明），并终止续跑链（`max_tool_calls_per_run`）。注：同一并行工具批次中早于超限调用已进入异步 `execute` 的工具通过共享 `AbortSignal` 协同中止，单次工具内部耗时仍受其对 `signal` 响应性与网关 `timeoutMs` 约束。
-  - **范围限制**：仅提供上述单实例内存基础保险；跨重启累计预算、连续无进展检测、复杂重复指纹、定时唤醒、秘书编排工作流与 `runId`→`entryId` 映射留待后续阶段。
+  - **范围限制**：阶段 3.3.3-B 仅提供上述单实例内存基础保险；跨重启累计预算、定时唤醒、秘书编排工作流与 `runId`→`entryId` 映射留待后续阶段（连续无进展保护见 3.3.3-C）。
+
+16. **基础无进展检测与安全暂停保护（阶段 3.3.3-C）**
+
+- **适用范围与计数单位（`src/goalAutoContinuation.ts`）**：
+  - 仅在显式启用 `goalAutoContinuation` 且 3.3.3-B 判定同一续跑链可继续时生效；无需用户新增必填配置参数。
+  - 严格按**已完成且成功结算（`outcome: 'completed'`, `settled: true`, `executed: true`）的整轮内部自动续跑 Run** 计数，绝不按 SSE 分片、工具回填或单次 HTTP 请求数计数。
+  - 外部有效用户输入触发的首轮 Run（`origin: 'user'`）绝不计入无进展空转，仅在最终回复非空时提供对照基准；当尚无基准时，自动续跑产出的第一条非空新回复建立基准，本身不算重复。
+  - 仅在当前已加载 `RuntimeSession` 内存维护链内有界状态（连续无进展轮数与规范化非空回复的 SHA-256 摘要，不保存原文、工具参数或敏感信息，不额外写入 `index.json` / `goals.json` / JSONL）。
+- **可判断与不可判断的进展边界**：
+  - **无进展证据**：本自动 Run 无成功工具活动（`toolCalls` 为空或全部 `isError: true`）且满足以下之一：（a）最终可见助手回复为空或仅空白字符；（b）最终可见助手回复与上一可比较非空回复连续相同（仅对 `\r\n`→`\n` 及首尾空白做保守规范化，严格保留数字、大小写、内部空白、标点与中文等有意义差异）。
+  - **清零条件**：只要本自动 Run 存在至少一次成功工具调用（`!isError`，即使尾答为空或重复状态文本），或无成功工具但产出了与上一基准不同的实质非空新回复，即清零连续无进展计数；**注意**：清零无进展计数**不重置** 3.3.3-B 的 `maxConsecutiveRuns` 与 `maxToolCallsPerRun` 硬上限。
+  - **不做复杂猜测的边界**：对于持续成功调用工具但语义上原地踏步的情况（如重复查询同一只读状态），Runtime 不做工具参数/结果指纹猜测，交由 3.3.3-B 的 `maxConsecutiveRuns`（默认 25）与 `maxToolCallsPerRun`（默认 25）硬上限兜底。
+- **两段阈值、纠偏与安全暂停（默认阈值 `2` / `3`）**：
+  - **连续第 2 次无进展（`NO_PROGRESS_CORRECTION_THRESHOLD = 2`）**：仅当 3.3.3-B 允许继续下一自动轮时，通过既有 `transientContext`（label `goal-no-progress-guidance`）在下一轮附带一次简短非授权纠偏提示（要求改变做法或如实说明阻碍，禁止虚报完成）；若已达 `maxConsecutiveRuns`、被用户抢占或不再允许续跑，则直接停跑且不发送额外请求。该提示不写入用户历史或 JSONL，同轮工具回填时按 Engine `transientContext` 规则仅注入一次。
+  - **连续第 3 次无进展（`NO_PROGRESS_STOP_THRESHOLD = 3`）**：立即停止自动推进（不再发下一请求），先确保会话回到 `idle`；若当前不存在更高优先级终止条件且同一 `(goalId, revision)` 仍为 `active`，则在 `SerializedGoalStore` 串行队列内原子复核 `(goalId, revision, active)` 与未抢占/未中止状态后，复用既有 `paused` 状态持久化暂停（不造 `GoalResult`），并在 `run_settled.autoContinuation` 报告 `reason: 'no_progress'` 与 `goalPaused: true`。调用方随后可通过既有 `resumeGoal`（零模型请求）显式恢复并由新用户输入重新开链。
+  - **暂停写失败兜底**：若 `goals.json` 原子写入失败（`WRITE_FAILED`），保持原 Goal 状态与 `revision` 不变（不谎报 `paused`、不造 `GoalResult`、不将正常 `idle` 会话误标 `interrupted`），同时确保不再自动续跑，并在 `run_settled.autoContinuation` 报告 `reason: 'no_progress', goalPaused: false, errorCode: 'WRITE_FAILED'`；恢复时排查存储写权限/磁盘问题后手动调用 `pauseGoal`/`updateGoal`/`cancelGoal`，或 `unload()` + `openSession()`（零请求）并由新用户输入接管。
+- **终止优先级与用户优先隔离**：
+  - 已有安全、目标与用户决定严格优先于 `no_progress`：依次优先判定 `disabled` → `runtime_closed` → `session_unloaded` → `not_prompt_run` → `not_executed` → `run_aborted`（含 `userAborted`）→ `max_tool_calls_per_run` → `session_interrupted` → `run_not_settled` → `run_not_completed` → `goal_not_bound` → `goal_completed`/`goal_blocked`/`goal_waiting` → `declaration_rejected` → `declaration_denied` → `goal_changed`/`goal_paused`/`goal_cancelled` → `declaration_channel_unavailable` → `user_input_pending` → `no_progress` → `max_consecutive_runs`。因此用户排入新消息、目标版本并发变更、主动 `abort()` 或已触发声明结算时绝不会误暂停新目标或旧目标。
+  - 任何已受理的新有效用户输入开启全新链（清除/隔离旧链计数与待发纠偏提示）；去重重试、冲突投递、被拒收调用或排队后撤回均不会凭空开链或污染当前链；`abort()`、`compact()`、`unload()` + `openSession()` 或 `pauseGoal`→`resumeGoal` 均不会复活旧链。

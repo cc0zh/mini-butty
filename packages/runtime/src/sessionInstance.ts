@@ -46,14 +46,21 @@ import {
   sanitizeRuntimeErrorCode,
 } from './events.js';
 import {
+  evaluateNoProgressTurn,
   evaluatePendingAutoContinuationGate,
   evaluatePostRunAutoContinuation,
   isDeclarationToolDeniedInRun,
   mapCancellationReasonToStopReason,
   mapGoalMismatchToStopReason,
+  NO_PROGRESS_CORRECTION_CONTENT,
+  NO_PROGRESS_CORRECTION_LABEL,
   type ResolvedGoalAutoContinuationConfig,
 } from './goalAutoContinuation.js';
-import type { SettleSessionGoalOptions } from './goals.js';
+import type {
+  PauseGoalIfMatchOptions,
+  PauseGoalIfMatchResult,
+  SettleSessionGoalOptions,
+} from './goals.js';
 import {
   type BuiltInGoalDeclarationRecord,
   buildGoalDeclarationRulesContent,
@@ -408,6 +415,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
   readonly #getActiveGoal: () => SessionGoal | undefined;
   readonly #getGoalById: (goalId: string) => SessionGoal | undefined;
   readonly #settleGoal: (options: SettleSessionGoalOptions) => Promise<RuntimeGoalSettlement>;
+  readonly #pauseGoalIfMatch: (options: PauseGoalIfMatchOptions) => Promise<PauseGoalIfMatchResult>;
 
   #hostSession: ExecutionHostSession;
   #record: PersistedSessionRecord;
@@ -416,12 +424,22 @@ export class RuntimeSessionImpl implements RuntimeSession {
   #abortEpoch = 0;
   #autoContinuationEpoch = 0;
   #activeDispatchAutoDepth: number | undefined;
+  #activeDispatchNoProgressCorrection = false;
+  #noProgressChain:
+    | {
+        readonly goalId: string;
+        readonly goalRevision: number;
+        consecutiveNoProgressRuns: number;
+        lastComparableReplyDigest: string | undefined;
+      }
+    | undefined;
   #pendingAutoContinuation:
     | {
         readonly epoch: number;
         readonly abortEpoch: number;
         readonly target: ContinuationGoalTarget;
         readonly nextConsecutiveRuns: number;
+        readonly injectNoProgressCorrection: boolean;
         readonly timer: ReturnType<typeof setImmediate>;
       }
     | undefined;
@@ -444,6 +462,9 @@ export class RuntimeSessionImpl implements RuntimeSession {
     readonly getActiveGoal: () => SessionGoal | undefined;
     readonly getGoalById: (goalId: string) => SessionGoal | undefined;
     readonly settleGoal: (options: SettleSessionGoalOptions) => Promise<RuntimeGoalSettlement>;
+    readonly pauseGoalIfMatch?: (
+      options: PauseGoalIfMatchOptions
+    ) => Promise<PauseGoalIfMatchResult>;
     readonly isRuntimeClosed: () => boolean;
     readonly emitEvent: (payload: RuntimeEventPayload) => void;
     readonly hasDetailSubscribers: () => boolean;
@@ -471,6 +492,9 @@ export class RuntimeSessionImpl implements RuntimeSession {
     this.#getActiveGoal = params.getActiveGoal;
     this.#getGoalById = params.getGoalById;
     this.#settleGoal = params.settleGoal;
+    this.#pauseGoalIfMatch =
+      params.pauseGoalIfMatch ??
+      (async () => ({ status: 'skipped', reason: 'goal_not_found' }) as const);
     this.#isRuntimeClosed = params.isRuntimeClosed;
     this.#emitEvent = params.emitEvent;
     this.#hasDetailSubscribers = params.hasDetailSubscribers;
@@ -565,6 +589,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
       this.#state.resolving.candidateHost.revokeTool(toolName);
     }
     if (toolName === 'goal_complete') {
+      this.#noProgressChain = undefined;
       this.#cancelPendingAutoContinuation('declaration_channel_unavailable', true);
     }
     return true;
@@ -580,6 +605,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
     if (this.#state.phase === 'resolving' && this.#state.resolving.candidateHost) {
       this.#state.resolving.candidateHost.revokeAllTools();
     }
+    this.#noProgressChain = undefined;
     this.#cancelPendingAutoContinuation('declaration_channel_unavailable', true);
   }
 
@@ -803,7 +829,8 @@ export class RuntimeSessionImpl implements RuntimeSession {
     externalSignal: AbortSignal | undefined,
     deliveryId?: string,
     continuationTarget?: ContinuationGoalTarget,
-    autoContinuationDepth?: number
+    autoContinuationDepth?: number,
+    noProgressCorrection?: boolean
   ): { readonly handle: ActiveRunHandle; readonly cleanupSignal: () => void } {
     const abortController = new AbortController();
     const onExternalAbort = (): void => {
@@ -821,6 +848,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
       abortController,
       ...(continuationTarget !== undefined ? { continuationTarget } : {}),
       ...(autoContinuationDepth !== undefined ? { autoContinuationDepth } : {}),
+      ...(noProgressCorrection === true ? { noProgressCorrection: true } : {}),
       executionStage: 'pre_host',
       goalBound: false,
       boundGoal: undefined,
@@ -853,11 +881,15 @@ export class RuntimeSessionImpl implements RuntimeSession {
 
   #cancelPendingAutoContinuation(
     reason: GoalAutoContinuationStopReason,
-    emitStopEvent: boolean
+    emitStopEvent: boolean,
+    clearChain = true
   ): void {
     const pending = this.#pendingAutoContinuation;
     if (!pending) {
       return;
+    }
+    if (clearChain) {
+      this.#noProgressChain = undefined;
     }
     clearImmediate(pending.timer);
     this.#pendingAutoContinuation = undefined;
@@ -879,8 +911,12 @@ export class RuntimeSessionImpl implements RuntimeSession {
     }
   }
 
-  #armAutoContinuation(target: ContinuationGoalTarget, nextConsecutiveRuns: number): void {
-    this.#cancelPendingAutoContinuation('session_busy', false);
+  #armAutoContinuation(
+    target: ContinuationGoalTarget,
+    nextConsecutiveRuns: number,
+    injectNoProgressCorrection: boolean
+  ): void {
+    this.#cancelPendingAutoContinuation('session_busy', false, false);
     this.#autoContinuationEpoch += 1;
     const epoch = this.#autoContinuationEpoch;
     const abortEpoch = this.#abortEpoch;
@@ -892,6 +928,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
       abortEpoch,
       target,
       nextConsecutiveRuns,
+      injectNoProgressCorrection,
       timer,
     };
   }
@@ -921,6 +958,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
     });
 
     if (!gate.shouldStart) {
+      this.#noProgressChain = undefined;
       if (!this.#eventsClosed && !this.#isRuntimeClosed()) {
         const phase = this.#phase();
         if (phase !== 'unloading' && phase !== 'unloaded') {
@@ -940,6 +978,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
     }
 
     this.#activeDispatchAutoDepth = pending.nextConsecutiveRuns;
+    this.#activeDispatchNoProgressCorrection = pending.injectNoProgressCorrection;
     let continuationPromise: Promise<RuntimeSendResult>;
     try {
       continuationPromise = runInternalContinuation(this, {
@@ -948,6 +987,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
       });
     } finally {
       this.#activeDispatchAutoDepth = undefined;
+      this.#activeDispatchNoProgressCorrection = false;
     }
     continuationPromise.catch(() => undefined);
   }
@@ -1105,6 +1145,17 @@ export class RuntimeSessionImpl implements RuntimeSession {
   }
 
   onGoalCommitted(latestActiveGoal: SessionGoal | undefined): void {
+    if (this.#noProgressChain) {
+      const chainMatches =
+        latestActiveGoal !== undefined &&
+        latestActiveGoal.status === 'active' &&
+        latestActiveGoal.goalId === this.#noProgressChain.goalId &&
+        latestActiveGoal.revision === this.#noProgressChain.goalRevision;
+      if (!chainMatches) {
+        this.#noProgressChain = undefined;
+      }
+    }
+
     const pending = this.#pendingAutoContinuation;
     if (pending) {
       const matchesPending =
@@ -1170,11 +1221,28 @@ export class RuntimeSessionImpl implements RuntimeSession {
     readonly finalizeNonCommittedGoal?: (
       result: TResult | undefined
     ) => RuntimeGoalSettlement | undefined;
-    readonly evaluateAutoContinuationOnSettled?: (params: {
+    readonly prepareAutoContinuationOnSettled?: (params: {
       readonly result: TResult;
       readonly goalSettlement: RuntimeGoalSettlement | undefined;
       readonly abortEpochAtStart: number;
-    }) => RuntimeRunAutoContinuationStatus | undefined;
+    }) =>
+      | {
+          readonly status: RuntimeRunAutoContinuationStatus;
+          readonly schedule?: {
+            readonly target: ContinuationGoalTarget;
+            readonly nextConsecutiveRuns: number;
+            readonly injectNoProgressCorrection: boolean;
+          };
+        }
+      | Promise<{
+          readonly status: RuntimeRunAutoContinuationStatus;
+          readonly schedule?: {
+            readonly target: ContinuationGoalTarget;
+            readonly nextConsecutiveRuns: number;
+            readonly injectNoProgressCorrection: boolean;
+          };
+        }>
+      | undefined;
     readonly buildStoppedAutoContinuation?: (
       reason: GoalAutoContinuationStopReason
     ) => RuntimeRunAutoContinuationStatus | undefined;
@@ -1427,6 +1495,12 @@ export class RuntimeSessionImpl implements RuntimeSession {
         try {
           await this.#mutateRecord((current) => buildIdleSessionRecord(current, transcriptCreated));
           const goalSettlement = await params.settleGoalAfterIndex?.(result);
+          const preparedMaybe = params.prepareAutoContinuationOnSettled?.({
+            result,
+            goalSettlement,
+            abortEpochAtStart,
+          });
+          const preparedAuto = isPromiseLike(preparedMaybe) ? await preparedMaybe : preparedMaybe;
           const phaseNow = this.#phase();
           if (phaseNow === 'running' || phaseNow === 'aborting') {
             this.#state = { phase: 'idle' };
@@ -1435,11 +1509,34 @@ export class RuntimeSessionImpl implements RuntimeSession {
           const finalResult =
             goalSettlement !== undefined ? ({ ...result, goalSettlement } as TResult) : result;
           onDeliverySettled?.({ kind: 'resolved', status: result.outcome, result: finalResult });
-          const autoContinuation = params.evaluateAutoContinuationOnSettled?.({
-            result,
-            goalSettlement,
-            abortEpochAtStart,
-          });
+          let autoContinuation = preparedAuto?.status;
+          if (preparedAuto?.schedule) {
+            if (
+              this.#phase() === 'idle' &&
+              this.#queue.length === 0 &&
+              abortEpochAtStart === this.#abortEpoch &&
+              !this.#isRuntimeClosed()
+            ) {
+              this.#armAutoContinuation(
+                preparedAuto.schedule.target,
+                preparedAuto.schedule.nextConsecutiveRuns,
+                preparedAuto.schedule.injectNoProgressCorrection
+              );
+            } else {
+              this.#noProgressChain = undefined;
+              autoContinuation = {
+                ...preparedAuto.status,
+                status: 'stopped',
+                reason: this.#isRuntimeClosed()
+                  ? 'runtime_closed'
+                  : this.#queue.length > 0
+                    ? 'user_input_pending'
+                    : abortEpochAtStart !== this.#abortEpoch
+                      ? 'run_aborted'
+                      : 'session_busy',
+              };
+            }
+          }
           this.#emitRunSettled(active, {
             outcome: result.outcome,
             settled: true,
@@ -1561,7 +1658,8 @@ export class RuntimeSessionImpl implements RuntimeSession {
         next.signal,
         next.deliveryId,
         next.continuationTarget,
-        next.autoContinuationDepth
+        next.autoContinuationDepth,
+        next.noProgressCorrection
       );
       this.#deliveryLedger.markRunning(next.deliveryId);
       this.#state = { phase: 'running', active: handle };
@@ -1654,6 +1752,12 @@ export class RuntimeSessionImpl implements RuntimeSession {
             contextItems.push({
               label: 'goal-declaration-rules',
               content: buildGoalDeclarationRulesContent(usableDeclarationTools),
+            });
+          }
+          if (active.noProgressCorrection === true) {
+            contextItems.push({
+              label: NO_PROGRESS_CORRECTION_LABEL,
+              content: NO_PROGRESS_CORRECTION_CONTENT,
             });
           }
           if (item.transientContext !== undefined) {
@@ -1762,8 +1866,9 @@ export class RuntimeSessionImpl implements RuntimeSession {
             settled: runResult?.settled ?? false,
             aborted: active.abortController.signal.aborted,
           }),
-        evaluateAutoContinuationOnSettled: ({ result, goalSettlement, abortEpochAtStart }) => {
+        prepareAutoContinuationOnSettled: ({ result, goalSettlement, abortEpochAtStart }) => {
           if (!this.#autoContinuationConfig.enabled) {
+            this.#noProgressChain = undefined;
             return undefined;
           }
           const origin: RuntimeRunOrigin =
@@ -1776,6 +1881,25 @@ export class RuntimeSessionImpl implements RuntimeSession {
           const latestGoal =
             currentActiveGoal ??
             (boundTarget !== undefined ? this.#getGoalById(boundTarget.goalId) : undefined);
+
+          const chainMatches =
+            origin === 'internal_continuation' &&
+            boundTarget !== undefined &&
+            this.#noProgressChain !== undefined &&
+            this.#noProgressChain.goalId === boundTarget.goalId &&
+            this.#noProgressChain.goalRevision === boundTarget.revision;
+
+          const noProgressTurn = evaluateNoProgressTurn({
+            origin,
+            previousConsecutiveNoProgressRuns: chainMatches
+              ? (this.#noProgressChain?.consecutiveNoProgressRuns ?? 0)
+              : 0,
+            previousComparableReplyDigest: chainMatches
+              ? this.#noProgressChain?.lastComparableReplyDigest
+              : undefined,
+            assistantText: result.text,
+            toolCalls: result.toolCalls,
+          });
 
           const decision = evaluatePostRunAutoContinuation({
             enabled: this.#autoContinuationConfig.enabled,
@@ -1799,29 +1923,135 @@ export class RuntimeSessionImpl implements RuntimeSession {
             declarationChannelAvailable:
               this.#isDeclarationChannelAvailableForAutoContinuation(latestGoal),
             userQueueLength: this.#queue.length,
+            noProgressReached: noProgressTurn.shouldStopForNoProgress,
           });
 
           if (decision.shouldContinue) {
-            this.#armAutoContinuation(decision.target, decision.nextConsecutiveRuns);
-            return {
-              origin,
-              status: 'scheduled',
+            this.#noProgressChain = {
               goalId: decision.target.goalId,
               goalRevision: decision.target.revision,
-              consecutiveRuns,
+              consecutiveNoProgressRuns: noProgressTurn.nextConsecutiveNoProgressRuns,
+              lastComparableReplyDigest: noProgressTurn.nextComparableReplyDigest,
+            };
+            return {
+              status: {
+                origin,
+                status: 'scheduled',
+                goalId: decision.target.goalId,
+                goalRevision: decision.target.revision,
+                consecutiveRuns,
+                ...(noProgressTurn.shouldInjectCorrectionOnNextRun
+                  ? { noProgressCorrectionScheduled: true }
+                  : {}),
+              },
+              schedule: {
+                target: decision.target,
+                nextConsecutiveRuns: decision.nextConsecutiveRuns,
+                injectNoProgressCorrection: noProgressTurn.shouldInjectCorrectionOnNextRun,
+              },
             };
           }
-          return {
-            origin,
-            status: 'stopped',
-            reason: decision.reason,
-            ...(boundTarget !== undefined
-              ? { goalId: boundTarget.goalId, goalRevision: boundTarget.revision }
-              : {}),
-            consecutiveRuns,
-          };
+
+          this.#noProgressChain = undefined;
+          if (decision.reason !== 'no_progress' || !boundTarget) {
+            return {
+              status: {
+                origin,
+                status: 'stopped',
+                reason: decision.reason,
+                ...(boundTarget !== undefined
+                  ? { goalId: boundTarget.goalId, goalRevision: boundTarget.revision }
+                  : {}),
+                consecutiveRuns,
+              },
+            };
+          }
+
+          return (async () => {
+            const pauseOutcome = await this.#pauseGoalIfMatch({
+              sessionId: this.sessionId,
+              expectedGoalId: boundTarget.goalId,
+              expectedRevision: boundTarget.revision,
+              canCommit: () =>
+                !this.#isRuntimeClosed() &&
+                this.#phase() === 'running' &&
+                !active.abortController.signal.aborted &&
+                !active.userAborted &&
+                abortEpochAtStart === this.#abortEpoch &&
+                this.#queue.length === 0,
+              isInvalidated: () => active.goalInvalidated === true,
+            });
+
+            if (pauseOutcome.status === 'paused') {
+              return {
+                status: {
+                  origin,
+                  status: 'stopped' as const,
+                  reason: 'no_progress' as const,
+                  goalId: boundTarget.goalId,
+                  goalRevision: boundTarget.revision,
+                  consecutiveRuns,
+                  goalPaused: true,
+                },
+              };
+            }
+
+            if (pauseOutcome.status === 'write_failed') {
+              return {
+                status: {
+                  origin,
+                  status: 'stopped' as const,
+                  reason: 'no_progress' as const,
+                  goalId: boundTarget.goalId,
+                  goalRevision: boundTarget.revision,
+                  consecutiveRuns,
+                  goalPaused: false,
+                  errorCode: pauseOutcome.errorCode,
+                },
+              };
+            }
+
+            let finalReason: GoalAutoContinuationStopReason = 'no_progress';
+            if (this.#isRuntimeClosed()) {
+              finalReason = 'runtime_closed';
+            } else if (this.#phase() === 'unloading' || this.#phase() === 'unloaded') {
+              finalReason = 'session_unloaded';
+            } else if (
+              active.userAborted === true ||
+              active.abortController.signal.aborted ||
+              abortEpochAtStart !== this.#abortEpoch
+            ) {
+              finalReason = 'run_aborted';
+            } else if (this.#queue.length > 0) {
+              finalReason = 'user_input_pending';
+            } else {
+              const latestAfterSkip =
+                this.#getActiveGoal() ?? this.#getGoalById(boundTarget.goalId);
+              if (
+                latestAfterSkip === undefined ||
+                latestAfterSkip.goalId !== boundTarget.goalId ||
+                latestAfterSkip.revision !== boundTarget.revision ||
+                latestAfterSkip.status !== 'active'
+              ) {
+                finalReason = mapGoalMismatchToStopReason(boundTarget, latestAfterSkip);
+              }
+            }
+
+            return {
+              status: {
+                origin,
+                status: 'stopped' as const,
+                reason: finalReason,
+                goalId: boundTarget.goalId,
+                goalRevision: boundTarget.revision,
+                consecutiveRuns,
+                ...(finalReason === 'no_progress' ? { goalPaused: false } : {}),
+              },
+            };
+          })();
         },
         buildStoppedAutoContinuation: (reason) => {
+          this.#noProgressChain = undefined;
           if (!this.#autoContinuationConfig.enabled) {
             return undefined;
           }
@@ -1842,6 +2072,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
           };
         },
         buildPreHostStoppedAutoContinuation: (cancelReason) => {
+          this.#noProgressChain = undefined;
           if (!this.#autoContinuationConfig.enabled) {
             return undefined;
           }
@@ -1879,6 +2110,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
           };
         },
         onPreHostCancelledStoppedAutoContinuation: (cancelReason) => {
+          this.#noProgressChain = undefined;
           if (
             !this.#autoContinuationConfig.enabled ||
             active.autoContinuationDepth === undefined ||
@@ -2182,12 +2414,15 @@ export class RuntimeSessionImpl implements RuntimeSession {
     const signal = options?.signal;
     const autoContinuationDepth =
       origin.kind === 'internal_continuation' ? this.#activeDispatchAutoDepth : undefined;
+    const noProgressCorrection =
+      origin.kind === 'internal_continuation' && this.#activeDispatchNoProgressCorrection;
     const item: QueuedSendItem = {
       deliveryId,
       id: runId,
       input: inputText,
       ...(origin.kind === 'internal_continuation' ? { continuationTarget: origin.targetGoal } : {}),
       ...(autoContinuationDepth !== undefined ? { autoContinuationDepth } : {}),
+      ...(noProgressCorrection ? { noProgressCorrection: true } : {}),
       transientContext: transientContextSnapshot,
       signal,
       onEvent: options?.onEvent,
@@ -2332,6 +2567,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
       );
     }
 
+    this.#noProgressChain = undefined;
     this.#cancelPendingAutoContinuation('session_busy', true);
 
     const runId = (options?.runId ?? randomUUID()).trim() || randomUUID();
@@ -2390,6 +2626,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
     }
 
     this.#abortEpoch += 1;
+    this.#noProgressChain = undefined;
     this.#cancelPendingAutoContinuation('run_aborted', true);
 
     const clearedQueueCount = this.#cancelQueuedItems('session_aborted');
@@ -2631,6 +2868,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
     });
 
     this.#abortEpoch += 1;
+    this.#noProgressChain = undefined;
     this.#cancelPendingAutoContinuation(
       internalOptions?.fromRuntimeClose ? 'runtime_closed' : 'session_unloaded',
       false

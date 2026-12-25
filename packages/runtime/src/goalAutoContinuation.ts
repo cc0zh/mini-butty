@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { EngineRunOutcome } from '@mini-butty/engine';
 import { RuntimeError } from './errors.js';
 import { isGoalDeclarationToolName } from './goalTools.js';
@@ -10,12 +11,18 @@ import type {
   PersistedSessionStatus,
   QueueCancellationReason,
   RuntimeGoalSettlement,
+  RuntimeRunOrigin,
   RuntimeSessionPhase,
   SessionGoal,
 } from './types.js';
 
 export const DEFAULT_MAX_CONSECUTIVE_AUTO_CONTINUATION_RUNS = 25;
 export const DEFAULT_MAX_TOOL_CALLS_PER_AUTO_RUN = 25;
+export const NO_PROGRESS_CORRECTION_THRESHOLD = 2;
+export const NO_PROGRESS_STOP_THRESHOLD = 3;
+export const NO_PROGRESS_CORRECTION_LABEL = 'goal-no-progress-guidance';
+export const NO_PROGRESS_CORRECTION_CONTENT =
+  'Previous 2 automatic continuation runs showed no observable progress. Change your approach to make concrete progress toward the active goal. If genuinely blocked or waiting on external input, state the blocker clearly (or declare it if a declaration tool is available) — never claim completion without actual progress.';
 
 const ALLOWED_AUTO_CONTINUATION_KEYS = new Set([
   'enabled',
@@ -189,6 +196,121 @@ export function isDeclarationToolDeniedInRun(
   return false;
 }
 
+/**
+ * Conservatively normalizes an assistant reply for no-progress duplicate detection:
+ * normalizes CRLF (`\r\n` -> `\n`) and trims leading/trailing whitespace while preserving
+ * internal whitespace, digits, casing, punctuation, and non-ASCII differences.
+ */
+export function normalizeComparableReplyText(text: string): string {
+  return text.replace(/\r\n/g, '\n').trim();
+}
+
+/**
+ * Returns a fixed-size SHA-256 digest of the normalized non-empty assistant reply, or
+ * `undefined` when the reply is empty or whitespace-only. Avoids retaining raw reply text.
+ */
+export function computeComparableReplyDigest(text: string): string | undefined {
+  const normalized = normalizeComparableReplyText(text);
+  if (normalized.length === 0) {
+    return undefined;
+  }
+  return createHash('sha256').update(normalized, 'utf8').digest('hex');
+}
+
+export function hasSuccessfulToolActivityInRun(
+  toolCalls: readonly {
+    readonly toolName: string;
+    readonly isError: boolean;
+  }[]
+): boolean {
+  for (const call of toolCalls) {
+    if (!call.isError) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export interface NoProgressTurnInput {
+  readonly origin: RuntimeRunOrigin;
+  readonly previousConsecutiveNoProgressRuns: number;
+  readonly previousComparableReplyDigest: string | undefined;
+  readonly assistantText: string;
+  readonly toolCalls: readonly {
+    readonly toolName: string;
+    readonly isError: boolean;
+  }[];
+}
+
+export interface NoProgressTurnResult {
+  readonly isNoProgress: boolean;
+  readonly nextConsecutiveNoProgressRuns: number;
+  readonly nextComparableReplyDigest: string | undefined;
+  readonly shouldInjectCorrectionOnNextRun: boolean;
+  readonly shouldStopForNoProgress: boolean;
+}
+
+/**
+ * Evaluates a completed, settled prompt run for basic no-progress detection:
+ * - User-triggered initial turns never count as idle/no-progress and at most establish a
+ *   non-empty comparison baseline.
+ * - Any successful tool activity (`!isError`) or substantive non-empty reply change resets the
+ *   consecutive no-progress counter to 0 (the first non-empty reply establishes baseline).
+ * - An automatic run without successful tool activity whose reply is empty/whitespace or matches
+ *   the previous comparable non-empty reply increments the consecutive counter.
+ * - Reaching 2 triggers a transient corrective guidance hint on the next allowed automatic run;
+ *   reaching 3 stops automatic continuation (`no_progress`).
+ */
+export function evaluateNoProgressTurn(input: NoProgressTurnInput): NoProgressTurnResult {
+  const replyDigest = computeComparableReplyDigest(input.assistantText);
+  const hasSuccessfulTool = hasSuccessfulToolActivityInRun(input.toolCalls);
+
+  if (input.origin === 'user') {
+    return {
+      isNoProgress: false,
+      nextConsecutiveNoProgressRuns: 0,
+      nextComparableReplyDigest: replyDigest,
+      shouldInjectCorrectionOnNextRun: false,
+      shouldStopForNoProgress: false,
+    };
+  }
+
+  if (hasSuccessfulTool) {
+    return {
+      isNoProgress: false,
+      nextConsecutiveNoProgressRuns: 0,
+      nextComparableReplyDigest: replyDigest,
+      shouldInjectCorrectionOnNextRun: false,
+      shouldStopForNoProgress: false,
+    };
+  }
+
+  const isEmptyReply = replyDigest === undefined;
+  const isRepeatedReply =
+    !isEmptyReply &&
+    input.previousComparableReplyDigest !== undefined &&
+    replyDigest === input.previousComparableReplyDigest;
+
+  if (!isEmptyReply && !isRepeatedReply) {
+    return {
+      isNoProgress: false,
+      nextConsecutiveNoProgressRuns: 0,
+      nextComparableReplyDigest: replyDigest,
+      shouldInjectCorrectionOnNextRun: false,
+      shouldStopForNoProgress: false,
+    };
+  }
+
+  const nextCount = input.previousConsecutiveNoProgressRuns + 1;
+  return {
+    isNoProgress: true,
+    nextConsecutiveNoProgressRuns: nextCount,
+    nextComparableReplyDigest: input.previousComparableReplyDigest,
+    shouldInjectCorrectionOnNextRun: nextCount === NO_PROGRESS_CORRECTION_THRESHOLD,
+    shouldStopForNoProgress: nextCount >= NO_PROGRESS_STOP_THRESHOLD,
+  };
+}
+
 export interface PostRunAutoContinuationInput {
   readonly enabled: boolean;
   readonly maxConsecutiveRuns: number;
@@ -210,6 +332,7 @@ export interface PostRunAutoContinuationInput {
   readonly declarationToolDeniedInRun: boolean;
   readonly declarationChannelAvailable: boolean;
   readonly userQueueLength: number;
+  readonly noProgressReached?: boolean;
 }
 
 export type PostRunAutoContinuationDecision =
@@ -309,6 +432,10 @@ export function evaluatePostRunAutoContinuation(
 
   if (input.userQueueLength > 0) {
     return { shouldContinue: false, reason: 'user_input_pending' };
+  }
+
+  if (input.noProgressReached === true) {
+    return { shouldContinue: false, reason: 'no_progress' };
   }
 
   const nextConsecutiveRuns = input.currentConsecutiveRuns + 1;

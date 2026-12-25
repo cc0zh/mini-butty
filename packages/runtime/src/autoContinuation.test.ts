@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -19,8 +19,29 @@ import {
   withTimeout,
 } from '@mini-butty/engine/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  NO_PROGRESS_CORRECTION_CONTENT,
+  NO_PROGRESS_CORRECTION_LABEL,
+} from './goalAutoContinuation.js';
+import { SerializedGoalStore } from './goals.js';
 import { createSessionRuntime, type RuntimeEvent, type SessionRuntime } from './index.js';
 import { SerializedIndexStore } from './storage.js';
+
+function countSubstringOccurrences(haystack: string, needle: string): number {
+  if (!needle) {
+    return 0;
+  }
+  let count = 0;
+  let idx = 0;
+  while (true) {
+    const found = haystack.indexOf(needle, idx);
+    if (found < 0) {
+      return count;
+    }
+    count += 1;
+    idx = found + needle.length;
+  }
+}
 
 const DUAL_PROTOCOLS: readonly MagpieApi[] = ['openai-completions', 'openai-responses'];
 
@@ -1063,6 +1084,690 @@ describe('[Contract / Runtime] 3.3.3-B Controlled Goal Auto-Continuation', () =>
       } finally {
         env.restoreEnv();
       }
+    }
+  });
+});
+
+describe('[Contract / Runtime] 3.3.3-C Basic No-Progress Detection & Safe Pause', () => {
+  const tempRoots: string[] = [];
+  const servers: MockMagpieServer[] = [];
+  const runtimes: SessionRuntime[] = [];
+
+  function createIsolatedEnv(prefix: string): {
+    readonly root: string;
+    readonly dataDir: string;
+    readonly restoreEnv: () => void;
+  } {
+    const root = mkdtempSync(join(tmpdir(), prefix));
+    tempRoots.push(root);
+    const dataDir = join(root, 'data');
+    const prevHome = process.env.HOME;
+    const prevUserProfile = process.env.USERPROFILE;
+    const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+    process.env.HOME = join(root, 'isolated-home');
+    process.env.USERPROFILE = join(root, 'isolated-userprofile');
+    process.env.PI_CODING_AGENT_DIR = join(root, 'isolated-pi-agent');
+
+    return {
+      root,
+      dataDir,
+      restoreEnv: () => {
+        if (prevHome === undefined) delete process.env.HOME;
+        else process.env.HOME = prevHome;
+        if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+        else process.env.USERPROFILE = prevUserProfile;
+        if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+        else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+      },
+    };
+  }
+
+  afterEach(async () => {
+    for (const rt of runtimes.splice(0)) {
+      if (!rt.isClosed) {
+        await rt.close();
+      }
+    }
+    for (const server of servers.splice(0)) {
+      await server.close();
+    }
+    for (const root of tempRoots.splice(0)) {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  for (const api of DUAL_PROTOCOLS) {
+    it(`(${api}) detects empty/repeated runs, injects once-per-request transient correction at 2, stops+pauses at 3, and recovers cleanly`, async () => {
+      const env = createIsolatedEnv(`mini-butty-333c-core-${api}-`);
+      try {
+        const project = {
+          projectId: `proj-333c-core-${api}`,
+          workspace: `/virtual/proj-333c-core-${api}`,
+        };
+
+        type ScriptStep =
+          | { readonly kind: 'text'; readonly chunks: readonly string[] }
+          | { readonly kind: 'tool_then_text'; readonly tail: readonly string[] };
+        const script: ScriptStep[] = [
+          // Phase A: empty user run -> 3 empty/whitespace auto runs -> pause at 3
+          { kind: 'text', chunks: [] }, // User 0 (empty, baseline = undefined, not counted)
+          { kind: 'text', chunks: ['   \r\n\t '] }, // Auto 1 (no-progress #1)
+          { kind: 'text', chunks: [''] }, // Auto 2 (no-progress #2 -> correction on Auto 3)
+          { kind: 'text', chunks: ['  '] }, // Auto 3 (no-progress #3 -> stop + pause)
+          // Phase B: after zero-request resume + new user send -> repeated text -> correction + tool backfill -> reset -> maxConsecutiveRuns
+          { kind: 'text', chunks: ['Waiting for build\r\n'] }, // User 0 (baseline = 'Waiting for build')
+          { kind: 'text', chunks: ['  Waiting for build  '] }, // Auto 1 (no-progress #1)
+          { kind: 'text', chunks: ['Waiting for build'] }, // Auto 2 (no-progress #2 -> correction on Auto 3)
+          { kind: 'tool_then_text', tail: [''] }, // Auto 3 (tool ok + empty tail -> resets no-progress!)
+          { kind: 'text', chunks: ['Progress 1/2'] }, // Auto 4 (new text)
+          { kind: 'text', chunks: ['Progress 2/2'] }, // Auto 5 -> hits maxConsecutiveRuns=5
+        ];
+
+        let httpCount = 0;
+        let stepCursor = 0;
+        let workCount = 0;
+        const capturedWireBodies: string[] = [];
+
+        const server = await startMockMagpieServer(async (ctx) => {
+          httpCount += 1;
+          capturedWireBodies.push(JSON.stringify(ctx.request.body));
+          const toolOutputs = getWireToolOutputsSinceLastUser(ctx, api);
+          if (toolOutputs.length > 0) {
+            const current = script[stepCursor - 1];
+            const tail = current?.kind === 'tool_then_text' ? current.tail : ['done'];
+            await sendWireText(ctx, api, tail);
+            return;
+          }
+          const step = script[stepCursor++];
+          if (!step) {
+            throw new Error(`Unexpected extra HTTP call #${httpCount}`);
+          }
+          if (step.kind === 'tool_then_text') {
+            await sendWireToolCall(ctx, api, {
+              id: `call_work_${httpCount}`,
+              name: 'work_step',
+              args: { n: httpCount },
+            });
+            return;
+          }
+          await sendWireText(ctx, api, step.chunks);
+        });
+        servers.push(server);
+
+        const rt = await createSessionRuntime({ dataDir: env.dataDir });
+        runtimes.push(rt);
+
+        const phaseAPaused = createDeferred<RuntimeEvent>();
+        const phaseBMaxRuns = createDeferred<RuntimeEvent>();
+        const events: RuntimeEvent[] = [];
+        rt.subscribe({ sessionId: `sess-333c-${api}` }, (ev) => {
+          events.push(ev);
+          if (ev.type === 'run_settled' && ev.kind === 'prompt') {
+            if (ev.autoContinuation?.reason === 'no_progress') {
+              phaseAPaused.resolve(ev);
+            }
+            if (ev.autoContinuation?.reason === 'max_consecutive_runs') {
+              phaseBMaxRuns.resolve(ev);
+            }
+          }
+        });
+
+        const workTool: HostToolDefinition = {
+          name: 'work_step',
+          label: 'Work Step',
+          description: 'Performs real work step',
+          parameters: Type.Object({ n: Type.Number() }),
+          async execute() {
+            workCount += 1;
+            return { content: [{ type: 'text', text: `worked-${workCount}` }], details: {} };
+          },
+        };
+
+        const session = await rt.createSession({
+          sessionId: `sess-333c-${api}`,
+          project,
+          magpie: { baseUrl: server.baseUrl, api, modelId: 'mock-model', apiKey: 'mock-key' },
+          tools: [workTool],
+          policy: { allowedTools: ['work_step'] },
+          goalDeclarationTools: true,
+          goalAutoContinuation: { enabled: true, maxConsecutiveRuns: 5 },
+        });
+
+        const goal = await rt.createGoal({
+          projectId: project.projectId,
+          sessionId: session.sessionId,
+          text: 'Finish build task',
+        });
+
+        // Phase A: start chain
+        await session.send('Start empty check', { deliveryId: 'd-phase-a' });
+        const pausedEv = await withTimeout(phaseAPaused.promise, 5_000, 'phaseAPaused');
+        expect(pausedEv.type).toBe('run_settled');
+        if (pausedEv.type === 'run_settled' && pausedEv.kind === 'prompt') {
+          expect(pausedEv.autoContinuation).toEqual({
+            origin: 'internal_continuation',
+            status: 'stopped',
+            reason: 'no_progress',
+            goalId: goal.goalId,
+            goalRevision: 1,
+            consecutiveRuns: 3,
+            goalPaused: true,
+          });
+        }
+        expect(httpCount).toBe(4);
+        // Transient correction injected ONLY in Auto 3 (request index 3), never in User 0, Auto 1, Auto 2
+        expect(
+          countSubstringOccurrences(capturedWireBodies[0] ?? '', NO_PROGRESS_CORRECTION_LABEL)
+        ).toBe(0);
+        expect(
+          countSubstringOccurrences(capturedWireBodies[1] ?? '', NO_PROGRESS_CORRECTION_LABEL)
+        ).toBe(0);
+        expect(
+          countSubstringOccurrences(capturedWireBodies[2] ?? '', NO_PROGRESS_CORRECTION_LABEL)
+        ).toBe(0);
+        expect(
+          countSubstringOccurrences(capturedWireBodies[3] ?? '', NO_PROGRESS_CORRECTION_LABEL)
+        ).toBe(1);
+        expect(capturedWireBodies[3]).toContain(NO_PROGRESS_CORRECTION_CONTENT);
+
+        // Goal atomically paused (no GoalResult fabricated), goal tools hidden, no fake user history
+        const pausedGoal = await rt.getGoal({
+          projectId: project.projectId,
+          sessionId: session.sessionId,
+        });
+        expect(pausedGoal?.status).toBe('paused');
+        expect(pausedGoal?.revision).toBe(2);
+        expect(pausedGoal?.pausedAt).toBeDefined();
+        expect(
+          await rt.getGoalResult({
+            projectId: project.projectId,
+            sessionId: session.sessionId,
+            goalId: goal.goalId,
+          })
+        ).toBeUndefined();
+        expect(session.getVisibleTools()).not.toContain('goal_complete');
+
+        const pageA = await rt.readSessionMessages({
+          projectId: project.projectId,
+          sessionId: session.sessionId,
+          limit: 10,
+        });
+        expect(pageA.items.map((m) => ({ role: m.role, text: m.text }))).toEqual([
+          { role: 'user', text: 'Start empty check' },
+        ]);
+
+        // Unload + reopen + resumeGoal all keep 0 HTTP requests
+        await session.unload();
+        const reopened = await rt.openSession({
+          sessionId: session.sessionId,
+          project,
+          magpie: { baseUrl: server.baseUrl, api, modelId: 'mock-model', apiKey: 'mock-key' },
+          tools: [workTool],
+          policy: { allowedTools: ['work_step'] },
+          goalDeclarationTools: true,
+          goalAutoContinuation: { enabled: true, maxConsecutiveRuns: 5 },
+        });
+        const resumed = await rt.resumeGoal({
+          projectId: project.projectId,
+          sessionId: reopened.sessionId,
+          goalId: goal.goalId,
+          expectedRevision: 2,
+        });
+        expect(resumed.status).toBe('active');
+        expect(httpCount).toBe(4);
+
+        // Phase B: new user input starts fresh chain, recovers via tool call at Auto 3 (backfill carries hint once),
+        // and preserves maxConsecutiveRuns=5 hard cap (never reset by progress).
+        await reopened.send('Resume with new instruction', { deliveryId: 'd-phase-b' });
+        const maxEv = await withTimeout(phaseBMaxRuns.promise, 5_000, 'phaseBMaxRuns');
+        expect(maxEv.type).toBe('run_settled');
+        if (maxEv.type === 'run_settled' && maxEv.kind === 'prompt') {
+          expect(maxEv.autoContinuation).toEqual({
+            origin: 'internal_continuation',
+            status: 'stopped',
+            reason: 'max_consecutive_runs',
+            goalId: goal.goalId,
+            goalRevision: 3,
+            consecutiveRuns: 5,
+          });
+        }
+        expect(workCount).toBe(1);
+        // 4 (Phase A) + 1 (User) + 1 (Auto 1) + 1 (Auto 2) + 2 (Auto 3 tool + backfill) + 1 (Auto 4) + 1 (Auto 5) = 11
+        expect(httpCount).toBe(11);
+        // Auto 3 initial (idx 7) and Auto 3 tool backfill (idx 8) each contain correction ONCE; Auto 4 (idx 9) has 0
+        expect(
+          countSubstringOccurrences(capturedWireBodies[7] ?? '', NO_PROGRESS_CORRECTION_LABEL)
+        ).toBe(1);
+        expect(
+          countSubstringOccurrences(capturedWireBodies[8] ?? '', NO_PROGRESS_CORRECTION_LABEL)
+        ).toBe(1);
+        expect(
+          countSubstringOccurrences(capturedWireBodies[9] ?? '', NO_PROGRESS_CORRECTION_LABEL)
+        ).toBe(0);
+
+        await reopened.unload();
+      } finally {
+        env.restoreEnv();
+      }
+    });
+  }
+
+  it('respects format differences, tool+same-text progress, maxConsecutiveRuns=2 bound, first new auto reply, and completion on correction', async () => {
+    const env = createIsolatedEnv('mini-butty-333c-variants-');
+    try {
+      const project = { projectId: 'proj-333c-var', workspace: '/virtual/proj-333c-var' };
+      const api: MagpieApi = 'openai-completions';
+      let mode: 'variants_to_complete' | 'cap2' = 'variants_to_complete';
+      let step = 0;
+      let workCount = 0;
+
+      const script = [
+        { kind: 'text' as const, chunks: [''] }, // User 0: empty
+        { kind: 'text' as const, chunks: ['步骤 1/3：初始化'] }, // Auto 1: first non-empty -> NOT duplicate (count=0)
+        { kind: 'text' as const, chunks: ['步骤 2/3：初始化'] }, // Auto 2: digit changed -> count=0
+        { kind: 'text' as const, chunks: ['步骤 2/3：初始化'] }, // Auto 3: repeat #1 -> count=1
+        { kind: 'tool' as const, tail: ['步骤 2/3：初始化'] }, // Auto 4: successful tool + same text -> reset count=0!
+        { kind: 'text' as const, chunks: ['步骤 2/3：初始化'] }, // Auto 5: repeat #1 -> count=1
+        { kind: 'text' as const, chunks: ['步骤 2/3：初始化'] }, // Auto 6: repeat #2 -> schedules correction
+        { kind: 'complete' as const }, // Auto 7: completes goal before threshold 3!
+      ];
+
+      let httpCalls = 0;
+      const server = await startMockMagpieServer(async (ctx) => {
+        httpCalls += 1;
+        const toolOutputs = getWireToolOutputsSinceLastUser(ctx, api);
+        if (toolOutputs.length > 0) {
+          const prev = script[step - 1];
+          await sendWireText(ctx, api, prev?.kind === 'tool' ? prev.tail : ['done-complete']);
+          return;
+        }
+        if (mode === 'cap2') {
+          await sendWireText(ctx, api, ['']);
+          return;
+        }
+        const entry = script[step++];
+        if (!entry) {
+          throw new Error(`Unexpected HTTP call #${httpCalls}`);
+        }
+        if (entry.kind === 'tool') {
+          await sendWireToolCall(ctx, api, {
+            id: `call_v_${httpCalls}`,
+            name: 'work_step',
+            args: { seq: httpCalls },
+          });
+          return;
+        }
+        if (entry.kind === 'complete') {
+          await sendWireToolCall(ctx, api, {
+            id: `call_done_${httpCalls}`,
+            name: 'goal_complete',
+            args: { summary: 'Completed cleanly after correction' },
+          });
+          return;
+        }
+        await sendWireText(ctx, api, entry.chunks);
+      });
+      servers.push(server);
+
+      const rt = await createSessionRuntime({ dataDir: env.dataDir });
+      runtimes.push(rt);
+
+      const workTool: HostToolDefinition = {
+        name: 'work_step',
+        label: 'Work Step',
+        description: 'Work step',
+        parameters: Type.Object({ seq: Type.Number() }),
+        async execute() {
+          workCount += 1;
+          return { content: [{ type: 'text', text: 'ok' }], details: {} };
+        },
+      };
+
+      const completedDefer = createDeferred<RuntimeEvent>();
+      rt.subscribe({ sessionId: 'sess-var-1' }, (ev) => {
+        if (
+          ev.type === 'run_settled' &&
+          ev.kind === 'prompt' &&
+          ev.autoContinuation?.reason === 'goal_completed'
+        ) {
+          completedDefer.resolve(ev);
+        }
+      });
+
+      const s1 = await rt.createSession({
+        sessionId: 'sess-var-1',
+        project,
+        magpie: { baseUrl: server.baseUrl, api, modelId: 'mock-model', apiKey: 'mock-key' },
+        tools: [workTool],
+        policy: { allowedTools: ['work_step'] },
+        goalDeclarationTools: true,
+        goalAutoContinuation: { enabled: true, maxConsecutiveRuns: 10 },
+      });
+      await rt.createGoal({
+        projectId: project.projectId,
+        sessionId: s1.sessionId,
+        text: 'Variant goal',
+      });
+
+      await s1.send('go');
+      const doneEv = await withTimeout(completedDefer.promise, 5_000, 'completedDefer');
+      expect(
+        doneEv.type === 'run_settled' && doneEv.kind === 'prompt' && doneEv.autoContinuation
+      ).toMatchObject({
+        origin: 'internal_continuation',
+        status: 'stopped',
+        reason: 'goal_completed',
+        consecutiveRuns: 7,
+      });
+      expect(workCount).toBe(1);
+      expect(httpCalls).toBe(10); // 6 text + 2 (tool) + 2 (complete)
+      expect(
+        (await rt.getGoal({ projectId: project.projectId, sessionId: s1.sessionId }))?.status
+      ).toBe('completed');
+      await s1.unload();
+
+      // Boundary maxConsecutiveRuns=2: stops at max_consecutive_runs without sending 3rd run
+      mode = 'cap2';
+      const httpBeforeCap2 = httpCalls;
+      const cap2Defer = createDeferred<RuntimeEvent>();
+      rt.subscribe({ sessionId: 'sess-cap2' }, (ev) => {
+        if (
+          ev.type === 'run_settled' &&
+          ev.kind === 'prompt' &&
+          ev.autoContinuation?.reason === 'max_consecutive_runs'
+        ) {
+          cap2Defer.resolve(ev);
+        }
+      });
+      const s2 = await rt.createSession({
+        sessionId: 'sess-cap2',
+        project,
+        magpie: { baseUrl: server.baseUrl, api, modelId: 'mock-model', apiKey: 'mock-key' },
+        goalDeclarationTools: true,
+        goalAutoContinuation: { enabled: true, maxConsecutiveRuns: 2 },
+      });
+      await rt.createGoal({
+        projectId: project.projectId,
+        sessionId: s2.sessionId,
+        text: 'Cap2 goal',
+      });
+      await s2.send('start cap2');
+      const cap2Ev = await withTimeout(cap2Defer.promise, 5_000, 'cap2Defer');
+      expect(
+        cap2Ev.type === 'run_settled' && cap2Ev.kind === 'prompt' && cap2Ev.autoContinuation
+      ).toMatchObject({
+        origin: 'internal_continuation',
+        status: 'stopped',
+        reason: 'max_consecutive_runs',
+        consecutiveRuns: 2,
+      });
+      expect(httpCalls - httpBeforeCap2).toBe(3); // 1 user + 2 auto
+      expect(
+        (await rt.getGoal({ projectId: project.projectId, sessionId: s2.sessionId }))?.status
+      ).toBe('active');
+      await s2.unload();
+    } finally {
+      env.restoreEnv();
+    }
+  });
+
+  it('prioritizes user preemption, handles concurrent goal revision changes and goals.json WRITE_FAILED safely without resurrecting old chains', async () => {
+    const env = createIsolatedEnv('mini-butty-333c-concurrency-');
+    try {
+      const project = { projectId: 'proj-333c-conc', workspace: '/virtual/proj-333c-conc' };
+      const api: MagpieApi = 'openai-completions';
+      let autoInHostGate: ReturnType<typeof createDeferred<void>> | undefined;
+      let autoInHostRelease: ReturnType<typeof createDeferred<void>> | undefined;
+      const wireBodies: Array<{ lastUser: string; raw: string }> = [];
+
+      const server = await startMockMagpieServer(async (ctx) => {
+        const lastUser = getLastWireUserText(ctx, api);
+        wireBodies.push({ lastUser, raw: JSON.stringify(ctx.request.body) });
+        if (lastUser === INTERNAL_CONTINUATION_SIGNAL && autoInHostGate && autoInHostRelease) {
+          const gate = autoInHostGate;
+          autoInHostGate = undefined;
+          gate.resolve();
+          await autoInHostRelease.promise;
+        }
+        await sendWireText(ctx, api, ['']);
+      });
+      servers.push(server);
+
+      const rt = await createSessionRuntime({ dataDir: env.dataDir });
+      runtimes.push(rt);
+
+      const session = await rt.createSession({
+        sessionId: 'sess-conc',
+        project,
+        magpie: { baseUrl: server.baseUrl, api, modelId: 'mock-model', apiKey: 'mock-key' },
+        goalDeclarationTools: true,
+        goalAutoContinuation: { enabled: true, maxConsecutiveRuns: 10 },
+      });
+
+      const goal = await rt.createGoal({
+        projectId: project.projectId,
+        sessionId: session.sessionId,
+        text: 'Concurrency test goal',
+      });
+
+      // 1. User takeover while Auto 3 (no-progress #3 candidate) is in_host:
+      // Auto 3 must stop with user_input_pending (NOT pause goal), and User's queued message runs WITHOUT correction!
+      const auto2Settled = createDeferred<void>();
+      const auto3Preempted = createDeferred<RuntimeEvent>();
+      const userNewPaused = createDeferred<RuntimeEvent>();
+      let sawAuto3Preempt = false;
+      let auto2Count = 0;
+
+      const unsub1 = rt.subscribe({ sessionId: session.sessionId }, (ev) => {
+        if (ev.type === 'run_settled' && ev.kind === 'prompt') {
+          if (ev.autoContinuation?.noProgressCorrectionScheduled === true) {
+            auto2Count += 1;
+            if (auto2Count === 1) {
+              auto2Settled.resolve();
+            }
+          }
+          if (ev.autoContinuation?.reason === 'user_input_pending') {
+            sawAuto3Preempt = true;
+            auto3Preempted.resolve(ev);
+          }
+          if (sawAuto3Preempt && ev.autoContinuation?.reason === 'no_progress') {
+            userNewPaused.resolve(ev);
+          }
+        }
+      });
+
+      await session.send('chain-1-start', { deliveryId: 'd-c1' });
+      await withTimeout(auto2Settled.promise, 5_000, 'auto2Settled');
+      autoInHostGate = createDeferred<void>();
+      autoInHostRelease = createDeferred<void>();
+      await withTimeout(autoInHostGate.promise, 5_000, 'auto3InHost');
+
+      // Queue user input while Auto 3 is inside Host
+      const pUserTakeover = session.send('user-takeover', { deliveryId: 'd-takeover' });
+      autoInHostRelease.resolve();
+      autoInHostRelease = undefined;
+
+      const preemptEv = await withTimeout(auto3Preempted.promise, 5_000, 'auto3Preempted');
+      expect(
+        preemptEv.type === 'run_settled' &&
+          preemptEv.kind === 'prompt' &&
+          preemptEv.autoContinuation
+      ).toMatchObject({
+        reason: 'user_input_pending',
+        consecutiveRuns: 3,
+      });
+      // Goal stayed active for user takeover, and user takeover request did NOT receive old correction!
+      const userRes = await pUserTakeover;
+      expect(userRes.executed).toBe(true);
+      const userWire = wireBodies.find((b) => b.lastUser === 'user-takeover');
+      expect(userWire?.raw).not.toContain(NO_PROGRESS_CORRECTION_LABEL);
+
+      // Fresh chain started by user takeover runs 3 empty auto runs before pausing!
+      const pausedAfterTakeover = await withTimeout(userNewPaused.promise, 5_000, 'userNewPaused');
+      expect(
+        pausedAfterTakeover.type === 'run_settled' &&
+          pausedAfterTakeover.kind === 'prompt' &&
+          pausedAfterTakeover.autoContinuation
+      ).toMatchObject({
+        reason: 'no_progress',
+        consecutiveRuns: 3,
+        goalPaused: true,
+      });
+      unsub1();
+
+      // Deduplicated delivery & withdrawn/conflict deliveries never trigger or pollute chains
+      const dupRes = await session.send('user-takeover', { deliveryId: 'd-takeover' });
+      expect(dupRes.runId).toBe(userRes.runId);
+      await expect(
+        session.send('different-body', { deliveryId: 'd-takeover' })
+      ).rejects.toMatchObject({ code: 'DELIVERY_CONFLICT' });
+
+      // 2. Concurrent goal revision change while pauseGoalIfMatch is queued on SerializedGoalStore:
+      // Goal updated to new revision -> pauseGoalIfMatch sees conflict -> new revision stays active!
+      const pausedGoal1 = await rt.getGoal({
+        projectId: project.projectId,
+        sessionId: session.sessionId,
+      });
+      expect(pausedGoal1?.status).toBe('paused');
+      if (!pausedGoal1) {
+        throw new Error('Expected pausedGoal1 to exist');
+      }
+      const resumedGoal = await rt.resumeGoal({
+        projectId: project.projectId,
+        sessionId: session.sessionId,
+        goalId: goal.goalId,
+        expectedRevision: pausedGoal1.revision,
+      });
+
+      const pauseMutationEntered = createDeferred<void>();
+      const releasePauseMutation = createDeferred<void>();
+      const origTryMutate = SerializedGoalStore.prototype.tryMutate;
+      let interceptNextPauseMutate = false;
+      const tryMutateSpy = vi
+        .spyOn(SerializedGoalStore.prototype, 'tryMutate')
+        .mockImplementation(async function (this: SerializedGoalStore, mutator, hooks) {
+          if (interceptNextPauseMutate) {
+            interceptNextPauseMutate = false;
+            pauseMutationEntered.resolve();
+            await releasePauseMutation.promise;
+          }
+          return origTryMutate.call(this, mutator, hooks);
+        });
+
+      const goalChangedStop = createDeferred<RuntimeEvent>();
+      const unsub2 = rt.subscribe({ sessionId: session.sessionId }, (ev) => {
+        if (ev.type === 'run_settled' && ev.kind === 'prompt') {
+          if (ev.autoContinuation?.noProgressCorrectionScheduled === true) {
+            interceptNextPauseMutate = true;
+          }
+          if (ev.autoContinuation?.reason === 'goal_changed') {
+            goalChangedStop.resolve(ev);
+          }
+        }
+      });
+
+      try {
+        await session.send('chain-2-race');
+        await withTimeout(pauseMutationEntered.promise, 5_000, 'pauseMutationEntered');
+        const updatedGoal = await rt.updateGoal({
+          projectId: project.projectId,
+          sessionId: session.sessionId,
+          goalId: resumedGoal.goalId,
+          expectedRevision: resumedGoal.revision,
+          text: 'Updated concurrently during pause',
+        });
+        releasePauseMutation.resolve();
+
+        const raceEv = await withTimeout(goalChangedStop.promise, 5_000, 'goalChangedStop');
+        expect(
+          raceEv.type === 'run_settled' && raceEv.kind === 'prompt' && raceEv.autoContinuation
+        ).toMatchObject({
+          reason: 'goal_changed',
+          consecutiveRuns: 3,
+        });
+        // Updated revision stayed active (NOT mis-paused)!
+        const latestAfterRace = await rt.getGoal({
+          projectId: project.projectId,
+          sessionId: session.sessionId,
+        });
+        expect(latestAfterRace?.status).toBe('active');
+        expect(latestAfterRace?.revision).toBe(updatedGoal.revision);
+      } finally {
+        releasePauseMutation.resolve();
+        tryMutateSpy.mockRestore();
+        unsub2();
+      }
+
+      // 3. goals.json WRITE_FAILED during no_progress pause:
+      // Stops auto-continuation, keeps session idle (not interrupted), keeps goal active, no GoalResult, goalPaused: false + WRITE_FAILED
+      const goalsPath = join(env.dataDir, 'goals.json');
+      const goalsBackup = join(env.root, 'goals.json.bak');
+      let swapAtCorrection = false;
+      const writeFailedStop = createDeferred<RuntimeEvent>();
+      const unsub3 = rt.subscribe({ sessionId: session.sessionId }, (ev) => {
+        if (ev.type === 'run_settled' && ev.kind === 'prompt') {
+          if (ev.autoContinuation?.noProgressCorrectionScheduled === true && !swapAtCorrection) {
+            swapAtCorrection = true;
+            renameSync(goalsPath, goalsBackup);
+            mkdirSync(goalsPath);
+          }
+          if (ev.autoContinuation?.reason === 'no_progress') {
+            writeFailedStop.resolve(ev);
+          }
+        }
+      });
+
+      await session.send('chain-3-write-fail');
+      const wfEv = await withTimeout(writeFailedStop.promise, 5_000, 'writeFailedStop');
+      unsub3();
+
+      const latestBeforeWfCheck = await rt.getGoal({
+        projectId: project.projectId,
+        sessionId: session.sessionId,
+      });
+      expect(wfEv.type === 'run_settled' && wfEv.kind === 'prompt').toBe(true);
+      if (wfEv.type === 'run_settled' && wfEv.kind === 'prompt') {
+        expect(wfEv.sessionStatus).toBe('idle');
+        expect(wfEv.interrupted).toBe(false);
+        expect(wfEv.autoContinuation).toEqual({
+          origin: 'internal_continuation',
+          status: 'stopped',
+          reason: 'no_progress',
+          goalId: goal.goalId,
+          goalRevision: latestBeforeWfCheck?.revision,
+          consecutiveRuns: 3,
+          goalPaused: false,
+          errorCode: 'WRITE_FAILED',
+        });
+      }
+      expect(session.status).toBe('idle');
+      expect(
+        (await rt.getGoal({ projectId: project.projectId, sessionId: session.sessionId }))?.status
+      ).toBe('active');
+      expect(
+        await rt.getGoalResult({
+          projectId: project.projectId,
+          sessionId: session.sessionId,
+          goalId: goal.goalId,
+        })
+      ).toBeUndefined();
+
+      // Restore directory -> file, unload + openSession does NOT resurrect old chain (0 extra requests)
+      rmSync(goalsPath, { recursive: true, force: true });
+      renameSync(goalsBackup, goalsPath);
+      const httpBeforeReopen = wireBodies.length;
+      await session.unload();
+      const reopened = await rt.openSession({
+        sessionId: session.sessionId,
+        project,
+        magpie: { baseUrl: server.baseUrl, api, modelId: 'mock-model', apiKey: 'mock-key' },
+        goalDeclarationTools: true,
+        goalAutoContinuation: { enabled: true, maxConsecutiveRuns: 10 },
+      });
+      expect(wireBodies.length).toBe(httpBeforeReopen);
+      await reopened.unload();
+    } finally {
+      env.restoreEnv();
     }
   });
 });

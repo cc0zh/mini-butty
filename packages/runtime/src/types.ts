@@ -299,6 +299,7 @@ export type GoalAutoContinuationStopReason =
   | 'declaration_rejected'
   | 'declaration_channel_unavailable'
   | 'declaration_denied'
+  | 'no_progress'
   | 'max_consecutive_runs'
   | 'user_input_pending'
   | 'session_busy';
@@ -312,6 +313,15 @@ export interface RuntimeRunAutoContinuationStatus {
   readonly goalId?: string;
   readonly goalRevision?: number;
   readonly consecutiveRuns: number;
+  /**
+   * Present when `reason === 'no_progress'`: `true` when the active Goal was atomically
+   * persisted as `'paused'`; `false` when pause persistence failed or was skipped.
+   */
+  readonly goalPaused?: boolean;
+  /** Present when auto-pause failed during `no_progress` handling (e.g. `'WRITE_FAILED'`). */
+  readonly errorCode?: RuntimeErrorCode;
+  /** `true` when the next scheduled automatic run will carry a transient no-progress guidance item. */
+  readonly noProgressCorrectionScheduled?: boolean;
 }
 
 export interface RuntimeHostSessionOptions {
