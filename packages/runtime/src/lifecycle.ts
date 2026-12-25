@@ -79,6 +79,7 @@ export interface ResolvingHandle {
   readonly strategy: InterruptionResolutionStrategy;
   readonly previousInfo: PersistedInterruptionInfo;
   readonly abortController: AbortController;
+  candidateHost?: ExecutionHostSession;
   readonly done: DeferredSignal<void>;
 }
 

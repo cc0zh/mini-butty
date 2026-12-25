@@ -34,7 +34,7 @@
    - 每次 `openSession()` 均依据可信 `project.projectId`、`project.workspace` 与调用方当前传入的最新 `tools`/`policy` 重建 Execution Host（无授权默认拒绝，绝不从历史恢复权限）。
    - 执行前先在 `index.json` 记录 `in_flight` 在途状态；若执行后索引结算写失败，实例会立即在内存进入阻断的 `interrupted` 状态并清空待发队列，杜绝未处理前的 `send()`/`compact()`/`unload()`/`close()` 洗白为 `idle`。
    - 异常重启后若存在未结算 `in_flight` 状态或有效投影分支（通过 Pi 官方 `buildSessionProjection` 计入 `context_edit` 豁免）仍存在无结果 `toolCall`，`getSession()` / `reconcileSession()` / `openSession()` 均不发送任何模型或工具请求，只标记为 `status: 'interrupted'` 并附带可能存在未知副作用的明确提醒，**严禁自动重跑工具**。
-   - 处于 `interrupted` 状态的会话会阻塞 `send()` 与 `compact()`，需调用方显式调用 `resolveInterruption({ strategy })`（`'acknowledge'` | `'close-unpaired-tool-calls'` | `'discard-unsettled-turn'`）后方可继续。
+   - 处于 `interrupted` 状态的会话会阻塞 `send()` 与 `compact()`，需调用方显式调用 `resolveInterruption({ strategy })`（`'acknowledge'` | `'close-unpaired-tool-calls'` | `'discard-unsettled-turn'`）后方可继续。同一已加载 `RuntimeSession` 实例内已成功执行的永久撤权（`revokeTool` / `revokeAllTools`，含临时隐藏或恢复异步间隙期间撤权）在 `resolveInterruption()` 重建 Host 时保持单调收缩、绝不重新授予；仅显式 `unload()` 后再 `openSession()` 时才依据新传入 `policy` 重新授权。
 
 5. **状态机与实例所有权收敛（阶段 3.1.1 / 3.2.3）**
    - `SessionRegistry`（`src/registry.ts`）在首个 `await` 前按 `sessionId` 同步占坑（`opening` / `loaded` / `unloading`）与 token 校验，杜绝并发 `openSession()` 双实例与旧卸载误删新实例。
@@ -87,7 +87,7 @@
 
 - **分层职责与最小契约**：
   - `EngineSession.setActiveTools(toolNames)` 仅在创建时预注册的 `customTools` 集合内通过官方 Pi `AgentSession.setActiveToolsByName` 同步可见工具（永不可启用内置、未知或未注册工具）。
-  - `ExecutionHostSession` 提供 `getVisibleTools()` 与 `setToolVisibility(toolName, visible)`（仅对仍在 `grantedTools` 且未被永久撤销的工具生效；隐藏状态不阻断 `revokeTool`/`revokeAllTools`，且在 `execute` 入口与异步 `authorize` 返回后均复检，短期短路与拒绝统一脱敏为 `[TOOL_HIDDEN]` / `[TOOL_REVOKED]`），不感知 Goal 业务概念。
+  - `ExecutionHostSession` 提供 `getVisibleTools()` 与 `setToolVisibility(toolName, visible)`（仅对仍在 `grantedTools` 且未被永久撤销的工具生效；隐藏状态不阻断 `revokeTool`/`revokeAllTools`，且在 `execute` 入口与异步 `authorize` 返回后均复检，短期短路与拒绝统一脱敏为 `[TOOL_HIDDEN]` / `[TOOL_REVOKED]`），不感知 Goal 业务概念；同实例内的永久撤权同时由 `RuntimeSession` 维护并在 `resolveInterruption()` 重建候选 Host 时强制同步。
   - `RuntimeHostSessionOptions.goalTools?: readonly string[]` 显式声明需绑定有效 Goal 的已授权工具（不按工具名前缀猜测，不授予额外权限，不误伤普通工具）；`RuntimeSession.getVisibleTools()` 提供只读可见视图（不暴露任意工具激活权限）。
 - **每轮绑定与隔离注入**：
   - 每次 `prompt` 实际出队进入 Host 前绑定当时已成功提交的 `active` Goal 不可变快照（`goalId` + `revision` + `text`）；未设置、暂停或已取消时不注入 Goal 且隐藏 `goalTools`。

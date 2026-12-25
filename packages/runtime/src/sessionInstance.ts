@@ -267,6 +267,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
   #record: PersistedSessionRecord;
   #state: SessionLifecycleState;
   #eventsClosed = false;
+  readonly #instanceGrantedTools: Set<string>;
   readonly #queue: QueuedSendItem[] = [];
   readonly #deliveryLedger = new DeliveryLedger();
 
@@ -303,6 +304,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
     this.#hasDetailSubscribers = params.hasDetailSubscribers;
     this.#onUnloading = params.onUnloading;
     this.#onUnloaded = params.onUnloaded;
+    this.#instanceGrantedTools = new Set<string>(params.hostSession.getGrantedTools());
 
     this.#goalToolGuard.isToolValidForRun = (toolName, runId) =>
       this.#isGoalToolValidForRun(toolName, runId);
@@ -355,7 +357,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
     if (phase === 'unloading' || phase === 'unloaded') {
       return [];
     }
-    return this.#hostSession.getGrantedTools();
+    return [...this.#instanceGrantedTools];
   }
 
   getVisibleTools(): readonly string[] {
@@ -369,7 +371,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
   isToolGranted(toolName: string): boolean {
     const phase = this.#phase();
     return (
-      phase !== 'unloading' && phase !== 'unloaded' && this.#hostSession.isToolGranted(toolName)
+      phase !== 'unloading' && phase !== 'unloaded' && this.#instanceGrantedTools.has(toolName)
     );
   }
 
@@ -378,7 +380,15 @@ export class RuntimeSessionImpl implements RuntimeSession {
     if (phase === 'unloading' || phase === 'unloaded') {
       return false;
     }
-    return this.#hostSession.revokeTool(toolName);
+    if (!this.#instanceGrantedTools.has(toolName)) {
+      return false;
+    }
+    this.#instanceGrantedTools.delete(toolName);
+    this.#hostSession.revokeTool(toolName);
+    if (this.#state.phase === 'resolving' && this.#state.resolving.candidateHost) {
+      this.#state.resolving.candidateHost.revokeTool(toolName);
+    }
+    return true;
   }
 
   revokeAllTools(): void {
@@ -386,7 +396,11 @@ export class RuntimeSessionImpl implements RuntimeSession {
     if (phase === 'unloading' || phase === 'unloaded') {
       return;
     }
+    this.#instanceGrantedTools.clear();
     this.#hostSession.revokeAllTools();
+    if (this.#state.phase === 'resolving' && this.#state.resolving.candidateHost) {
+      this.#state.resolving.candidateHost.revokeAllTools();
+    }
   }
 
   getInterruption(): PersistedInterruptionInfo | undefined {
@@ -689,6 +703,18 @@ export class RuntimeSessionImpl implements RuntimeSession {
   #syncHostGoalToolsVisibility(host: ExecutionHostSession, visible: boolean): void {
     for (const toolName of this.#goalTools) {
       host.setToolVisibility(toolName, visible);
+    }
+  }
+
+  #syncHostPermanentRevocations(host: ExecutionHostSession): void {
+    if (this.#instanceGrantedTools.size === 0) {
+      host.revokeAllTools();
+      return;
+    }
+    for (const toolName of host.getGrantedTools()) {
+      if (!this.#instanceGrantedTools.has(toolName)) {
+        host.revokeTool(toolName);
+      }
     }
   }
 
@@ -1644,6 +1670,8 @@ export class RuntimeSessionImpl implements RuntimeSession {
       } catch (error) {
         mapEnginePersistenceError(error);
       }
+      resolving.candidateHost = candidateHost;
+      this.#syncHostPermanentRevocations(candidateHost);
       assertOwned();
 
       const nextSessionFile =
@@ -1664,6 +1692,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
       });
 
       assertOwned();
+      this.#syncHostPermanentRevocations(candidateHost);
       committed = true;
       this.#record = updated;
       this.#hostSession = candidateHost;
@@ -1737,6 +1766,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
 
     this.#cancelQueuedItems(cancelReason);
     this.#deliveryLedger.clear();
+    this.#instanceGrantedTools.clear();
 
     if (activeBeforeUnload) {
       activeBeforeUnload.abortController.abort();

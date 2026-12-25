@@ -1073,3 +1073,368 @@ describe('[Runtime Contract] Stage 3.3.2-A Goal-aware run binding, isolation & c
     expect(JSON.stringify(afterResolveReq.body)).toContain('GOAL_AFTER_RESOLVE');
   });
 });
+
+describe('[Stage 3.3.2-A.1 Regression] Instance-scoped revocation across resolveInterruption', () => {
+  const cleanups: Array<() => void> = [];
+  const runtimes: SessionRuntime[] = [];
+  const servers: MockMagpieServer[] = [];
+
+  afterEach(async () => {
+    for (const rt of runtimes.splice(0)) {
+      if (!rt.isClosed) {
+        await rt.close();
+      }
+    }
+    for (const server of servers.splice(0)) {
+      await server.close();
+    }
+    for (const fn of cleanups.splice(0)) {
+      fn();
+    }
+  });
+
+  const REVOKE_CASES = [
+    {
+      name: 'revoke_active_goal_tool',
+      createGoalBefore: true,
+      createGoalWhileInterrupted: false,
+      revokeAction: (s: Awaited<ReturnType<SessionRuntime['createSession']>>) =>
+        expect(s.revokeTool('goal_probe')).toBe(true),
+      expectedGranted: ['plain_probe'],
+      expectedVisible: ['plain_probe'],
+      forcedTool: 'goal_probe',
+      positiveTool: 'plain_probe',
+      expectedGoalExecs: 0,
+      expectedPlainExecs: 1,
+    },
+    {
+      name: 'revoke_ordinary_tool',
+      createGoalBefore: true,
+      createGoalWhileInterrupted: false,
+      revokeAction: (s: Awaited<ReturnType<SessionRuntime['createSession']>>) =>
+        expect(s.revokeTool('plain_probe')).toBe(true),
+      expectedGranted: ['goal_probe'],
+      expectedVisible: ['goal_probe'],
+      forcedTool: 'plain_probe',
+      positiveTool: 'goal_probe',
+      expectedGoalExecs: 1,
+      expectedPlainExecs: 0,
+    },
+    {
+      name: 'revoke_while_hidden_then_create_goal',
+      createGoalBefore: false,
+      createGoalWhileInterrupted: true,
+      revokeAction: (s: Awaited<ReturnType<SessionRuntime['createSession']>>) =>
+        expect(s.revokeTool('goal_probe')).toBe(true),
+      expectedGranted: ['plain_probe'],
+      expectedVisible: ['plain_probe'],
+      forcedTool: 'goal_probe',
+      positiveTool: 'plain_probe',
+      expectedGoalExecs: 0,
+      expectedPlainExecs: 1,
+    },
+    {
+      name: 'revoke_all_tools',
+      createGoalBefore: true,
+      createGoalWhileInterrupted: false,
+      revokeAction: (s: Awaited<ReturnType<SessionRuntime['createSession']>>) => s.revokeAllTools(),
+      expectedGranted: [] as string[],
+      expectedVisible: [] as string[],
+      forcedTool: 'goal_probe',
+      positiveTool: undefined,
+      expectedGoalExecs: 0,
+      expectedPlainExecs: 0,
+    },
+  ] as const;
+
+  for (const api of PROTOCOLS) {
+    for (const tc of REVOKE_CASES) {
+      it(`(${api}) preserves ${tc.name} across WRITE_FAILED interruption and resolveInterruption while allowing unload+openSession fresh grant`, async () => {
+        const env = createIsolatedEnv(`mini-butty-332a1-${tc.name}-${api}-`);
+        cleanups.push(() => env.cleanup());
+
+        const counters = { plainExecs: 0, goalExecs: 0, ungrantedExecs: 0 };
+        const { plainTool, goalTool } = createSyntheticTools(counters);
+        const indexPath = join(env.dataDir, 'index.json');
+        const indexBackup = join(env.root, 'index.json.bak');
+        let breakIndexOnNextRequest = false;
+        let injectedIndexFault = false;
+
+        const server = await startMockMagpieServer(async (ctx) => {
+          const userText = getLastWireUserText(ctx, api);
+          const outs = getWireToolOutputsSinceLastUser(ctx, api);
+
+          if (breakIndexOnNextRequest && !injectedIndexFault) {
+            injectedIndexFault = true;
+            renameSync(indexPath, indexBackup);
+            mkdirSync(indexPath);
+          }
+
+          if (userText.includes('POST_RESOLVE_CHECK')) {
+            if (outs.length === 0) {
+              await sendWireToolCall(ctx, api, {
+                id: `call_forced_${ctx.request.id}`,
+                name: tc.forcedTool,
+                args:
+                  tc.forcedTool === 'goal_probe'
+                    ? { step: 'forced', secretNote: 'SECRET_POST_RESOLVE_11' }
+                    : { tag: 'forced' },
+              });
+              return;
+            }
+            if (tc.positiveTool !== undefined && outs.length === 1) {
+              await sendWireToolCall(ctx, api, {
+                id: `call_pos_${ctx.request.id}`,
+                name: tc.positiveTool,
+                args: tc.positiveTool === 'goal_probe' ? { step: 'pos' } : { tag: 'pos' },
+              });
+              return;
+            }
+          }
+
+          await sendWireText(ctx, api, [`ok:${userText}:${outs.length}`]);
+        });
+        servers.push(server);
+
+        const rt = await createSessionRuntime({ dataDir: env.dataDir });
+        runtimes.push(rt);
+        const project = { projectId: 'proj-332a1', workspace: '/virtual/proj-332a1' };
+        const magpie = {
+          baseUrl: server.baseUrl,
+          api,
+          modelId: `m-332a1-${api}`,
+          apiKey: 'k-332a1',
+        };
+
+        const session = await rt.createSession({
+          sessionId: `sess-${tc.name}`,
+          project,
+          magpie,
+          tools: [plainTool, goalTool],
+          policy: { allowedTools: ['plain_probe', 'goal_probe'] },
+          goalTools: ['goal_probe'],
+        });
+
+        if (tc.createGoalBefore) {
+          await rt.createGoal({
+            projectId: project.projectId,
+            sessionId: session.sessionId,
+            text: 'GOAL_BEFORE_REVOKE',
+          });
+        }
+
+        // Revoke on live session before interruption
+        tc.revokeAction(session);
+        expect(session.getGrantedTools()).toEqual(tc.expectedGranted);
+
+        // Cause WRITE_FAILED during index settlement so session enters interrupted
+        breakIndexOnNextRequest = true;
+        await expect(session.send('TRIGGER_SETTLE_WRITE_FAIL')).rejects.toMatchObject({
+          code: 'WRITE_FAILED',
+        });
+        expect(session.status).toBe('interrupted');
+
+        // Clear disk fault & optionally create active goal while interrupted
+        rmSync(indexPath, { recursive: true });
+        renameSync(indexBackup, indexPath);
+        if (tc.createGoalWhileInterrupted) {
+          await rt.createGoal({
+            projectId: project.projectId,
+            sessionId: session.sessionId,
+            text: 'GOAL_WHILE_INTERRUPTED',
+          });
+        }
+
+        await session.resolveInterruption({ strategy: 'acknowledge' });
+        expect(session.status).toBe('idle');
+        expect(session.getGrantedTools()).toEqual(tc.expectedGranted);
+        expect(session.getVisibleTools()).toEqual(tc.expectedVisible);
+
+        const beforePostResolve = server.requests.length;
+        const postRes = await session.send('POST_RESOLVE_CHECK');
+        expect(postRes.executed && postRes.outcome === 'completed').toBe(true);
+        const postReq = requireAt(server.requests, beforePostResolve, 'postResolveReq');
+        expect(postReq.body.tools === undefined ? undefined : getWireToolNames(postReq)).toEqual(
+          tc.expectedVisible.length > 0 ? tc.expectedVisible : undefined
+        );
+        expect(counters.goalExecs).toBe(tc.expectedGoalExecs);
+        expect(counters.plainExecs).toBe(tc.expectedPlainExecs);
+        if (postRes.executed) {
+          expect(postRes.toolCalls[0]?.isError).toBe(true);
+          expect(postRes.toolCalls[0]?.resultText).toContain('TOOL_REVOKED');
+          expect(postRes.toolCalls[0]?.resultText).not.toContain('SECRET_POST_RESOLVE_11');
+        }
+
+        // Explicit unload + openSession re-authorizes cleanly from fresh policy
+        await session.unload();
+        const reopened = await rt.openSession({
+          sessionId: session.sessionId,
+          project,
+          magpie,
+          tools: [plainTool, goalTool],
+          policy: { allowedTools: ['plain_probe', 'goal_probe'] },
+          goalTools: ['goal_probe'],
+        });
+        expect(reopened.getGrantedTools()).toEqual(['plain_probe', 'goal_probe']);
+        expect(reopened.getVisibleTools()).toEqual(['plain_probe', 'goal_probe']);
+      });
+    }
+  }
+
+  it('preserves revocations across async gaps during resolving, failed-then-retried resolveInterruption, and goal changes while preserving unrelated grants', async () => {
+    const env = createIsolatedEnv('mini-butty-332a1-interleave-');
+    cleanups.push(() => env.cleanup());
+
+    const counters = { plainExecs: 0, goalExecs: 0, ungrantedExecs: 0 };
+    const { plainTool, goalTool } = createSyntheticTools(counters);
+    let auxExecs = 0;
+    const auxPlainTool: HostToolDefinition = {
+      name: 'aux_plain',
+      label: 'Aux Plain',
+      description: 'Unrelated ordinary tool that must stay usable',
+      parameters: Type.Object({ q: Type.String() }),
+      async execute() {
+        auxExecs += 1;
+        return { content: [{ type: 'text', text: 'aux-ok' }], details: {} };
+      },
+    };
+
+    const indexPath = join(env.dataDir, 'index.json');
+    const indexBackup = join(env.root, 'index.json.bak');
+    let breakIndexOnce = false;
+    let faultInjected = false;
+
+    const server = await startMockMagpieServer(async (ctx) => {
+      const userText = getLastWireUserText(ctx, 'openai-responses');
+      const outs = getWireToolOutputsSinceLastUser(ctx, 'openai-responses');
+      if (breakIndexOnce && !faultInjected) {
+        faultInjected = true;
+        renameSync(indexPath, indexBackup);
+        mkdirSync(indexPath);
+      }
+      if (userText.includes('POST_RETRY_VERIFY')) {
+        if (outs.length === 0) {
+          await sendWireToolCall(ctx, 'openai-responses', {
+            id: 'c_goal',
+            name: 'goal_probe',
+            args: { step: 's' },
+          });
+          return;
+        }
+        if (outs.length === 1) {
+          await sendWireToolCall(ctx, 'openai-responses', {
+            id: 'c_plain',
+            name: 'plain_probe',
+            args: { tag: 't' },
+          });
+          return;
+        }
+        if (outs.length === 2) {
+          await sendWireToolCall(ctx, 'openai-responses', {
+            id: 'c_aux',
+            name: 'aux_plain',
+            args: { q: 'ok' },
+          });
+          return;
+        }
+      }
+      await sendWireText(ctx, 'openai-responses', [`done:${outs.length}`]);
+    });
+    servers.push(server);
+
+    let disposeEntered = createDeferred<void>();
+    let releaseDispose = createDeferred<void>();
+    let gateDispose = false;
+
+    const rt = await createSessionRuntime({ dataDir: env.dataDir });
+    runtimes.push(rt);
+    const project = { projectId: 'proj-interleave', workspace: '/virtual/proj-interleave' };
+    const session = await rt.createSession({
+      sessionId: 'sess-interleave',
+      project,
+      magpie: {
+        baseUrl: server.baseUrl,
+        api: 'openai-responses',
+        modelId: 'm-interleave',
+        apiKey: 'k-interleave',
+      },
+      tools: [
+        {
+          tool: plainTool,
+          dispose: async () => {
+            if (gateDispose) {
+              disposeEntered.resolve();
+              await releaseDispose.promise;
+            }
+          },
+        },
+        goalTool,
+        auxPlainTool,
+      ],
+      policy: { allowedTools: ['plain_probe', 'goal_probe', 'aux_plain'] },
+      goalTools: ['goal_probe'],
+    });
+
+    // Trigger WRITE_FAILED -> interrupted
+    breakIndexOnce = true;
+    await expect(session.send('CRASH_TO_INTERRUPT')).rejects.toMatchObject({
+      code: 'WRITE_FAILED',
+    });
+    expect(session.status).toBe('interrupted');
+
+    // Keep index faulted so 1st resolveInterruption fails AFTER old Host disposal
+    gateDispose = true;
+    disposeEntered = createDeferred<void>();
+    releaseDispose = createDeferred<void>();
+    const pResolve1 = session.resolveInterruption({ strategy: 'acknowledge' });
+    try {
+      await withTimeout(disposeEntered.promise, 5_000, 'old host dispose barrier');
+
+      // During resolving async gap (old Host already marked disposed): revoke goal_probe & create active Goal!
+      expect(session.revokeTool('goal_probe')).toBe(true);
+      expect(session.isToolGranted('goal_probe')).toBe(false);
+      expect(session.getGrantedTools()).toEqual(['plain_probe', 'aux_plain']);
+      await rt.createGoal({
+        projectId: project.projectId,
+        sessionId: session.sessionId,
+        text: 'GOAL_CREATED_DURING_RESOLVING',
+      });
+    } finally {
+      releaseDispose.resolve();
+    }
+
+    await expect(pResolve1).rejects.toMatchObject({ code: 'WRITE_FAILED' });
+    expect(session.status).toBe('interrupted');
+    // Old Host is already disposed, yet instance grant state still tracks plain_probe + aux_plain accurately
+    expect(session.getGrantedTools()).toEqual(['plain_probe', 'aux_plain']);
+
+    // Revoke plain_probe AFTER 1st resolveInterruption failed (while old Host is disposed and status=interrupted)
+    expect(session.revokeTool('plain_probe')).toBe(true);
+    expect(session.getGrantedTools()).toEqual(['aux_plain']);
+
+    // Fix index.json and retry resolveInterruption
+    gateDispose = false;
+    rmSync(indexPath, { recursive: true });
+    renameSync(indexBackup, indexPath);
+    await session.resolveInterruption({ strategy: 'acknowledge' });
+
+    expect(session.status).toBe('idle');
+    expect(session.getGrantedTools()).toEqual(['aux_plain']);
+    expect(session.getVisibleTools()).toEqual(['aux_plain']);
+
+    const reqBefore = server.requests.length;
+    const res = await session.send('POST_RETRY_VERIFY');
+    expect(res.executed && res.outcome === 'completed').toBe(true);
+    expect(getWireToolNames(requireAt(server.requests, reqBefore, 'postRetryReq'))).toEqual([
+      'aux_plain',
+    ]);
+    expect(counters.goalExecs).toBe(0);
+    expect(counters.plainExecs).toBe(0);
+    expect(auxExecs).toBe(1);
+    if (res.executed) {
+      expect(res.toolCalls[0]?.resultText).toContain('TOOL_REVOKED');
+      expect(res.toolCalls[1]?.resultText).toContain('TOOL_REVOKED');
+      expect(res.toolCalls[2]?.isError).toBe(false);
+    }
+  });
+});
