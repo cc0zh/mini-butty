@@ -8,6 +8,7 @@ import {
   readSanitizedPersistedVisibleMessages,
 } from '@mini-butty/engine';
 import { RuntimeError } from './errors.js';
+import { RuntimeEventDispatcher } from './events.js';
 import { resolveQueueConfig } from './lifecycle.js';
 import {
   buildSessionMessageChunk,
@@ -47,11 +48,14 @@ import type {
   ReadSessionMessageOptions,
   ReadSessionMessagesOptions,
   RuntimeCloseResult,
+  RuntimeEventListener,
   RuntimeQueuedDelivery,
   RuntimeSession,
   RuntimeSessionLookup,
   RuntimeSessionMessageChunk,
   RuntimeSessionMessagesPage,
+  RuntimeSubscribeOptions,
+  RuntimeUnsubscribe,
   SessionRuntime,
 } from './types.js';
 
@@ -83,6 +87,21 @@ export async function createSessionRuntime(
   let closed = false;
   let closePromise: Promise<RuntimeCloseResult> | undefined;
   const registry = new SessionRegistry();
+  const eventDispatcher = new RuntimeEventDispatcher();
+
+  const emitReconciledInterruption = (record: PersistedSessionRecord): void => {
+    if (!record.interruption) {
+      return;
+    }
+    eventDispatcher.emit({
+      type: 'session_interrupted',
+      projectId: record.projectId,
+      sessionId: record.sessionId,
+      reason: record.interruption.reason,
+      ...(record.interruption.runId !== undefined ? { runId: record.interruption.runId } : {}),
+      unpairedToolCallCount: record.interruption.unpairedToolCalls.length,
+    });
+  };
 
   const assertOpen = (): void => {
     if (closed) {
@@ -168,6 +187,7 @@ export async function createSessionRuntime(
       indexStore,
       sessionId,
       isLoaded: false,
+      onInterrupted: emitReconciledInterruption,
     });
 
     // Re-check live registry after async reconciliation so a concurrent open/create
@@ -254,6 +274,14 @@ export async function createSessionRuntime(
     },
     get isClosed(): boolean {
       return closed;
+    },
+
+    subscribe(
+      subscribeOptions: RuntimeSubscribeOptions,
+      listener: RuntimeEventListener
+    ): RuntimeUnsubscribe {
+      assertOpen();
+      return eventDispatcher.subscribe(subscribeOptions, listener);
     },
 
     async createSession(createOptions: CreateRuntimeSessionOptions): Promise<RuntimeSession> {
@@ -361,6 +389,8 @@ export async function createSessionRuntime(
           },
           queueConfig,
           isRuntimeClosed: () => closed,
+          emitEvent: (payload) => eventDispatcher.emit(payload),
+          hasDetailSubscribers: () => eventDispatcher.hasDetailSubscribers(),
           onUnloading: (promise) => {
             registry.markUnloading(sessionId, token, promise);
           },
@@ -370,6 +400,13 @@ export async function createSessionRuntime(
         });
         registry.promoteToLoaded(sessionId, token, instance);
         resolveReservation(instance);
+        eventDispatcher.emit({
+          type: 'session_opened',
+          projectId,
+          sessionId,
+          mode: 'create',
+          status: newRecord.status,
+        });
         return instance;
       } catch (error) {
         registry.releaseIfTokenMatches(sessionId, token);
@@ -409,6 +446,7 @@ export async function createSessionRuntime(
           indexStore,
           sessionId,
           isLoaded: false,
+          onInterrupted: emitReconciledInterruption,
         });
         verifySessionOwnership(reconciled, projectId, workspace);
 
@@ -475,6 +513,8 @@ export async function createSessionRuntime(
           },
           queueConfig,
           isRuntimeClosed: () => closed,
+          emitEvent: (payload) => eventDispatcher.emit(payload),
+          hasDetailSubscribers: () => eventDispatcher.hasDetailSubscribers(),
           onUnloading: (promise) => {
             registry.markUnloading(sessionId, token, promise);
           },
@@ -484,6 +524,13 @@ export async function createSessionRuntime(
         });
         registry.promoteToLoaded(sessionId, token, instance);
         resolveReservation(instance);
+        eventDispatcher.emit({
+          type: 'session_opened',
+          projectId,
+          sessionId,
+          mode: 'open',
+          status: finalRecord.status,
+        });
         return instance;
       } catch (error) {
         registry.releaseIfTokenMatches(sessionId, token);
@@ -639,6 +686,7 @@ export async function createSessionRuntime(
         indexStore,
         sessionId,
         isLoaded: false,
+        onInterrupted: emitReconciledInterruption,
       });
       const { resolvedDir, resolvedFile } = resolveAndVerifySessionPaths(dataDir, reconciled);
       if (!reconciled.transcriptCreated && !existsSync(resolvedFile)) {
@@ -741,6 +789,7 @@ export async function createSessionRuntime(
       closePromise = (async (): Promise<RuntimeCloseResult> => {
         const drained = await registry.drainAllForClose();
         await indexStore.flush();
+        eventDispatcher.close();
         lock.release();
         return drained;
       })();

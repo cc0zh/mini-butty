@@ -60,6 +60,7 @@ export interface ActiveRunHandle {
   readonly startedAt: string;
   readonly hostInstance: ExecutionHostSession;
   readonly abortController: AbortController;
+  runStarted?: boolean;
   /** Resolved as soon as host prompt/compact finishes (or pre-exec cancels), before index settlement write. */
   readonly hostFinished: DeferredSignal<void>;
   /** Resolved once both execution and index settlement complete. */
@@ -93,6 +94,8 @@ export interface QueuedSendItem {
   readonly settlement: Promise<RuntimeSendResult>;
   cancelled: boolean;
   settled: boolean;
+  runStarted: boolean;
+  terminalEventEmitted: boolean;
   cleanupAbortListener: () => void;
   resolve: (result: RuntimeSendResult) => void;
   reject: (error: unknown) => void;

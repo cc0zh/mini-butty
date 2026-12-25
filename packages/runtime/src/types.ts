@@ -1,11 +1,14 @@
 import type {
   AgentMessage,
+  CompactionOutcome,
+  CompactionReason,
   EngineCompactionConfig,
   EngineCompactOptions,
   EngineCompactResult,
   EngineContextUsage,
   EngineEvent,
   EnginePromptOptions,
+  EngineRunOutcome,
   EngineRunResult,
   EngineStartupMetrics,
   HostDisposeResult,
@@ -17,6 +20,7 @@ import type {
   MagpieConfig,
   UnpairedToolCallInfo,
 } from '@mini-butty/engine';
+import type { RuntimeErrorCode } from './errors.js';
 
 export type { AgentMessage };
 
@@ -379,10 +383,174 @@ export interface RuntimeSession {
   unload(): Promise<HostDisposeResult>;
 }
 
+export type RuntimeStatusEventType =
+  | 'session_opened'
+  | 'session_unloading'
+  | 'session_unloaded'
+  | 'session_interrupted'
+  | 'session_interruption_resolved'
+  | 'delivery_queued'
+  | 'delivery_withdrawn'
+  | 'delivery_cancelled'
+  | 'run_started'
+  | 'run_finished'
+  | 'run_settled';
+
+export type RuntimeExecutionDetailEventType =
+  'tool_started' | 'tool_finished' | 'compaction_started' | 'compaction_finished';
+
+export type RuntimeEventType = RuntimeStatusEventType | RuntimeExecutionDetailEventType;
+
+export interface RuntimeSubscribeOptions {
+  /** Optional project scope filter; when omitted, matches all projects. */
+  readonly projectId?: string;
+  /** Optional session scope filter; when omitted, matches all sessions. */
+  readonly sessionId?: string;
+  /**
+   * Include optional execution-activity detail events (`tool_started`, `tool_finished`,
+   * `compaction_started`, `compaction_finished`) carrying metadata only. Default: `false`.
+   */
+  readonly includeExecutionDetails?: boolean;
+}
+
+export interface RuntimeEventBase {
+  /** Strictly increasing sequence number within this SessionRuntime instance (filtered streams may have gaps). */
+  readonly seq: number;
+  readonly timestamp: string;
+  readonly type: RuntimeEventType;
+  readonly projectId: string;
+  readonly sessionId: string;
+}
+
+export type RuntimeEvent =
+  | (RuntimeEventBase & {
+      readonly type: 'session_opened';
+      readonly mode: 'create' | 'open';
+      readonly status: PersistedSessionStatus;
+    })
+  | (RuntimeEventBase & {
+      readonly type: 'session_unloading';
+      readonly reason: 'unload' | 'runtime_close';
+    })
+  | (RuntimeEventBase & {
+      readonly type: 'session_unloaded';
+      readonly reason: 'unload' | 'runtime_close';
+      readonly status: PersistedSessionStatus;
+    })
+  | (RuntimeEventBase & {
+      readonly type: 'session_interrupted';
+      readonly reason: InterruptionReason;
+      readonly runId?: string;
+      readonly deliveryId?: string;
+      readonly unpairedToolCallCount: number;
+    })
+  | (RuntimeEventBase & {
+      readonly type: 'session_interruption_resolved';
+      readonly strategy: InterruptionResolutionStrategy;
+      readonly previousReason: InterruptionReason;
+      readonly runId?: string;
+    })
+  | (RuntimeEventBase & {
+      readonly type: 'delivery_queued';
+      readonly deliveryId: string;
+      /** Reserved runId assigned at acceptance; does not imply the delivery has started executing. */
+      readonly runId: string;
+      readonly queuePosition: number;
+    })
+  | (RuntimeEventBase & {
+      readonly type: 'delivery_withdrawn';
+      readonly deliveryId: string;
+      /** Reserved runId assigned at acceptance; withdrawn before execution. */
+      readonly runId: string;
+      readonly executed: false;
+    })
+  | (RuntimeEventBase & {
+      readonly type: 'delivery_cancelled';
+      readonly deliveryId: string;
+      /** Reserved runId assigned at acceptance; cancelled before Host execution started. */
+      readonly runId: string;
+      readonly outcome: 'aborted' | 'failed';
+      readonly reason: QueueCancellationReason | 'pre_exec_write_failed';
+      readonly executed: false;
+      readonly errorCode?: RuntimeErrorCode;
+    })
+  | (RuntimeEventBase & {
+      readonly type: 'run_started';
+      readonly kind: 'prompt' | 'compact';
+      readonly runId: string;
+      /** Present only for message execution (`kind === 'prompt'`); omitted for manual compaction. */
+      readonly deliveryId?: string;
+    })
+  | (RuntimeEventBase & {
+      readonly type: 'run_finished';
+      readonly kind: 'prompt' | 'compact';
+      readonly runId: string;
+      /** Present only for message execution (`kind === 'prompt'`); omitted for manual compaction. */
+      readonly deliveryId?: string;
+      readonly outcome: EngineRunOutcome;
+      readonly hostSettled: boolean;
+      readonly durationMs: number;
+      readonly compacted?: boolean;
+      readonly errorCode?: RuntimeErrorCode;
+    })
+  | (RuntimeEventBase & {
+      readonly type: 'run_settled';
+      readonly kind: 'prompt' | 'compact';
+      readonly runId: string;
+      /** Present only for message execution (`kind === 'prompt'`); omitted for manual compaction. */
+      readonly deliveryId?: string;
+      readonly outcome: EngineRunOutcome | 'unknown';
+      readonly settled: boolean;
+      readonly sessionStatus: PersistedSessionStatus;
+      readonly interrupted: boolean;
+      readonly compacted?: boolean;
+      readonly errorCode?: RuntimeErrorCode;
+    })
+  | (RuntimeEventBase & {
+      readonly type: 'tool_started';
+      readonly runId: string;
+      readonly deliveryId?: string;
+      readonly toolCallId: string;
+      readonly toolName: string;
+    })
+  | (RuntimeEventBase & {
+      readonly type: 'tool_finished';
+      readonly runId: string;
+      readonly deliveryId?: string;
+      readonly toolCallId: string;
+      readonly toolName: string;
+      readonly isError: boolean;
+      readonly outcome: 'succeeded' | 'failed';
+      readonly durationMs?: number;
+    })
+  | (RuntimeEventBase & {
+      readonly type: 'compaction_started';
+      readonly runId: string;
+      readonly deliveryId?: string;
+      readonly mode: 'auto' | 'manual';
+      readonly reason: CompactionReason;
+    })
+  | (RuntimeEventBase & {
+      readonly type: 'compaction_finished';
+      readonly runId: string;
+      readonly deliveryId?: string;
+      readonly mode: 'auto' | 'manual';
+      readonly reason: CompactionReason;
+      readonly outcome: CompactionOutcome;
+      readonly aborted: boolean;
+      readonly willRetry: boolean;
+      readonly tokensBefore?: number;
+      readonly estimatedTokensAfter?: number;
+    });
+
+export type RuntimeEventListener = (event: RuntimeEvent) => void;
+export type RuntimeUnsubscribe = () => void;
+
 export interface SessionRuntime {
   readonly dataDir: string;
   readonly isClosed: boolean;
 
+  subscribe(options: RuntimeSubscribeOptions, listener: RuntimeEventListener): RuntimeUnsubscribe;
   createSession(options: CreateRuntimeSessionOptions): Promise<RuntimeSession>;
   openSession(options: OpenRuntimeSessionOptions): Promise<RuntimeSession>;
   listSessions(filter?: ListRuntimeSessionsFilter): Promise<readonly PersistedSessionSummary[]>;

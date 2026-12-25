@@ -231,6 +231,7 @@ export async function reconcileSessionRecord(params: {
   readonly indexStore: SerializedIndexStore;
   readonly sessionId: string;
   readonly isLoaded: boolean;
+  readonly onInterrupted?: (record: PersistedSessionRecord) => void;
 }): Promise<PersistedSessionRecord> {
   const snapshot = params.indexStore.getSnapshot();
   const current = snapshot.sessions[params.sessionId];
@@ -250,6 +251,9 @@ export async function reconcileSessionRecord(params: {
     if (current.status === 'idle') {
       return current;
     }
+    if (current.status === 'interrupted' && current.interruption !== undefined) {
+      return current;
+    }
     const interruption =
       current.interruption ??
       buildInterruptionInfo({
@@ -261,6 +265,9 @@ export async function reconcileSessionRecord(params: {
       const target = draft.sessions[params.sessionId];
       if (!target) {
         throw new RuntimeError('SESSION_NOT_FOUND', `Session "${params.sessionId}" not found.`);
+      }
+      if (target.status === 'interrupted' && target.interruption !== undefined) {
+        return { record: target, newlyInterrupted: false };
       }
       const nextRecord: PersistedSessionRecord = {
         sessionId: target.sessionId,
@@ -277,9 +284,12 @@ export async function reconcileSessionRecord(params: {
         interruption,
       };
       draft.sessions[params.sessionId] = nextRecord;
-      return nextRecord;
+      return { record: nextRecord, newlyInterrupted: target.status !== 'interrupted' };
     });
-    return result;
+    if (result.newlyInterrupted) {
+      params.onInterrupted?.(result.record);
+    }
+    return result.record;
   }
 
   if (current.transcriptCreated && !fileExists) {
@@ -355,9 +365,12 @@ export async function reconcileSessionRecord(params: {
         interruption,
       };
       draft.sessions[params.sessionId] = nextRecord;
-      return nextRecord;
+      return { record: nextRecord, newlyInterrupted: target.status !== 'interrupted' };
     });
-    return result;
+    if (result.newlyInterrupted) {
+      params.onInterrupted?.(result.record);
+    }
+    return result.record;
   }
 
   if (!current.transcriptCreated) {

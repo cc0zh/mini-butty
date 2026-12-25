@@ -194,8 +194,24 @@ async function main(): Promise<void> {
 
   const checkpoints: SoakCheckpoint[] = [];
 
+  let totalEventsObserved = 0;
+  let lastRuntimeSeq = 0;
+  let unsubSoak: (() => void) | undefined;
+
+  const attachSoakSubscriber = (rt: Awaited<ReturnType<typeof createSessionRuntime>>): void => {
+    lastRuntimeSeq = 0;
+    unsubSoak = rt.subscribe({ includeExecutionDetails: true }, (event) => {
+      assert.equal(JSON.stringify(event).includes(syntheticSecret), false);
+      assert.equal(JSON.stringify(event).includes('soak-magpie-key'), false);
+      assert(event.seq > lastRuntimeSeq, 'Expected monotonic event seq');
+      lastRuntimeSeq = event.seq;
+      totalEventsObserved += 1;
+    });
+  };
+
   try {
     let runtime = await createSessionRuntime({ dataDir });
+    attachSoakSubscriber(runtime);
     const projects = Array.from({ length: projectsCount }, (_, idx) => ({
       projectId: `soak-proj-${idx + 1}`,
       workspace: `/virtual/soak-proj-${idx + 1}`,
@@ -350,9 +366,12 @@ async function main(): Promise<void> {
       // Unload all sessions; on every 3rd cycle also restart Runtime to exercise full close/reopen
       await Promise.all(reopenedSessions.map((s) => s.unload()));
       if (cycle % 3 === 0) {
+        unsubSoak?.();
+        unsubSoak?.();
         const closeRes = await runtime.close();
         assert.equal(closeRes.unloadedSessions, 0);
         runtime = await createSessionRuntime({ dataDir });
+        attachSoakSubscriber(runtime);
       }
 
       checkpoints.push({
@@ -380,6 +399,8 @@ async function main(): Promise<void> {
     }
 
     await runtime.close();
+    assert(totalEventsObserved > 0, 'Expected runtime subscription to observe soak events');
+    assert.throws(() => runtime.subscribe({}, () => undefined), RuntimeError);
 
     // Assert exact dispatch vs settlement equality
     assert.deepEqual(settled, dispatched);
