@@ -171,6 +171,37 @@ export {
   type ReadTextFileParams,
 } from './tools/readTextFile.js';
 export {
+  isPublicIpAddress,
+  MAX_WEB_URL_LENGTH,
+  UNTRUSTED_WEB_NOTICE,
+} from './tools/webCommon.js';
+export {
+  type CreateWebFetchToolOptions,
+  createWebFetchTool,
+  DEFAULT_WEB_FETCH_MAX_PAGE_BYTES,
+  DEFAULT_WEB_FETCH_MAX_PAGE_CHARS,
+  DEFAULT_WEB_FETCH_MAX_REDIRECTS,
+  DEFAULT_WEB_FETCH_MAX_RESPONSE_BYTES,
+  DEFAULT_WEB_FETCH_TIMEOUT_MS,
+  WEB_FETCH_TOOL_NAME,
+  type WebFetchDetails,
+  type WebFetchParams,
+  type WebFetchTargetAuthContext,
+} from './tools/webFetch.js';
+export {
+  type CreateWebSearchToolOptions,
+  createWebSearchTool,
+  DEFAULT_WEB_SEARCH_MAX_RESPONSE_BYTES,
+  DEFAULT_WEB_SEARCH_MAX_RESULTS,
+  DEFAULT_WEB_SEARCH_MAX_SUMMARY_CHARS,
+  DEFAULT_WEB_SEARCH_TIMEOUT_MS,
+  WEB_SEARCH_TOOL_NAME,
+  type WebSearchDetails,
+  type WebSearchOutcomeStatus,
+  type WebSearchParams,
+  type WebSearchSource,
+} from './tools/webSearch.js';
+export {
   type CreateWriteTextFileToolOptions,
   createWriteResourceScope,
   createWriteTextFileTool,

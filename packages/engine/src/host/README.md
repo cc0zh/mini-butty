@@ -247,3 +247,42 @@ const host = await createExecutionHostSession({
   - **`write_text_file` 提交边界**：若授权目录下缺少中间子目录则逐段校验后创建，最终通过 `O_CREAT | O_EXCL` 在内核原子独占创建目标文件并写入 + `fsync`（写入未完成即关闭并尽最大努力删除该新建半成品，绝不删除既有冲突文件）。
   - **`edit_text_file` 提交边界**：先校验读取原字节、SHA-256 摘要与 `lstat` 元数据快照；写入同目录随机临时文件并 `fsync` 关闭，在原子 `rename` 前最后一次复检 `AbortSignal`、作用域授权与目标 `lstat`（`ino`/`dev`/`size`/`mtimeNs`）未漂移后再 `rename` 替换，写失败或并发漂移时删除临时文件并完整保留既有原件。
   - **不可兑现的 OS 级并发保证**：受限于通用文件系统（如 Windows / POSIX 缺乏针对常规文件“仅当 inode/内容未变时才原子替换”的条件 `rename` 系统调用及无全局目录句柄钉扎），无法消除最终预检与 `rename`/`open` 之间的极微秒级文件系统 TOCTOU 竞争窗口，也不宣称 OS 级强沙箱或跨进程分布式锁。
+
+### 12. M3.3 受控联网工具（`web_search` / `web_fetch`）
+
+- **最简启用（默认关闭，零隐式外发）**：两项工具默认不装配；须由可信宿主显式传入 `tools` 并列入 `policy.allowedTools` 才对模型可见；未启用、审批拒绝/取消或执行前撤权均为零外发。模型不可指定搜索后端地址、密钥或 HTTP 请求头。
+
+```ts
+import {
+  createExecutionHostSession,
+  createWebFetchTool,
+  createWebSearchTool,
+  WEB_FETCH_TOOL_NAME,
+  WEB_SEARCH_TOOL_NAME,
+} from '@mini-butty/engine';
+
+const host = await createExecutionHostSession({
+  magpie: {
+    baseUrl: 'https://<magpie-host>/v1',
+    api: 'openai-responses', // web_search 仅支持明确启用的兼容 openai-responses 通道
+    modelId: '<model-id>',
+    apiKey: '<explicit-api-key>',
+  },
+  tools: [createWebSearchTool(), createWebFetchTool()],
+  policy: {
+    allowedTools: [WEB_SEARCH_TOOL_NAME, WEB_FETCH_TOOL_NAME],
+  },
+});
+```
+
+- **`web_search` 与 `web_fetch` 的职责与策略分离**：
+  - **`web_search`（受信任 Magpie 服务端检索）**：复用当前会话在 `ModelRuntime` 注册的 Magpie 模型与凭据（`ctx.model` + `ctx.modelRegistry.getApiKeyAndHeaders`），向受信任 Magpie `/responses` 发送最小检索请求（`tools: [{ type: 'web_search' }]`, `include: ['web_search_call.action.sources']`）。仅对明确启用且兼容 `openai-responses` 的通道生效；对 `openai-completions` 直接返回 `[WEB_SEARCH_UNSUPPORTED]`（零请求），绝不静默切换模型/协议、向 Exa 或第三方转发或绕过 Magpie 直连供应商。严禁携凭据跟随 HTTP 3xx 重定向（`[WEB_SEARCH_REDIRECT_BLOCKED]`），严格校验响应中存在服务端 `web_search_call` 与有效 `http(s)` 来源（拒绝仅凭模型生成链接宣称已联网 `[WEB_SEARCH_NOT_PERFORMED]`），并区分无结果（`status: 'no_results'`）、限流、未搜索、不支持、认证失败、普通错误、超时与中止。
+  - **`web_fetch`（公开网页只读获取）**：直连公开 `http(s)` URL（经 `node:dns/promises` 解析并通过 `undici` `Agent` 固定连接已校验公网 IP，不走 `HTTP_PROXY`/`HTTPS_PROXY` 环境代理，不转发 Magpie 凭据或宿主头）。严格拒绝非 `http(s)` 协议、URL 内嵌凭据、`localhost`/`*.localhost`/`*.local`/`*.internal`、单标签主机名及环回/私网/链路本地/CGNAT/ULA/IPv4-mapped 私网 IP；每次重定向均重新校验协议、公开地址与宿主 `authorizeTarget`（如有）。
+- **对外发送的数据、限额与不可信资料隔离**：
+  - `web_search` 对外仅向受信任 Magpie 端点发送 `model`、包含 `query`（上限 `1000` 码点）的检索输入与宿主静态认证头；默认超时 `30_000 ms`，最多保留 `20` 条来源、摘要上限 `8_000` 码点、响应上限 `2 MiB`。
+  - `web_fetch` 对外仅发送 `GET` 目标 URL（不含 `#fragment` 与凭据）及最小公开头（`user-agent`、`accept`、`accept-language`）；默认超时 `30_000 ms`、最大跳转 `5` 次、响应体上限 `2 MiB`、仅支持 HTML/XHTML、`text/*`、`application/json`、`application/xml`、`*+json`、`*+xml`、`application/javascript`、`application/x-ndjson`（拒绝二进制并立即取消流）。分页 `offset` 按 Unicode 码点推进，每页同时受 `maxPageChars`（默认 `12_000`）与 `maxPageBytes`（默认 `16 KiB`）约束，兼容中文/emoji 与 Host `32 KiB` 输出预算。
+  - 两者的审批预览（`HostToolApprovalInspector`）、持久化 `approvals.json` 规则与错误消息均不暴露原始 URL 查询参数值（`?key=[REDACTED]` / `?sha256=...`）、私有 IP 地址或 Magpie 密钥；返回正文均附带 `UNTRUSTED_WEB_NOTICE`，按不可信外部资料处理，绝不扩大文件作用域或工具权限。
+- **成熟组件与离线依赖边界**：
+  - HTTP 传输与固定 IP 连接使用显式声明的 `undici@8.12.4`。
+  - 本工作环境离线 pnpm 缓存未包含 `@mozilla/readability`、`linkedom`、`turndown`（及 `@types/turndown`），因此本阶段 HTML 正文提取采用内建线性时间（O(N)）轻量简报提取器（`htmlBriefing.ts`，无脚本执行与回溯 ReDoS），完成标题提取、`<main>`/`<article>` 优先选取、脚本/样式/隐藏元素剔除、基础块级 Markdown 化与实体解码；不自造大型完整 DOM/Readability 解析器。如需切换至 Readability + linkedom + turndown，联网后可在 `packages/engine` 执行 `pnpm --filter @mini-butty/engine add @mozilla/readability linkedom turndown` 与 `-D @types/turndown`。
+  - **模拟验证与真实联调边界**：`pnpm test` 中的 `webTools.test.ts` 与 `webToolsRuntime.test.ts` 使用真实 Pi SDK 1.10.0 + 本机回环 HTTP/SSE 模拟 Magpie 及 `@mini-butty/engine/testing` 的受控传输验证全链路契约，**不等价于真实公网与真实 Magpie 网关在生产环境中的服务端 `web_search` 实际计费、配额或上游兼容性联调结果**。
