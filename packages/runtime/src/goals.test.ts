@@ -21,7 +21,7 @@ import {
   startMockMagpieServer,
   withTimeout,
 } from '@mini-butty/engine/testing';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   createSessionRuntime,
   RuntimeError,
@@ -354,10 +354,9 @@ describe('[Runtime Contract] Stage 3.3.1 optional session goals lifecycle & pers
       sessionId: 'sess-goal-1',
     });
     expect(allGoals).toHaveLength(2);
-    expect(allGoals[0]?.goalId).toBe(created.goalId);
-    expect(allGoals[0]?.status).toBe('cancelled');
-    expect(allGoals[1]?.goalId).toBe(secondGoal.goalId);
-    expect(allGoals[1]?.status).toBe('active');
+    const byId = new Map(allGoals.map((g) => [g.goalId, g]));
+    expect(byId.get(created.goalId)?.status).toBe('cancelled');
+    expect(byId.get(secondGoal.goalId)?.status).toBe('active');
 
     // Late commands using old goalId (stale revision or terminal revision) are rejected and do not touch secondGoal
     await expect(
@@ -1234,5 +1233,579 @@ describe('[Runtime Contract] Stage 3.3.1 optional session goals lifecycle & pers
     // Session remains interrupted until explicitly resolved
     expect(interruptedSession.status).toBe('interrupted');
     expect(interruptedSession.getInterruption()?.reason).toBe('unsettled_run');
+  });
+
+  it('Stage 3.3.1.1: sorts listGoals deterministically (updatedAt desc, createdAt desc, goalId asc) without mutating disk or snapshots', async () => {
+    const env = createIsolatedEnv('mini-butty-3311-sort-');
+    cleanups.push(() => env.cleanup());
+
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-12-25T10:00:00.000Z'));
+      const rt = await createSessionRuntime({ dataDir: env.dataDir });
+      runtimes.push(rt);
+
+      const dummyMagpie = {
+        baseUrl: 'http://127.0.0.1:1/v1',
+        api: 'openai-completions' as const,
+        modelId: 'mock-model',
+        apiKey: 'k',
+      };
+      const projectA = { projectId: 'proj-sort-a', workspace: '/virtual/sort-a' };
+      const projectB = { projectId: 'proj-sort-b', workspace: '/virtual/sort-b' };
+
+      await rt.createSession({ sessionId: 's-1', project: projectA, magpie: dummyMagpie });
+      await rt.createSession({ sessionId: 's-2', project: projectA, magpie: dummyMagpie });
+      await rt.createSession({ sessionId: 's-3', project: projectB, magpie: dummyMagpie });
+      await rt.createSession({ sessionId: 's-4', project: projectB, magpie: dummyMagpie });
+      await rt.createSession({ sessionId: 's-5', project: projectA, magpie: dummyMagpie });
+
+      // 1) Created earliest (10:00:00), updated latest (10:00:10) -> should rank 1st
+      vi.setSystemTime(new Date('2026-12-25T10:00:00.000Z'));
+      const gUpdatedNewest = await rt.createGoal({
+        projectId: projectA.projectId,
+        sessionId: 's-1',
+        goalId: 'goal-earliest-updated-latest',
+        text: 'created first, updated last',
+      });
+
+      // 2 & 3) Same updatedAt (10:00:05), different createdAt (10:00:01 vs 10:00:03)
+      // Despite 'goal-z' > 'goal-a', newer createdAt (10:00:03) must rank ahead of older createdAt (10:00:01).
+      vi.setSystemTime(new Date('2026-12-25T10:00:01.000Z'));
+      const gTieUpdatedOlderCreated = await rt.createGoal({
+        projectId: projectA.projectId,
+        sessionId: 's-2',
+        goalId: 'goal-a-older-created',
+        text: 'older created',
+      });
+
+      vi.setSystemTime(new Date('2026-12-25T10:00:02.000Z'));
+      const gTieAllB = await rt.createGoal({
+        projectId: projectB.projectId,
+        sessionId: 's-3',
+        goalId: 'goal-tie-b',
+        text: 'same updated and created B',
+      });
+      const gTieAllA = await rt.createGoal({
+        projectId: projectB.projectId,
+        sessionId: 's-4',
+        goalId: 'goal-tie-a',
+        text: 'same updated and created A',
+      });
+
+      vi.setSystemTime(new Date('2026-12-25T10:00:03.000Z'));
+      const gTieUpdatedNewerCreated = await rt.createGoal({
+        projectId: projectA.projectId,
+        sessionId: 's-5',
+        goalId: 'goal-z-newer-created',
+        text: 'newer created',
+      });
+
+      vi.setSystemTime(new Date('2026-12-25T10:00:05.000Z'));
+      const gTieOlderAfter = await rt.updateGoal({
+        projectId: projectA.projectId,
+        sessionId: 's-2',
+        goalId: gTieUpdatedOlderCreated.goalId,
+        expectedRevision: gTieUpdatedOlderCreated.revision,
+        text: 'older created, updated 10:00:05',
+      });
+      const gTieNewerAfter = await rt.pauseGoal({
+        projectId: projectA.projectId,
+        sessionId: 's-5',
+        goalId: gTieUpdatedNewerCreated.goalId,
+        expectedRevision: gTieUpdatedNewerCreated.revision,
+      });
+
+      vi.setSystemTime(new Date('2026-12-25T10:00:10.000Z'));
+      const gNewestAfter = await rt.updateGoal({
+        projectId: projectA.projectId,
+        sessionId: 's-1',
+        goalId: gUpdatedNewest.goalId,
+        expectedRevision: gUpdatedNewest.revision,
+        text: 'updated at 10:00:10',
+      });
+
+      // Also add a cancelled goal on s-3 and recreate to confirm includeTerminal + getGoal storage order stay intact
+      vi.setSystemTime(new Date('2026-12-25T10:00:06.000Z'));
+      const gTieBCancelled = await rt.cancelGoal({
+        projectId: projectB.projectId,
+        sessionId: 's-3',
+        goalId: gTieAllB.goalId,
+        expectedRevision: gTieAllB.revision,
+      });
+      vi.setSystemTime(new Date('2026-12-25T10:00:07.000Z'));
+      const gS3Second = await rt.createGoal({
+        projectId: projectB.projectId,
+        sessionId: 's-3',
+        goalId: 'goal-s3-second',
+        text: 'second goal on s3',
+      });
+
+      const expectedAllOrder = [
+        gNewestAfter.goalId, // updatedAt 10:00:10
+        gS3Second.goalId, // updatedAt 10:00:07
+        gTieBCancelled.goalId, // updatedAt 10:00:06
+        gTieNewerAfter.goalId, // updatedAt 10:00:05, createdAt 10:00:03
+        gTieOlderAfter.goalId, // updatedAt 10:00:05, createdAt 10:00:01
+        gTieAllA.goalId, // updatedAt 10:00:02, createdAt 10:00:02
+      ];
+
+      const goalsPath = join(env.dataDir, 'goals.json');
+      const diskBeforeQueries = readFileSync(goalsPath, 'utf8');
+
+      // Repeated queries & filtered queries remain deterministic and trigger zero disk writes
+      const firstQuery = await rt.listGoals();
+      const secondQuery = await rt.listGoals();
+      expect(firstQuery.map((g) => g.goalId)).toEqual(expectedAllOrder);
+      expect(secondQuery.map((g) => g.goalId)).toEqual(expectedAllOrder);
+      expect(Object.isFrozen(firstQuery)).toBe(true);
+      expect(Object.isFrozen(firstQuery[0])).toBe(true);
+
+      const activeOnly = await rt.listGoals({ includeTerminal: false });
+      expect(activeOnly.map((g) => g.goalId)).toEqual([
+        gNewestAfter.goalId,
+        gS3Second.goalId,
+        gTieNewerAfter.goalId,
+        gTieOlderAfter.goalId,
+        gTieAllA.goalId,
+      ]);
+
+      const projAOnly = await rt.listGoals({ projectId: projectA.projectId });
+      expect(projAOnly.map((g) => g.goalId)).toEqual([
+        gNewestAfter.goalId,
+        gTieNewerAfter.goalId,
+        gTieOlderAfter.goalId,
+      ]);
+
+      const s3Only = await rt.listGoals({ projectId: projectB.projectId, sessionId: 's-3' });
+      expect(s3Only.map((g) => g.goalId)).toEqual([gS3Second.goalId, gTieBCancelled.goalId]);
+
+      // Storage order and getGoal latest-goal semantics remain unchanged; zero disk writes from queries
+      expect(readFileSync(goalsPath, 'utf8')).toBe(diskBeforeQueries);
+      expect((await rt.getGoal({ projectId: projectB.projectId, sessionId: 's-3' }))?.goalId).toBe(
+        gS3Second.goalId
+      );
+
+      // Same-createdAt tie-break (10:00:02): verify goalId ascending explicitly
+      const atSameUpdated = await rt.listGoals({ projectId: projectB.projectId, status: 'active' });
+      expect(atSameUpdated.map((g) => g.goalId)).toEqual([gS3Second.goalId, gTieAllA.goalId]);
+
+      await rt.close();
+
+      // Reopen preserves identical sort order and zero extra writes
+      const rt2 = await createSessionRuntime({ dataDir: env.dataDir });
+      runtimes.push(rt2);
+      expect((await rt2.listGoals()).map((g) => g.goalId)).toEqual(expectedAllOrder);
+      expect(readFileSync(goalsPath, 'utf8')).toBe(diskBeforeQueries);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('Stage 3.3.1.1: enforces monotonic timestamp clamping on clock rollback, handles same-ms/legacy/offset records, and preserves cross-timezone sorting', async () => {
+    const env = createIsolatedEnv('mini-butty-3311-compat-');
+    cleanups.push(() => env.cleanup());
+
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const dummyMagpie = {
+        baseUrl: 'http://127.0.0.1:1/v1',
+        api: 'openai-completions' as const,
+        modelId: 'mock-model',
+        apiKey: 'k',
+      };
+      const project = { projectId: 'proj-time', workspace: '/virtual/time' };
+
+      vi.setSystemTime(new Date('2026-12-25T10:00:00.000Z'));
+      const rt = await createSessionRuntime({ dataDir: env.dataDir });
+      runtimes.push(rt);
+      await rt.createSession({ sessionId: 's-time', project, magpie: dummyMagpie });
+
+      // Same millisecond create + pause
+      const g1 = await rt.createGoal({
+        projectId: project.projectId,
+        sessionId: 's-time',
+        goalId: 'g-same-ms',
+        text: 'created and paused in same ms',
+      });
+      const g1Paused = await rt.pauseGoal({
+        projectId: project.projectId,
+        sessionId: 's-time',
+        goalId: g1.goalId,
+        expectedRevision: g1.revision,
+      });
+      expect(g1Paused.pausedAt).toBe(g1Paused.createdAt);
+      expect(g1Paused.updatedAt).toBe(g1Paused.createdAt);
+
+      // Update while paused advances updatedAt while retaining pausedAt
+      vi.setSystemTime(new Date('2026-12-25T10:00:05.000Z'));
+      const g1PausedUpdated = await rt.updateGoal({
+        projectId: project.projectId,
+        sessionId: 's-time',
+        goalId: g1Paused.goalId,
+        expectedRevision: g1Paused.revision,
+        text: 'updated while paused',
+      });
+      expect(g1PausedUpdated.pausedAt).toBe(g1Paused.pausedAt);
+      expect(g1PausedUpdated.updatedAt).toBe('2026-12-25T10:00:05.000Z');
+
+      // Resume -> re-pause -> wall-clock rollback before cancel must NOT write cancelledAt/updatedAt < prior updatedAt
+      vi.setSystemTime(new Date('2026-12-25T10:00:10.000Z'));
+      const g1Resumed = await rt.resumeGoal({
+        projectId: project.projectId,
+        sessionId: 's-time',
+        goalId: g1PausedUpdated.goalId,
+        expectedRevision: g1PausedUpdated.revision,
+      });
+      vi.setSystemTime(new Date('2026-12-25T10:00:20.000Z'));
+      const g1Repaused = await rt.pauseGoal({
+        projectId: project.projectId,
+        sessionId: 's-time',
+        goalId: g1Resumed.goalId,
+        expectedRevision: g1Resumed.revision,
+      });
+
+      // Simulate local wall-clock step backward by 60s before cancelGoal
+      vi.setSystemTime(new Date('2026-12-25T09:59:20.000Z'));
+      const g1Cancelled = await rt.cancelGoal({
+        projectId: project.projectId,
+        sessionId: 's-time',
+        goalId: g1Repaused.goalId,
+        expectedRevision: g1Repaused.revision,
+      });
+      expect(Date.parse(g1Cancelled.updatedAt)).toBeGreaterThanOrEqual(
+        Date.parse(g1Repaused.updatedAt)
+      );
+      expect(Date.parse(g1Cancelled.cancelledAt ?? '')).toBeGreaterThanOrEqual(
+        Date.parse(g1Cancelled.createdAt)
+      );
+      await rt.close();
+
+      // Reopen must accept the rollback-clamped file written by this runtime
+      const rtReopened = await createSessionRuntime({ dataDir: env.dataDir });
+      runtimes.push(rtReopened);
+      expect(
+        await rtReopened.getGoal({ projectId: project.projectId, sessionId: 's-time' })
+      ).toEqual(g1Cancelled);
+
+      // Seed additional sessions to test legacy 897e209 records + cross-timezone ISO offsets
+      await rtReopened.createSession({ sessionId: 's-tz-a', project, magpie: dummyMagpie });
+      await rtReopened.createSession({ sessionId: 's-tz-b', project, magpie: dummyMagpie });
+      await rtReopened.close();
+
+      const goalsPath = join(env.dataDir, 'goals.json');
+      const seededGoals = {
+        schemaVersion: 1,
+        updatedAt: '2026-12-25T18:05:00.000+08:00',
+        sessions: {
+          's-time': [g1Cancelled],
+          's-tz-a': [
+            // Legacy paused-then-cancelled (no pausedAt) + active goal with +08:00 offset (10:01:00Z)
+            {
+              goalId: 'g-legacy-cancelled',
+              sessionId: 's-tz-a',
+              projectId: project.projectId,
+              workspace: project.workspace,
+              text: 'legacy cancelled',
+              status: 'cancelled',
+              revision: 3,
+              createdAt: '2026-12-25T09:00:00.000Z',
+              updatedAt: '2026-12-25T09:10:00.000Z',
+              cancelledAt: '2026-12-25T09:10:00.000Z',
+            },
+            {
+              goalId: 'g-tz-plus8',
+              sessionId: 's-tz-a',
+              projectId: project.projectId,
+              workspace: project.workspace,
+              text: 'offset +08:00 equals 10:01:00Z',
+              status: 'paused',
+              revision: 2,
+              createdAt: '2026-12-25T17:59:00.000+08:00',
+              updatedAt: '2026-12-25T18:01:00.000+08:00',
+              pausedAt: '2026-12-25T18:00:00.000+08:00',
+            },
+          ],
+          's-tz-b': [
+            {
+              goalId: 'g-utc-newer',
+              sessionId: 's-tz-b',
+              projectId: project.projectId,
+              workspace: project.workspace,
+              text: 'utc 10:02:00Z is newer than 18:01:00+08:00',
+              status: 'active',
+              revision: 1,
+              createdAt: '2026-12-25T10:02:00Z',
+              updatedAt: '2026-12-25T10:02:00Z',
+            },
+          ],
+        },
+      };
+      writeFileSync(goalsPath, `${JSON.stringify(seededGoals, null, 2)}\n`, 'utf8');
+
+      const rtLegacy = await createSessionRuntime({ dataDir: env.dataDir });
+      runtimes.push(rtLegacy);
+      const listed = await rtLegacy.listGoals();
+      expect(listed.map((g) => g.goalId)).toEqual([
+        'g-utc-newer', // 10:02:00Z
+        'g-tz-plus8', // 10:01:00Z (18:01:00+08:00)
+        'g-same-ms', // 10:00:20Z
+        'g-legacy-cancelled', // 09:10:00Z
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('Stage 3.3.1.1: rejects invalid/normalized timestamps and state-timestamp contradictions with GOAL_STORE_CORRUPT without overwriting or leaking lock', async () => {
+    const env = createIsolatedEnv('mini-butty-3311-corrupt-ts-');
+    cleanups.push(() => env.cleanup());
+
+    const rt = await createSessionRuntime({ dataDir: env.dataDir });
+    runtimes.push(rt);
+    const project = { projectId: 'proj-ts-bad', workspace: '/virtual/ts-bad' };
+    await rt.createSession({
+      sessionId: 's-bad-ts',
+      project,
+      magpie: {
+        baseUrl: 'http://127.0.0.1:1/v1',
+        api: 'openai-completions',
+        modelId: 'mock-model',
+        apiKey: 'k',
+      },
+    });
+    const validGoal = await rt.createGoal({
+      projectId: project.projectId,
+      sessionId: 's-bad-ts',
+      goalId: 'g-valid-seed',
+      text: 'valid baseline',
+    });
+    await rt.close();
+
+    const goalsPath = join(env.dataDir, 'goals.json');
+    const validRaw = readFileSync(goalsPath, 'utf8');
+    const baseGoal = {
+      goalId: 'g-bad',
+      sessionId: 's-bad-ts',
+      projectId: project.projectId,
+      workspace: project.workspace,
+      text: 'bad timestamp case',
+      status: 'active' as const,
+      revision: 1,
+      createdAt: '2026-12-25T10:00:00.000Z',
+      updatedAt: '2026-12-25T10:00:00.000Z',
+    };
+
+    const corruptVariants: unknown[] = [
+      // Bad top-level updatedAt
+      { schemaVersion: 1, updatedAt: 'not-a-date', sessions: { 's-bad-ts': [baseGoal] } },
+      {
+        schemaVersion: 1,
+        updatedAt: '2026-02-30T00:00:00.000Z',
+        sessions: { 's-bad-ts': [baseGoal] },
+      },
+      // Silent-normalization calendar traps (Feb 30, non-leap Feb 29, Apr 31, month 13)
+      {
+        schemaVersion: 1,
+        updatedAt: '2026-12-25T10:00:00.000Z',
+        sessions: {
+          's-bad-ts': [
+            {
+              ...baseGoal,
+              createdAt: '2026-02-30T00:00:00.000Z',
+              updatedAt: '2026-12-25T10:00:00.000Z',
+            },
+          ],
+        },
+      },
+      {
+        schemaVersion: 1,
+        updatedAt: '2026-12-25T10:00:00.000Z',
+        sessions: {
+          's-bad-ts': [
+            {
+              ...baseGoal,
+              createdAt: '2025-02-29T00:00:00.000Z',
+              updatedAt: '2026-12-25T10:00:00.000Z',
+            },
+          ],
+        },
+      },
+      {
+        schemaVersion: 1,
+        updatedAt: '2026-12-25T10:00:00.000Z',
+        sessions: {
+          's-bad-ts': [
+            {
+              ...baseGoal,
+              createdAt: '2026-04-31T00:00:00.000Z',
+              updatedAt: '2026-12-25T10:00:00.000Z',
+            },
+          ],
+        },
+      },
+      // Missing timezone / date-only / out-of-range time / non-ISO string
+      {
+        schemaVersion: 1,
+        updatedAt: '2026-12-25T10:00:00.000Z',
+        sessions: {
+          's-bad-ts': [
+            { ...baseGoal, createdAt: '2026-12-25', updatedAt: '2026-12-25T10:00:00.000Z' },
+          ],
+        },
+      },
+      {
+        schemaVersion: 1,
+        updatedAt: '2026-12-25T10:00:00.000Z',
+        sessions: {
+          's-bad-ts': [
+            {
+              ...baseGoal,
+              createdAt: '2026-12-25T10:00:00',
+              updatedAt: '2026-12-25T10:00:00.000Z',
+            },
+          ],
+        },
+      },
+      {
+        schemaVersion: 1,
+        updatedAt: '2026-12-25T10:00:00.000Z',
+        sessions: {
+          's-bad-ts': [
+            {
+              ...baseGoal,
+              createdAt: '2026-12-25T24:00:00Z',
+              updatedAt: '2026-12-25T10:00:00.000Z',
+            },
+          ],
+        },
+      },
+      {
+        schemaVersion: 1,
+        updatedAt: '2026-12-25T10:00:00.000Z',
+        sessions: {
+          's-bad-ts': [
+            { ...baseGoal, createdAt: 'Dec 25 2026', updatedAt: '2026-12-25T10:00:00.000Z' },
+          ],
+        },
+      },
+      // Inverted updatedAt < createdAt
+      {
+        schemaVersion: 1,
+        updatedAt: '2026-12-25T10:00:00.000Z',
+        sessions: {
+          's-bad-ts': [
+            {
+              ...baseGoal,
+              createdAt: '2026-12-25T10:05:00.000Z',
+              updatedAt: '2026-12-25T10:00:00.000Z',
+            },
+          ],
+        },
+      },
+      // State/timestamp contradictions
+      {
+        schemaVersion: 1,
+        updatedAt: '2026-12-25T10:00:00.000Z',
+        sessions: {
+          's-bad-ts': [{ ...baseGoal, status: 'active', pausedAt: '2026-12-25T10:00:00.000Z' }],
+        },
+      },
+      {
+        schemaVersion: 1,
+        updatedAt: '2026-12-25T10:00:00.000Z',
+        sessions: {
+          's-bad-ts': [{ ...baseGoal, status: 'active', cancelledAt: '2026-12-25T10:00:00.000Z' }],
+        },
+      },
+      {
+        schemaVersion: 1,
+        updatedAt: '2026-12-25T10:00:00.000Z',
+        sessions: {
+          's-bad-ts': [{ ...baseGoal, status: 'paused' }], // missing pausedAt
+        },
+      },
+      {
+        schemaVersion: 1,
+        updatedAt: '2026-12-25T10:00:00.000Z',
+        sessions: {
+          's-bad-ts': [
+            {
+              ...baseGoal,
+              status: 'paused',
+              pausedAt: '2026-12-25T10:01:00.000Z',
+              updatedAt: '2026-12-25T10:00:00.000Z', // pausedAt > updatedAt
+            },
+          ],
+        },
+      },
+      {
+        schemaVersion: 1,
+        updatedAt: '2026-12-25T10:00:00.000Z',
+        sessions: {
+          's-bad-ts': [
+            {
+              ...baseGoal,
+              status: 'paused',
+              pausedAt: '2026-12-25T10:00:00.000Z',
+              cancelledAt: '2026-12-25T10:00:00.000Z',
+            },
+          ],
+        },
+      },
+      {
+        schemaVersion: 1,
+        updatedAt: '2026-12-25T10:00:00.000Z',
+        sessions: {
+          's-bad-ts': [{ ...baseGoal, status: 'cancelled' }], // missing cancelledAt
+        },
+      },
+      {
+        schemaVersion: 1,
+        updatedAt: '2026-12-25T10:00:00.000Z',
+        sessions: {
+          's-bad-ts': [
+            {
+              ...baseGoal,
+              status: 'cancelled',
+              pausedAt: '2026-12-25T10:00:00.000Z',
+              cancelledAt: '2026-12-25T10:00:00.000Z',
+            },
+          ],
+        },
+      },
+      {
+        schemaVersion: 1,
+        updatedAt: '2026-12-25T10:00:00.000Z',
+        sessions: {
+          's-bad-ts': [
+            {
+              ...baseGoal,
+              status: 'cancelled',
+              createdAt: '2026-12-25T10:02:00.000Z',
+              updatedAt: '2026-12-25T10:05:00.000Z',
+              cancelledAt: '2026-12-25T10:01:00.000Z', // cancelledAt < createdAt
+            },
+          ],
+        },
+      },
+    ];
+
+    for (const payload of corruptVariants) {
+      const raw = `${JSON.stringify(payload, null, 2)}\n`;
+      writeFileSync(goalsPath, raw, 'utf8');
+      await expect(createSessionRuntime({ dataDir: env.dataDir })).rejects.toMatchObject({
+        code: 'GOAL_STORE_CORRUPT',
+      });
+      expect(readFileSync(goalsPath, 'utf8')).toBe(raw);
+    }
+
+    // Lock was released after failures: restoring valid file opens cleanly
+    writeFileSync(goalsPath, validRaw, 'utf8');
+    const rtRecovered = await createSessionRuntime({ dataDir: env.dataDir });
+    runtimes.push(rtRecovered);
+    expect(
+      await rtRecovered.getGoal({ projectId: project.projectId, sessionId: 's-bad-ts' })
+    ).toEqual(validGoal);
   });
 });

@@ -26,6 +26,191 @@ import type {
 
 const GOALS_FILENAME = 'goals.json';
 
+const STRICT_ISO_TIMESTAMP_PATTERN =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$/u;
+
+const DAYS_IN_MONTH = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
+
+function isLeapYear(year: number): boolean {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+}
+
+function getDaysInMonth(year: number, month: number): number {
+  if (month === 2 && isLeapYear(year)) {
+    return 29;
+  }
+  return DAYS_IN_MONTH[month - 1] ?? 0;
+}
+
+/**
+ * Parses an explicit-timezone ISO-8601/RFC-3339 timestamp (`YYYY-MM-DDTHH:mm:ss(.fff)?(Z|±HH:MM)`)
+ * into UTC epoch milliseconds without allowing JavaScript `Date` to silently normalize invalid
+ * calendar dates (such as Feb 30, Apr 31, or non-leap Feb 29).
+ */
+function parseStrictIsoTimestampMs(raw: string, context: string): number {
+  if (typeof raw !== 'string') {
+    throw new RuntimeError('GOAL_STORE_CORRUPT', `Invalid ${context} timestamp: expected string.`);
+  }
+  const match = STRICT_ISO_TIMESTAMP_PATTERN.exec(raw);
+  if (!match) {
+    throw new RuntimeError(
+      'GOAL_STORE_CORRUPT',
+      `Invalid ${context} timestamp "${raw}": expected strict ISO-8601 with explicit Z or ±HH:MM timezone.`
+    );
+  }
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const frac = match[7] ?? '';
+  const tz = match[8];
+  const tzSign = match[9];
+  const tzHour = match[10] !== undefined ? Number(match[10]) : 0;
+  const tzMinute = match[11] !== undefined ? Number(match[11]) : 0;
+
+  if (month < 1 || month > 12) {
+    throw new RuntimeError('GOAL_STORE_CORRUPT', `Invalid ${context} month in "${raw}".`);
+  }
+  const maxDay = getDaysInMonth(year, month);
+  if (day < 1 || day > maxDay) {
+    throw new RuntimeError('GOAL_STORE_CORRUPT', `Invalid ${context} calendar day in "${raw}".`);
+  }
+  if (hour > 23 || minute > 59 || second > 59) {
+    throw new RuntimeError('GOAL_STORE_CORRUPT', `Invalid ${context} time component in "${raw}".`);
+  }
+  if (tz !== 'Z' && (tzHour > 23 || tzMinute > 59)) {
+    throw new RuntimeError('GOAL_STORE_CORRUPT', `Invalid ${context} timezone offset in "${raw}".`);
+  }
+
+  const ms = frac.length > 0 ? Number(frac.padEnd(3, '0').slice(0, 3)) : 0;
+  const tzOffsetMs = tz === 'Z' ? 0 : (tzSign === '+' ? 1 : -1) * (tzHour * 60 + tzMinute) * 60_000;
+  const utcMs = Date.UTC(year, month - 1, day, hour, minute, second, ms) - tzOffsetMs;
+
+  if (!Number.isSafeInteger(utcMs)) {
+    throw new RuntimeError('GOAL_STORE_CORRUPT', `Out-of-range ${context} timestamp "${raw}".`);
+  }
+
+  const verify = new Date(utcMs + tzOffsetMs);
+  if (
+    verify.getUTCFullYear() !== year ||
+    verify.getUTCMonth() + 1 !== month ||
+    verify.getUTCDate() !== day ||
+    verify.getUTCHours() !== hour ||
+    verify.getUTCMinutes() !== minute ||
+    verify.getUTCSeconds() !== second
+  ) {
+    throw new RuntimeError('GOAL_STORE_CORRUPT', `Normalized ${context} timestamp "${raw}".`);
+  }
+
+  return utcMs;
+}
+
+function validateGoalTimestampsAndStatus(params: {
+  readonly goalId: string;
+  readonly status: SessionGoalStatus;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly pausedAt?: string;
+  readonly cancelledAt?: string;
+}): void {
+  const { goalId, status, createdAt, updatedAt, pausedAt, cancelledAt } = params;
+  const createdMs = parseStrictIsoTimestampMs(createdAt, `goal "${goalId}" createdAt`);
+  const updatedMs = parseStrictIsoTimestampMs(updatedAt, `goal "${goalId}" updatedAt`);
+  if (updatedMs < createdMs) {
+    throw new RuntimeError(
+      'GOAL_STORE_CORRUPT',
+      `Goal "${goalId}" updatedAt "${updatedAt}" precedes createdAt "${createdAt}".`
+    );
+  }
+
+  const pausedMs =
+    pausedAt !== undefined
+      ? parseStrictIsoTimestampMs(pausedAt, `goal "${goalId}" pausedAt`)
+      : undefined;
+  const cancelledMs =
+    cancelledAt !== undefined
+      ? parseStrictIsoTimestampMs(cancelledAt, `goal "${goalId}" cancelledAt`)
+      : undefined;
+
+  switch (status) {
+    case 'active':
+    case 'completed':
+    case 'blocked':
+    case 'waiting':
+      if (pausedMs !== undefined || cancelledMs !== undefined) {
+        throw new RuntimeError(
+          'GOAL_STORE_CORRUPT',
+          `Goal "${goalId}" with status "${status}" must not carry pausedAt or cancelledAt.`
+        );
+      }
+      return;
+    case 'paused':
+      if (pausedMs === undefined || cancelledMs !== undefined) {
+        throw new RuntimeError(
+          'GOAL_STORE_CORRUPT',
+          `Goal "${goalId}" with status "paused" must carry pausedAt and must not carry cancelledAt.`
+        );
+      }
+      if (pausedMs < createdMs || pausedMs > updatedMs) {
+        throw new RuntimeError(
+          'GOAL_STORE_CORRUPT',
+          `Goal "${goalId}" pausedAt "${pausedAt}" is outside [createdAt, updatedAt].`
+        );
+      }
+      return;
+    case 'cancelled':
+      if (cancelledMs === undefined || pausedMs !== undefined) {
+        throw new RuntimeError(
+          'GOAL_STORE_CORRUPT',
+          `Goal "${goalId}" with status "cancelled" must carry cancelledAt and must not carry pausedAt.`
+        );
+      }
+      if (cancelledMs < createdMs || cancelledMs > updatedMs) {
+        throw new RuntimeError(
+          'GOAL_STORE_CORRUPT',
+          `Goal "${goalId}" cancelledAt "${cancelledAt}" is outside [createdAt, updatedAt].`
+        );
+      }
+      return;
+  }
+}
+
+function resolveMonotonicGoalTimestamp(existing: SessionGoal): string {
+  const createdMs = parseStrictIsoTimestampMs(
+    existing.createdAt,
+    `goal "${existing.goalId}" createdAt`
+  );
+  const updatedMs = parseStrictIsoTimestampMs(
+    existing.updatedAt,
+    `goal "${existing.goalId}" updatedAt`
+  );
+  const pausedMs =
+    existing.pausedAt !== undefined
+      ? parseStrictIsoTimestampMs(existing.pausedAt, `goal "${existing.goalId}" pausedAt`)
+      : 0;
+  const floorMs = Math.max(createdMs, updatedMs, pausedMs);
+  return new Date(Math.max(Date.now(), floorMs)).toISOString();
+}
+
+function compareGoalsForList(left: SessionGoal, right: SessionGoal): number {
+  const updatedDiff =
+    parseStrictIsoTimestampMs(right.updatedAt, `goal "${right.goalId}" updatedAt`) -
+    parseStrictIsoTimestampMs(left.updatedAt, `goal "${left.goalId}" updatedAt`);
+  if (updatedDiff !== 0) {
+    return updatedDiff;
+  }
+  const createdDiff =
+    parseStrictIsoTimestampMs(right.createdAt, `goal "${right.createdAt}" createdAt`) -
+    parseStrictIsoTimestampMs(left.createdAt, `goal "${left.goalId}" createdAt`);
+  if (createdDiff !== 0) {
+    return createdDiff;
+  }
+  return left.goalId < right.goalId ? -1 : left.goalId > right.goalId ? 1 : 0;
+}
+
 export const VALID_GOAL_STATUSES: ReadonlySet<SessionGoalStatus> = new Set([
   'active',
   'paused',
@@ -181,6 +366,16 @@ function validatePersistedGoalRecord(
 
   const pausedAt = validateOptionalTimestamp(value.pausedAt, 'pausedAt', goalId);
   const cancelledAt = validateOptionalTimestamp(value.cancelledAt, 'cancelledAt', goalId);
+  const status = value.status as SessionGoalStatus;
+
+  validateGoalTimestampsAndStatus({
+    goalId,
+    status,
+    createdAt: value.createdAt,
+    updatedAt: value.updatedAt,
+    ...(pausedAt !== undefined ? { pausedAt } : {}),
+    ...(cancelledAt !== undefined ? { cancelledAt } : {}),
+  });
 
   return {
     goalId,
@@ -188,7 +383,7 @@ function validatePersistedGoalRecord(
     projectId,
     workspace,
     text: value.text,
-    status: value.status as SessionGoalStatus,
+    status,
     revision: value.revision,
     createdAt: value.createdAt,
     updatedAt: value.updatedAt,
@@ -252,6 +447,7 @@ export function readAndValidateGoalsFile(
       `Goals store "${goalsPath}" has invalid schema structure.`
     );
   }
+  parseStrictIsoTimestampMs(parsed.updatedAt, 'goals store header updatedAt');
 
   const sessions: Record<string, SessionGoal[]> = {};
   const seenGoalIds = new Set<string>();
@@ -349,9 +545,21 @@ export class SerializedGoalStore {
 
       const index = this.#getIndexSnapshot();
       const result = mutator({ sessions: draftSessions }, index);
+      let floorMs = parseStrictIsoTimestampMs(current.updatedAt, 'goals store header updatedAt');
+      for (const list of Object.values(draftSessions)) {
+        for (const goal of list) {
+          const goalUpdatedMs = parseStrictIsoTimestampMs(
+            goal.updatedAt,
+            `goal "${goal.goalId}" updatedAt`
+          );
+          if (goalUpdatedMs > floorMs) {
+            floorMs = goalUpdatedMs;
+          }
+        }
+      }
       const next: RuntimeGoalsFile = {
         schemaVersion: 1,
-        updatedAt: new Date().toISOString(),
+        updatedAt: new Date(Math.max(Date.now(), floorMs)).toISOString(),
         sessions: draftSessions,
       };
       writeJsonAtomically(join(this.#dataDir, GOALS_FILENAME), next, 'runtime goals');
@@ -492,7 +700,7 @@ export function createGoalController(params: {
         );
       }
 
-      const next = params.apply(existing, new Date().toISOString());
+      const next = params.apply(existing, resolveMonotonicGoalTimestamp(existing));
       list[idx] = next;
       return cloneFrozenGoal(next);
     });
@@ -696,6 +904,7 @@ export function createGoalController(params: {
         }
       }
 
+      out.sort(compareGoalsForList);
       return Object.freeze(out);
     },
 
