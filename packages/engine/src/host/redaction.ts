@@ -520,6 +520,16 @@ function scrubUnknownSecretsInternal(
   }
 }
 
+export function scrubUnknownValueSecrets(
+  value: unknown,
+  knownSensitiveValues: ReadonlySet<string>
+): unknown {
+  if (knownSensitiveValues.size === 0) {
+    return value;
+  }
+  return scrubUnknownSecretsInternal(value, knownSensitiveValues, 0, new WeakSet<object>()).value;
+}
+
 /**
  * Scrubs known sensitive values (e.g. host-injected background credentials) from normal tool
  * result `content` text blocks and `details` before the result is returned to Pi SDK or written to disk.

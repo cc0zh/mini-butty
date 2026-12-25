@@ -3,6 +3,8 @@ import fsPromises from 'node:fs/promises';
 import { dirname, isAbsolute, join, posix, resolve, sep, win32 } from 'node:path';
 import { defineTool } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
+import { registerToolApprovalInspector } from '../host/approvalInspector.js';
+import type { HostApprovalScopeOption, HostToolTargetInspection } from '../host/types.js';
 
 export const READ_TEXT_FILE_TOOL_NAME = 'read_text_file';
 export const DEFAULT_READ_TEXT_FILE_MAX_BYTES = 1024 * 1024;
@@ -66,6 +68,7 @@ interface ResourceGrantEntry {
 interface InternalReadScope {
   readonly fileGrants: Map<string, ResourceGrantEntry>;
   readonly dirGrants: Map<string, ResourceGrantEntry>;
+  readonly changeListeners: Set<() => void>;
   isCanonicalAuthorized(canonicalPath: string): boolean;
   isLexicalCandidateAuthorized(lexicalPath: string): boolean;
 }
@@ -253,6 +256,16 @@ export function createReadResourceScope(options: ReadResourceScopeOptions = {}):
     const entry = buildGrantEntry('directory', rawDir);
     dirGrants.set(entry.canonicalKey, entry);
   }
+  const changeListeners = new Set<() => void>();
+  const notifyChange = (): void => {
+    for (const listener of [...changeListeners]) {
+      try {
+        listener();
+      } catch {
+        // Isolate scope-change listener errors from scope mutations.
+      }
+    }
+  };
 
   const isCanonicalAuthorized = (canonicalPath: string): boolean => {
     const key = normalizeComparisonKey(canonicalPath);
@@ -350,7 +363,11 @@ export function createReadResourceScope(options: ReadResourceScopeOptions = {}):
       if (!key) {
         return false;
       }
-      return fileGrants.delete(key);
+      const deleted = fileGrants.delete(key);
+      if (deleted) {
+        notifyChange();
+      }
+      return deleted;
     },
 
     revokeDirectory(dirPath: string): boolean {
@@ -358,18 +375,27 @@ export function createReadResourceScope(options: ReadResourceScopeOptions = {}):
       if (!key) {
         return false;
       }
-      return dirGrants.delete(key);
+      const deleted = dirGrants.delete(key);
+      if (deleted) {
+        notifyChange();
+      }
+      return deleted;
     },
 
     revokeAll(): void {
+      const hadEntries = fileGrants.size > 0 || dirGrants.size > 0;
       fileGrants.clear();
       dirGrants.clear();
+      if (hadEntries) {
+        notifyChange();
+      }
     },
   };
 
   INTERNAL_SCOPES.set(scope, {
     fileGrants,
     dirGrants,
+    changeListeners,
     isCanonicalAuthorized,
     isLexicalCandidateAuthorized,
   });
@@ -701,6 +727,90 @@ function splitTextLines(text: string): string[] {
   return withoutTrailingNewline.split('\n');
 }
 
+async function executeReadTextFileCore(params: {
+  readonly rawParams: unknown;
+  readonly internalScope: InternalReadScope;
+  readonly maxFileBytes: number;
+  readonly signal: AbortSignal | undefined;
+  readonly expectedTargetKey?: string;
+}) {
+  const { rawParams, internalScope, maxFileBytes, signal, expectedTargetKey } = params;
+  const validated = validateReadArgs(rawParams);
+  const canonicalPath = await resolveAndVerifyAuthorizedTarget(
+    validated.path,
+    internalScope,
+    signal
+  );
+  if (
+    expectedTargetKey !== undefined &&
+    normalizeComparisonKey(canonicalPath) !== expectedTargetKey
+  ) {
+    throw new Error(
+      'Resource target binding changed after approval inspection [TARGET_BINDING_CHANGED].'
+    );
+  }
+  const { text: fullText, byteLength } = await readUtf8TextFileContent(
+    canonicalPath,
+    internalScope,
+    maxFileBytes,
+    signal
+  );
+
+  const lines = splitTextLines(fullText);
+  const totalLines = lines.length;
+
+  if (validated.offset === undefined && validated.limit === undefined) {
+    return {
+      content: [{ type: 'text' as const, text: fullText }],
+      details: {
+        byteLength,
+        totalLines,
+        truncated: false,
+      },
+    };
+  }
+
+  const startLine = validated.offset ?? 1;
+  if (totalLines === 0) {
+    if (startLine > 1) {
+      throw new Error('Requested line offset exceeds file line count [OFFSET_OUT_OF_RANGE].');
+    }
+    return {
+      content: [{ type: 'text' as const, text: '' }],
+      details: {
+        byteLength: 0,
+        totalLines: 0,
+        startLine: 1,
+        endLine: 0,
+        hasMoreLines: false,
+        truncated: false,
+      },
+    };
+  }
+
+  const startIndex = startLine - 1;
+  if (startIndex >= totalLines) {
+    throw new Error('Requested line offset exceeds file line count [OFFSET_OUT_OF_RANGE].');
+  }
+
+  const endIndex =
+    validated.limit !== undefined ? Math.min(totalLines, startIndex + validated.limit) : totalLines;
+  const selectedText = lines.slice(startIndex, endIndex).join('\n');
+  const hasMoreLines = endIndex < totalLines;
+
+  return {
+    content: [{ type: 'text' as const, text: selectedText }],
+    details: {
+      byteLength: Buffer.byteLength(selectedText, 'utf8'),
+      totalLines,
+      startLine,
+      endLine: endIndex,
+      hasMoreLines,
+      truncated: hasMoreLines,
+    },
+  };
+}
+
 /**
  * Creates a single, restricted read-only UTF-8 text file tool bound to an explicit
  * `ReadResourceScope`. Default-deny: never reads outside authorized files/directories,
@@ -724,7 +834,7 @@ export function createReadTextFileTool(options: CreateReadTextFileToolOptions) {
     );
   }
 
-  return defineTool<typeof ReadTextFileParameters, ReadTextFileDetails>({
+  const tool = defineTool<typeof ReadTextFileParameters, ReadTextFileDetails>({
     name: READ_TEXT_FILE_TOOL_NAME,
     label: 'Read Text File',
     description:
@@ -736,74 +846,95 @@ export function createReadTextFileTool(options: CreateReadTextFileToolOptions) {
       return validateReadArgs(rawArgs);
     },
     async execute(_toolCallId, params, signal) {
-      const validated = validateReadArgs(params);
+      return executeReadTextFileCore({
+        rawParams: params,
+        internalScope,
+        maxFileBytes,
+        signal,
+      });
+    },
+  });
+
+  registerToolApprovalInspector(tool, {
+    async inspect(rawParams, signal): Promise<HostToolTargetInspection> {
+      const validated = validateReadArgs(rawParams);
       const canonicalPath = await resolveAndVerifyAuthorizedTarget(
         validated.path,
         internalScope,
         signal
       );
-      const { text: fullText, byteLength } = await readUtf8TextFileContent(
-        canonicalPath,
-        internalScope,
-        maxFileBytes,
-        signal
-      );
+      const targetKey = normalizeComparisonKey(canonicalPath);
 
-      const lines = splitTextLines(fullText);
-      const totalLines = lines.length;
-
-      if (validated.offset === undefined && validated.limit === undefined) {
-        return {
-          content: [{ type: 'text', text: fullText }],
-          details: {
-            byteLength,
-            totalLines,
-            truncated: false,
-          },
-        };
-      }
-
-      const startLine = validated.offset ?? 1;
-      if (totalLines === 0) {
-        if (startLine > 1) {
-          throw new Error('Requested line offset exceeds file line count [OFFSET_OUT_OF_RANGE].');
+      const allowAlwaysScopes: HostApprovalScopeOption[] = [
+        {
+          scopeId: 'file',
+          kind: 'file',
+          resourceKey: targetKey,
+          displayTarget: canonicalPath,
+        },
+      ];
+      let dirIdx = 0;
+      for (const dirEntry of internalScope.dirGrants.values()) {
+        if (isStrictlyInsideKey(dirEntry.canonicalKey, targetKey)) {
+          allowAlwaysScopes.push({
+            scopeId: `dir:${dirIdx}`,
+            kind: 'directory',
+            resourceKey: dirEntry.canonicalKey,
+            displayTarget: dirEntry.canonicalPath,
+          });
+          dirIdx += 1;
         }
-        return {
-          content: [{ type: 'text', text: '' }],
-          details: {
-            byteLength: 0,
-            totalLines: 0,
-            startLine: 1,
-            endLine: 0,
-            hasMoreLines: false,
-            truncated: false,
-          },
-        };
       }
-
-      const startIndex = startLine - 1;
-      if (startIndex >= totalLines) {
-        throw new Error('Requested line offset exceeds file line count [OFFSET_OUT_OF_RANGE].');
-      }
-
-      const endIndex =
-        validated.limit !== undefined
-          ? Math.min(totalLines, startIndex + validated.limit)
-          : totalLines;
-      const selectedText = lines.slice(startIndex, endIndex).join('\n');
-      const hasMoreLines = endIndex < totalLines;
 
       return {
-        content: [{ type: 'text', text: selectedText }],
-        details: {
-          byteLength: Buffer.byteLength(selectedText, 'utf8'),
-          totalLines,
-          startLine,
-          endLine: endIndex,
-          hasMoreLines,
-          truncated: hasMoreLines,
+        targetKey,
+        targetKind: 'file',
+        displayTarget: canonicalPath,
+        action: READ_TEXT_FILE_TOOL_NAME,
+        impact: 'Read UTF-8 text content from the authorized target file.',
+        allowAlwaysScopes,
+        isScopeCurrentlyValid(scopeOption) {
+          if (scopeOption.kind === 'file') {
+            return internalScope.isCanonicalAuthorized(canonicalPath);
+          }
+          if (scopeOption.kind === 'directory') {
+            return (
+              internalScope.dirGrants.has(scopeOption.resourceKey) &&
+              isStrictlyInsideKey(scopeOption.resourceKey, targetKey)
+            );
+          }
+          return false;
+        },
+        async verifyBinding(verifySignal) {
+          const reResolved = await resolveAndVerifyAuthorizedTarget(
+            validated.path,
+            internalScope,
+            verifySignal
+          );
+          if (normalizeComparisonKey(reResolved) !== targetKey) {
+            throw new Error(
+              'Resource target binding changed after approval inspection [TARGET_BINDING_CHANGED].'
+            );
+          }
+        },
+        subscribeInvalidation(listener) {
+          internalScope.changeListeners.add(listener);
+          return () => {
+            internalScope.changeListeners.delete(listener);
+          };
         },
       };
     },
+    executeBound(_toolCallId, params, signal, _onUpdate, _ctx, expectedTargetKey) {
+      return executeReadTextFileCore({
+        rawParams: params,
+        internalScope,
+        maxFileBytes,
+        signal,
+        expectedTargetKey,
+      });
+    },
   });
+
+  return tool;
 }

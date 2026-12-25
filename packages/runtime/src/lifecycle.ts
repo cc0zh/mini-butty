@@ -87,6 +87,7 @@ export interface ActiveRunHandle {
   userAborted?: boolean;
   toolCallCount?: number;
   toolCallLimitExceeded?: boolean;
+  approvalRejectedInRun?: boolean;
   /** Resolved once pre-host cancellation or host execution + index settlement complete. */
   readonly done: DeferredSignal<void>;
 }

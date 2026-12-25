@@ -599,4 +599,89 @@ describe('[Module Unit & Contract] M3.1 scoped read_text_file & ReadResourceScop
     expect(revokeToolRes.text).toBe('Tool revoked during async authorize.');
     expect(openSpy).not.toHaveBeenCalled();
   });
+
+  it('enforces Host approval preflight inspection, immediate hide/revoke wait invalidation, and bound target verification on read_text_file', async () => {
+    const root = createExactTempRoot('mb-m32-host-inspect-');
+    const dirA = join(root, 'dir-a');
+    mkdirSync(dirA);
+    const fileA = join(dirA, 'a.txt');
+    const fileB = join(dirA, 'b.txt');
+    const outsideFile = join(root, 'outside.txt');
+    writeFileSync(fileA, 'CONTENT_A', 'utf8');
+    writeFileSync(fileB, 'CONTENT_B', 'utf8');
+    writeFileSync(outsideFile, 'OUTSIDE_SECRET', 'utf8');
+
+    const openSpy = vi.spyOn(fsPromises, 'open');
+    const approvalEntered = createDeferred<void>();
+    const releaseApproval = createDeferred<void>();
+    let approvalCalls = 0;
+    let sawAbortedSignal = false;
+
+    let turn = 0;
+    const server = await startMockMagpieServer(async (ctx) => {
+      turn += 1;
+      if (turn === 1) {
+        await sendWireToolCall(ctx, 'openai-completions', {
+          id: 'call_outside_first',
+          name: READ_TEXT_FILE_TOOL_NAME,
+          args: { path: outsideFile },
+        });
+        return;
+      }
+      if (turn === 2) {
+        const out = getWireToolOutputsSinceLastUser(ctx, 'openai-completions').at(-1) ?? '';
+        expect(out).toContain('RESOURCE_ACCESS_DENIED');
+        await sendWireToolCall(ctx, 'openai-completions', {
+          id: 'call_hide_wait',
+          name: READ_TEXT_FILE_TOOL_NAME,
+          args: { path: fileA },
+        });
+        return;
+      }
+      const out = getWireToolOutputsSinceLastUser(ctx, 'openai-completions').at(-1) ?? '';
+      expect(out).toContain('TOOL_HIDDEN');
+      await sendWireText(ctx, 'openai-completions', ['HOST_INSPECT_DONE']);
+    });
+    servers.push(server);
+
+    const scope = createReadResourceScope({ directories: [dirA] });
+    const host = await createExecutionHostSession({
+      sessionId: 'm32-host-inspect',
+      magpie: {
+        baseUrl: server.baseUrl,
+        api: 'openai-completions',
+        modelId: 'mock-model',
+        apiKey: 'mock-key',
+      },
+      tools: [createReadTextFileTool({ scope })],
+      policy: { allowedTools: [READ_TEXT_FILE_TOOL_NAME] },
+      approval: async (req) => {
+        approvalCalls += 1;
+        expect(req.inspection?.targetKind).toBe('file');
+        expect(req.inspection?.allowAlwaysScopes.map((s) => s.kind)).toEqual(['file', 'directory']);
+        approvalEntered.resolve();
+        req.signal.addEventListener(
+          'abort',
+          () => {
+            sawAbortedSignal = true;
+            releaseApproval.resolve();
+          },
+          { once: true }
+        );
+        await releaseApproval.promise;
+        return { approved: true, waited: true };
+      },
+    });
+    hosts.push(host);
+
+    const run = host.prompt('Check outside then hidden wait');
+    await withTimeout(approvalEntered.promise, 5_000, 'host approval entered');
+    // Outside file was rejected BEFORE calling approval handler!
+    expect(approvalCalls).toBe(1);
+    expect(host.setToolVisibility(READ_TEXT_FILE_TOOL_NAME, false)).toBe(true);
+    const res = await withTimeout(run, 5_000, 'host inspect run');
+    expect(res.text).toBe('HOST_INSPECT_DONE');
+    expect(sawAbortedSignal).toBe(true);
+    expect(openSpy).not.toHaveBeenCalled();
+  });
 });

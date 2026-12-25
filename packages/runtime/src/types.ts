@@ -299,6 +299,7 @@ export type GoalAutoContinuationStopReason =
   | 'declaration_rejected'
   | 'declaration_channel_unavailable'
   | 'declaration_denied'
+  | 'approval_rejected'
   | 'no_progress'
   | 'max_consecutive_runs'
   | 'user_input_pending'
@@ -324,6 +325,152 @@ export interface RuntimeRunAutoContinuationStatus {
   readonly noProgressCorrectionScheduled?: boolean;
 }
 
+export type ApprovalDecisionChoice = 'allow_once' | 'allow_always' | 'deny' | 'cancel';
+
+export type ApprovalResolutionStatus =
+  | 'approved_once'
+  | 'approved_always'
+  | 'denied'
+  | 'cancelled'
+  | 'timed_out'
+  | 'revoked'
+  | 'aborted'
+  | 'unloaded';
+
+export type ApprovalScopeKind = 'file' | 'directory' | 'resource';
+
+export type ToolApprovalRequirement = 'none' | 'prompt' | 'always_confirm';
+
+export interface RuntimeApprovalScopeOption {
+  readonly scopeId: string;
+  readonly kind: ApprovalScopeKind;
+  readonly displayTarget: string;
+}
+
+export interface RuntimeApprovalTargetInfo {
+  readonly kind: string;
+  readonly displayTarget: string;
+}
+
+export interface RuntimePendingApproval {
+  readonly approvalId: string;
+  readonly sessionId: string;
+  readonly projectId: string;
+  readonly runId: string;
+  readonly deliveryId?: string;
+  readonly toolCallId: string;
+  readonly toolName: string;
+  readonly action: string;
+  readonly target: RuntimeApprovalTargetInfo;
+  readonly impact: string;
+  readonly argsPreview: unknown;
+  readonly allowedDecisions: readonly ApprovalDecisionChoice[];
+  readonly allowAlwaysOptions: readonly RuntimeApprovalScopeOption[];
+  readonly requestedAt: string;
+  readonly expiresAt: string;
+  readonly timeoutMs: number;
+}
+
+export interface ResolveToolApprovalOptions {
+  readonly approvalId: string;
+  readonly decision: ApprovalDecisionChoice;
+  /**
+   * Explicit offered `scopeId` when `decision === 'allow_always'`.
+   * When omitted, defaults to the narrowest offered scope (never expands a file to a parent directory).
+   */
+  readonly scopeId?: string;
+}
+
+export type ApprovalResolveFailureReason = 'not_found' | 'already_resolved' | 'session_unloaded';
+
+export interface RuntimeResolveApprovalResult {
+  readonly approvalId: string;
+  readonly resolved: boolean;
+  readonly outcome?: 'approved_once' | 'approved_always' | 'denied' | 'cancelled';
+  readonly reason: 'resolved' | ApprovalResolveFailureReason;
+  readonly ruleId?: string;
+}
+
+export interface ToolApprovalRuleConfig {
+  readonly mode?: ToolApprovalRequirement;
+  /**
+   * Explicitly allows remembering `allow_always` when a safe, bounded resource scope can be
+   * determined. Ignored/forbidden when `mode === 'always_confirm'` or `highRisk === true`.
+   */
+  readonly allowAlways?: boolean;
+  /** Marks operation high-risk; forces per-call confirmation and forbids `allow_always`. */
+  readonly highRisk?: boolean;
+  /** Optional pending timeout in milliseconds for this tool. */
+  readonly timeoutMs?: number;
+  /** Optional safe human-readable impact description (never raw args or secrets). */
+  readonly impact?: string;
+}
+
+export interface ToolApprovalClassifyContext {
+  readonly sessionId: string;
+  readonly projectId: string;
+  readonly workspace: string;
+  readonly runId: string;
+  readonly toolCallId: string;
+  readonly toolName: string;
+  readonly safeArgsPreview: unknown;
+  readonly target?: RuntimeApprovalTargetInfo;
+  readonly allowAlwaysOptions: readonly RuntimeApprovalScopeOption[];
+}
+
+export interface ToolApprovalClassification {
+  readonly mode?: ToolApprovalRequirement;
+  readonly allowAlways?: boolean;
+  readonly highRisk?: boolean;
+  readonly timeoutMs?: number;
+  readonly impact?: string;
+}
+
+export interface RuntimeApprovalConfig {
+  /** Default approval requirement for tools not listed in `tools` (default `'none'`). */
+  readonly defaultMode?: ToolApprovalRequirement;
+  /** Default pending timeout in milliseconds (default `60000`). */
+  readonly defaultTimeoutMs?: number;
+  /** Per-tool approval rules keyed by valid host tool name. */
+  readonly tools?: Readonly<Record<string, boolean | ToolApprovalRuleConfig>>;
+  /**
+   * Optional trusted per-call classifier invoked after `policy.authorize`.
+   * Fail-closed: throwing/rejecting or returning an invalid result denies execution.
+   */
+  readonly classify?: (
+    context: ToolApprovalClassifyContext
+  ) => ToolApprovalClassification | Promise<ToolApprovalClassification>;
+}
+
+export interface PersistedApprovalRule {
+  readonly ruleId: string;
+  readonly sessionId: string;
+  readonly projectId: string;
+  readonly workspace: string;
+  readonly toolName: string;
+  readonly scopeKind: ApprovalScopeKind;
+  readonly resourceKey: string;
+  readonly displayTarget: string;
+  readonly createdAt: string;
+}
+
+export interface RuntimeApprovalsFile {
+  readonly schemaVersion: 1;
+  readonly updatedAt: string;
+  readonly rules: readonly PersistedApprovalRule[];
+}
+
+export interface ListApprovalRulesFilter {
+  readonly projectId?: string;
+  readonly sessionId?: string;
+  readonly workspace?: string;
+  readonly toolName?: string;
+}
+
+export interface RevokeApprovalRuleOptions extends RuntimeSessionLookup {
+  readonly ruleId: string;
+}
+
 export interface RuntimeHostSessionOptions {
   readonly project: RuntimeProjectContext;
   readonly magpie: MagpieConfig;
@@ -334,6 +481,11 @@ export interface RuntimeHostSessionOptions {
   readonly tools?: RuntimeToolsInput;
   /** Fresh default-deny tool policy applied to this host instance (never restored from history). */
   readonly policy?: HostToolPolicy;
+  /**
+   * Optional human approval configuration (default disabled; preserves pre-M3.2 behavior).
+   * Only prompts when trusted configuration explicitly requires approval.
+   */
+  readonly approval?: RuntimeApprovalConfig;
   /**
    * Optional names of granted tools that require an active Goal bound to the current Run to be
    * visible and executable. Tools not listed here remain ordinary tools unaffected by Goal changes.
@@ -494,6 +646,8 @@ export interface RuntimeSession {
   compact(options?: EngineCompactOptions): Promise<EngineCompactResult>;
   abort(): Promise<RuntimeAbortResult>;
 
+  getPendingApprovals(): readonly RuntimePendingApproval[];
+  resolveApproval(options: ResolveToolApprovalOptions): Promise<RuntimeResolveApprovalResult>;
   getContextUsage(): EngineContextUsage;
   getMessages(): readonly AgentMessage[];
   unload(): Promise<HostDisposeResult>;
@@ -511,7 +665,9 @@ export type RuntimeStatusEventType =
   | 'run_started'
   | 'run_finished'
   | 'run_settled'
-  | 'goal_auto_continuation_stopped';
+  | 'goal_auto_continuation_stopped'
+  | 'approval_requested'
+  | 'approval_resolved';
 
 export type RuntimeExecutionDetailEventType =
   'tool_started' | 'tool_finished' | 'compaction_started' | 'compaction_finished';
@@ -637,6 +793,35 @@ export type RuntimeEvent =
       readonly goalId?: string;
       readonly goalRevision?: number;
       readonly consecutiveRuns: number;
+    })
+  | (RuntimeEventBase & {
+      readonly type: 'approval_requested';
+      readonly approvalId: string;
+      readonly runId: string;
+      readonly deliveryId?: string;
+      readonly toolCallId: string;
+      readonly toolName: string;
+      readonly action: string;
+      readonly target: RuntimeApprovalTargetInfo;
+      readonly impact: string;
+      readonly argsPreview: unknown;
+      readonly allowedDecisions: readonly ApprovalDecisionChoice[];
+      readonly allowAlwaysOptions: readonly RuntimeApprovalScopeOption[];
+      readonly requestedAt: string;
+      readonly expiresAt: string;
+      readonly timeoutMs: number;
+    })
+  | (RuntimeEventBase & {
+      readonly type: 'approval_resolved';
+      readonly approvalId: string;
+      readonly runId: string;
+      readonly deliveryId?: string;
+      readonly toolCallId: string;
+      readonly toolName: string;
+      readonly outcome: ApprovalResolutionStatus;
+      readonly reason: string;
+      readonly selectedScope?: RuntimeApprovalScopeOption;
+      readonly ruleId?: string;
     })
   | (RuntimeEventBase & {
       readonly type: 'tool_started';
@@ -825,6 +1010,8 @@ export interface SessionRuntime {
   pauseGoal(options: TransitionSessionGoalOptions): Promise<SessionGoal>;
   resumeGoal(options: TransitionSessionGoalOptions): Promise<SessionGoal>;
   cancelGoal(options: TransitionSessionGoalOptions): Promise<SessionGoal>;
+  listApprovalRules(filter?: ListApprovalRulesFilter): Promise<readonly PersistedApprovalRule[]>;
+  revokeApprovalRule(options: RevokeApprovalRuleOptions): Promise<boolean>;
   unloadSession(identity: RuntimeSessionLookup): Promise<boolean>;
   close(): Promise<RuntimeCloseResult>;
 }

@@ -14,6 +14,7 @@ import {
   type ExecutionHostSession,
   type HostDisposeResult,
   type HostRedactionOptions,
+  type HostToolApprovalHandler,
   type HostToolInput,
   type HostToolPolicy,
   type HostToolRegistration,
@@ -23,6 +24,11 @@ import {
   type TransientContextInput,
   type TransientContextItem,
 } from '@mini-butty/engine';
+import {
+  type NormalizedRuntimeApprovalConfig,
+  type SerializedApprovalRuleStore,
+  SessionApprovalCoordinator,
+} from './approvals.js';
 import {
   buildQueueSnapshot,
   computeDeliveryPayloadDigest,
@@ -108,12 +114,15 @@ import type {
   PersistedSessionSummary,
   QueueCancellationReason,
   ResolveInterruptionOptions,
+  ResolveToolApprovalOptions,
   RuntimeAbortResult,
   RuntimeDeliveryReceipt,
   RuntimeDeliveryStatus,
   RuntimeGoalSettlement,
   RuntimeHostSessionOptions,
+  RuntimePendingApproval,
   RuntimeQueuedDelivery,
+  RuntimeResolveApprovalResult,
   RuntimeRunAutoContinuationStatus,
   RuntimeRunOrigin,
   RuntimeSendOptions,
@@ -184,6 +193,10 @@ export function normalizeGoalTools(raw: readonly string[] | undefined): Readonly
 
 export interface GoalToolAuthorizationGuard {
   isToolValidForRun?: (toolName: string, runId: string) => boolean;
+}
+
+export interface RuntimeApprovalGateSink {
+  onRequest?: HostToolApprovalHandler;
 }
 
 function buildGoalTransientContextItem(goal: SessionGoal): TransientContextItem {
@@ -263,6 +276,7 @@ export async function createHostForRuntime(params: {
   readonly goalToolGuard?: GoalToolAuthorizationGuard;
   readonly enabledDeclarationTools?: ReadonlySet<GoalDeclarationToolName>;
   readonly goalDeclarationSink?: GoalDeclarationSink;
+  readonly approvalGate?: RuntimeApprovalGateSink;
 }): Promise<ExecutionHostSession> {
   const {
     sessionId,
@@ -272,6 +286,7 @@ export async function createHostForRuntime(params: {
     goalToolGuard,
     enabledDeclarationTools,
     goalDeclarationSink,
+    approvalGate,
   } = params;
   const userTools: readonly HostToolInput[] =
     typeof options.tools === 'function'
@@ -374,6 +389,14 @@ export async function createHostForRuntime(params: {
       ...(options.prompt !== undefined ? { prompt: options.prompt } : {}),
       ...(resolvedTools.length > 0 ? { tools: resolvedTools } : {}),
       ...(effectivePolicy !== undefined ? { policy: effectivePolicy } : {}),
+      ...(approvalGate !== undefined
+        ? {
+            approval: (request) =>
+              approvalGate.onRequest
+                ? approvalGate.onRequest(request)
+                : { approved: false, code: 'POLICY_ERROR' },
+          }
+        : {}),
       ...(redaction !== undefined ? { redaction } : {}),
       ...(options.toolOutput !== undefined ? { toolOutput: options.toolOutput } : {}),
       ...(options.compaction !== undefined ? { compaction: options.compaction } : {}),
@@ -416,6 +439,8 @@ export class RuntimeSessionImpl implements RuntimeSession {
   readonly #getGoalById: (goalId: string) => SessionGoal | undefined;
   readonly #settleGoal: (options: SettleSessionGoalOptions) => Promise<RuntimeGoalSettlement>;
   readonly #pauseGoalIfMatch: (options: PauseGoalIfMatchOptions) => Promise<PauseGoalIfMatchResult>;
+  readonly #approvalGate?: RuntimeApprovalGateSink;
+  readonly #approvalCoordinator?: SessionApprovalCoordinator;
 
   #hostSession: ExecutionHostSession;
   #record: PersistedSessionRecord;
@@ -459,6 +484,9 @@ export class RuntimeSessionImpl implements RuntimeSession {
     readonly enabledDeclarationTools: ReadonlySet<GoalDeclarationToolName>;
     readonly goalDeclarationSink: GoalDeclarationSink;
     readonly autoContinuationConfig?: ResolvedGoalAutoContinuationConfig;
+    readonly approvalConfig?: NormalizedRuntimeApprovalConfig;
+    readonly approvalRuleStore?: SerializedApprovalRuleStore;
+    readonly approvalGate?: RuntimeApprovalGateSink;
     readonly getActiveGoal: () => SessionGoal | undefined;
     readonly getGoalById: (goalId: string) => SessionGoal | undefined;
     readonly settleGoal: (options: SettleSessionGoalOptions) => Promise<RuntimeGoalSettlement>;
@@ -508,6 +536,41 @@ export class RuntimeSessionImpl implements RuntimeSession {
     this.#goalToolGuard.isToolValidForRun = (toolName, runId) =>
       this.#isGoalToolValidForRun(toolName, runId);
     this.#goalDeclarationSink.onDeclare = (record) => this.#recordBuiltInDeclaration(record);
+
+    if (params.approvalConfig && params.approvalRuleStore && params.approvalGate) {
+      this.#approvalGate = params.approvalGate;
+      const coordinator = new SessionApprovalCoordinator({
+        sessionId: this.sessionId,
+        projectId: this.projectId,
+        workspace: this.workspace,
+        config: params.approvalConfig,
+        ruleStore: params.approvalRuleStore,
+        isSessionRunning: () => this.#phase() === 'running',
+        isSessionUnloaded: () => this.#phase() === 'unloading' || this.#phase() === 'unloaded',
+        isRuntimeClosed: () => this.#isRuntimeClosed(),
+        getDeliveryIdForRun: (runId) => {
+          if (
+            (this.#state.phase === 'running' || this.#state.phase === 'aborting') &&
+            this.#state.active.kind === 'prompt' &&
+            this.#state.active.runId === runId
+          ) {
+            return this.#state.active.deliveryId;
+          }
+          return undefined;
+        },
+        onApprovalRejectedInRun: (runId) => {
+          if (
+            (this.#state.phase === 'running' || this.#state.phase === 'aborting') &&
+            this.#state.active.runId === runId
+          ) {
+            this.#state.active.approvalRejectedInRun = true;
+          }
+        },
+        emitEvent: (payload) => this.#emit(payload),
+      });
+      this.#approvalCoordinator = coordinator;
+      this.#approvalGate.onRequest = (request) => coordinator.handleHostApproval(request);
+    }
 
     this.#state =
       params.initialRecord.status === 'interrupted'
@@ -646,6 +709,36 @@ export class RuntimeSessionImpl implements RuntimeSession {
 
   getMessages(): readonly AgentMessage[] {
     return this.#hostSession.getMessages();
+  }
+
+  getPendingApprovals(): readonly RuntimePendingApproval[] {
+    const phase = this.#phase();
+    if (phase === 'unloading' || phase === 'unloaded') {
+      return Object.freeze([]);
+    }
+    return this.#approvalCoordinator?.getPendingApprovals() ?? Object.freeze([]);
+  }
+
+  async resolveApproval(
+    options: ResolveToolApprovalOptions
+  ): Promise<RuntimeResolveApprovalResult> {
+    if (!this.#approvalCoordinator) {
+      const normalized = new SessionApprovalCoordinator({
+        sessionId: this.sessionId,
+        projectId: this.projectId,
+        workspace: this.workspace,
+        config: { defaultMode: 'none', defaultTimeoutMs: 60_000, tools: new Map() },
+        ruleStore: undefined as never,
+        isSessionRunning: () => this.#phase() === 'running',
+        isSessionUnloaded: () => this.#phase() === 'unloading' || this.#phase() === 'unloaded',
+        isRuntimeClosed: () => this.#isRuntimeClosed(),
+        getDeliveryIdForRun: () => undefined,
+        onApprovalRejectedInRun: () => undefined,
+        emitEvent: () => undefined,
+      });
+      return normalized.resolveApproval(options);
+    }
+    return this.#approvalCoordinator.resolveApproval(options);
   }
 
   #assertUsableForMutation(): void {
@@ -1922,6 +2015,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
             declarationToolDeniedInRun: isDeclarationToolDeniedInRun(result.toolCalls),
             declarationChannelAvailable:
               this.#isDeclarationChannelAvailableForAutoContinuation(latestGoal),
+            approvalRejectedInRun: active.approvalRejectedInRun === true,
             userQueueLength: this.#queue.length,
             noProgressReached: noProgressTurn.shouldStopForNoProgress,
           });
@@ -2641,6 +2735,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
       this.#state = { phase: 'aborting', active };
     }
     active.abortController.abort();
+    this.#approvalCoordinator?.cancelAllPending('session_aborted');
 
     await this.#hostSession.abort();
     await active.done.promise.catch(() => undefined);
@@ -2769,6 +2864,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
           goalToolGuard: this.#goalToolGuard,
           enabledDeclarationTools: this.#enabledDeclarationTools,
           goalDeclarationSink: this.#goalDeclarationSink,
+          ...(this.#approvalGate !== undefined ? { approvalGate: this.#approvalGate } : {}),
         });
       } catch (error) {
         mapEnginePersistenceError(error);
@@ -2876,6 +2972,9 @@ export class RuntimeSessionImpl implements RuntimeSession {
     this.#cancelQueuedItems(cancelReason);
     this.#deliveryLedger.clear();
     this.#instanceGrantedTools.clear();
+    this.#approvalCoordinator?.cancelAllPending(
+      internalOptions?.fromRuntimeClose ? 'runtime_closed' : 'session_unloaded'
+    );
 
     if (activeBeforeUnload) {
       activeBeforeUnload.abortController.abort();

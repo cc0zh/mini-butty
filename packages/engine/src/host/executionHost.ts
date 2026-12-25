@@ -18,6 +18,7 @@ import type {
   EngineSessionPersistenceInfo,
   EngineStartupMetrics,
 } from '../types.js';
+import { getToolApprovalInspector } from './approvalInspector.js';
 import { assembleHostSystemPrompt } from './promptAssembly.js';
 import {
   buildRedactorConfig,
@@ -33,7 +34,10 @@ import {
   sanitizeEngineMessages,
   sanitizeEngineRunResult,
   sanitizeHostToolResultMessage,
+  sanitizeToolArguments,
+  scrubKnownSensitiveText,
   scrubToolResultSecrets,
+  scrubUnknownValueSecrets,
   type ToolRedactionRule,
 } from './redaction.js';
 import { limitToolResultOutput, resolveToolOutputLimits } from './toolOutput.js';
@@ -42,9 +46,12 @@ import type {
   ExecutionHostSession,
   HostCleanupError,
   HostDisposeResult,
+  HostToolApprovalInspector,
+  HostToolApprovalResult,
   HostToolDefinition,
   HostToolInput,
   HostToolRegistration,
+  HostToolTargetInspection,
   ToolPolicyDecision,
   ToolPolicyDenyCode,
 } from './types.js';
@@ -98,7 +105,12 @@ function normalizeSafeDenyCode(code: unknown, fallback: ToolPolicyDenyCode): str
 }
 
 function createSafeDenialError(toolName: string, code: string): Error {
-  if (code === 'SESSION_DISPOSED' || code === 'EXECUTION_ABORTED') {
+  if (
+    code === 'SESSION_DISPOSED' ||
+    code === 'EXECUTION_ABORTED' ||
+    code === 'APPROVAL_CANCELLED' ||
+    code === 'APPROVAL_TIMED_OUT'
+  ) {
     return new Error(`Tool "${toolName}" execution aborted [${code}].`);
   }
   return new Error(`Tool "${toolName}" execution denied by host policy [${code}].`);
@@ -141,6 +153,7 @@ interface NormalizedToolEntry {
   readonly name: string;
   readonly tool: HostToolDefinition;
   readonly rule: ToolRedactionRule;
+  readonly approvalInspector?: HostToolApprovalInspector;
   readonly dispose?: () => void | Promise<void>;
 }
 
@@ -296,10 +309,15 @@ export async function createExecutionHostSession(
 
       const rule: ToolRedactionRule = { sensitiveParams, observableArgs };
       toolRules.set(name, rule);
+      const approvalInspector =
+        isReg && raw.approvalInspector !== undefined
+          ? raw.approvalInspector
+          : getToolApprovalInspector(toolDef);
       normalizedEntries.push({
         name,
         tool: toolDef,
         rule,
+        ...(approvalInspector !== undefined ? { approvalInspector } : {}),
         ...(isReg && typeof raw.dispose === 'function' ? { dispose: raw.dispose } : {}),
       });
     }
@@ -337,9 +355,30 @@ export async function createExecutionHostSession(
     }
 
     const inFlightToolExecutions = new Set<Promise<unknown>>();
+    const activeToolWaiters = new Map<string, Set<() => void>>();
     const scrubValuesByCallId = new Map<string, readonly string[]>();
     const knownSensitiveValues = new Set<string>();
     const registeredSecretSource = options.redaction?.secretValues;
+
+    const notifyToolWaiters = (toolName: string): void => {
+      const listeners = activeToolWaiters.get(toolName);
+      if (!listeners) {
+        return;
+      }
+      for (const listener of [...listeners]) {
+        try {
+          listener();
+        } catch {
+          // Isolate wait-invalidation listener errors.
+        }
+      }
+    };
+
+    const notifyAllToolWaiters = (): void => {
+      for (const toolName of [...activeToolWaiters.keys()]) {
+        notifyToolWaiters(toolName);
+      }
+    };
 
     const syncRegisteredSecrets = (): void => {
       if (!registeredSecretSource) {
@@ -370,36 +409,51 @@ export async function createExecutionHostSession(
       return {
         ...originalTool,
         async execute(toolCallId, params, piSignal, onUpdate, ctx) {
-          // 1. Pre-check lifecycle, cancellation, and current grant status (fail-closed).
-          if (disposed) {
-            throw createSafeDenialError(toolName, 'SESSION_DISPOSED');
-          }
           const runSignal = activeRunAbortController?.signal;
-          if (piSignal?.aborted || runSignal?.aborted || disposeController.signal.aborted) {
-            throw createSafeDenialError(toolName, 'EXECUTION_ABORTED');
-          }
-          if (!grantedTools.has(toolName)) {
-            throw createSafeDenialError(
-              toolName,
-              revokedTools.has(toolName) ? 'TOOL_REVOKED' : 'TOOL_NOT_GRANTED'
-            );
-          }
-          if (hiddenTools.has(toolName)) {
-            throw createSafeDenialError(toolName, 'TOOL_HIDDEN');
-          }
+          const resolveSignalDenialCode = (): ToolPolicyDenyCode => {
+            if (disposed) {
+              return 'SESSION_DISPOSED';
+            }
+            if (piSignal?.aborted || runSignal?.aborted || disposeController.signal.aborted) {
+              return 'EXECUTION_ABORTED';
+            }
+            if (!grantedTools.has(toolName)) {
+              return revokedTools.has(toolName) ? 'TOOL_REVOKED' : 'TOOL_NOT_GRANTED';
+            }
+            if (hiddenTools.has(toolName)) {
+              return 'TOOL_HIDDEN';
+            }
+            return 'EXECUTION_ABORTED';
+          };
 
-          const signals: AbortSignal[] = [disposeController.signal];
-          if (piSignal) {
-            signals.push(piSignal);
-          }
-          if (runSignal) {
-            signals.push(runSignal);
-          }
-          const combinedSignal = AbortSignal.any(signals);
+          const assertToolUsable = (activeSignal?: AbortSignal): void => {
+            if (disposed) {
+              throw createSafeDenialError(toolName, 'SESSION_DISPOSED');
+            }
+            if (
+              activeSignal?.aborted ||
+              piSignal?.aborted ||
+              runSignal?.aborted ||
+              disposeController.signal.aborted
+            ) {
+              throw createSafeDenialError(toolName, 'EXECUTION_ABORTED');
+            }
+            if (!grantedTools.has(toolName)) {
+              throw createSafeDenialError(
+                toolName,
+                revokedTools.has(toolName) ? 'TOOL_REVOKED' : 'TOOL_NOT_GRANTED'
+              );
+            }
+            if (hiddenTools.has(toolName)) {
+              throw createSafeDenialError(toolName, 'TOOL_HIDDEN');
+            }
+          };
 
-          // 2. Execution-time policy evaluation (sync or async, fail-closed).
-          const authorize = options.policy?.authorize;
-          if (authorize) {
+          const runPolicyAuthorize = async (combinedSignal: AbortSignal): Promise<void> => {
+            const authorize = options.policy?.authorize;
+            if (!authorize) {
+              return;
+            }
             let decision: ToolPolicyDecision;
             try {
               const rawDecision = authorize({
@@ -430,64 +484,185 @@ export async function createExecutionHostSession(
               );
               throw createSafeDenialError(toolName, code);
             }
-          }
+          };
 
-          // 3. Re-check disposal, cancellation, and revocation right before entering real execute
-          // (critical when policy.authorize awaited asynchronously).
-          if (disposed) {
-            throw createSafeDenialError(toolName, 'SESSION_DISPOSED');
+          const governFailure = (error: unknown): never => {
+            if (disposed) {
+              throw createSafeDenialError(toolName, 'SESSION_DISPOSED');
+            }
+            if (combinedSignal.aborted) {
+              throw createSafeDenialError(toolName, 'EXECUTION_ABORTED');
+            }
+            syncRegisteredSecrets();
+            const scrubValues =
+              scrubValuesByCallId.get(toolCallId) ??
+              extractScrubValues(toolName, params, redactorConfig);
+            // Scrub known sensitive/redacted argument values FIRST so truncation can never
+            // split a secret across the cut boundary and leak an unscrubbed fragment.
+            const boundedMessage = governToolErrorText(toolName, formatSafeError(error), {
+              scrubValues,
+              knownSensitiveValues,
+              maxBytes: toolOutputLimits.effectiveMaxBytes,
+            });
+            throw new Error(boundedMessage);
+          };
+
+          // 1. Pre-check lifecycle, cancellation, and current grant status (fail-closed).
+          assertToolUsable();
+
+          const signals: AbortSignal[] = [disposeController.signal];
+          if (piSignal) {
+            signals.push(piSignal);
           }
-          if (combinedSignal.aborted) {
-            throw createSafeDenialError(toolName, 'EXECUTION_ABORTED');
+          if (runSignal) {
+            signals.push(runSignal);
           }
-          if (!grantedTools.has(toolName)) {
-            throw createSafeDenialError(
-              toolName,
-              revokedTools.has(toolName) ? 'TOOL_REVOKED' : 'TOOL_NOT_GRANTED'
+          const combinedSignal = AbortSignal.any(signals);
+
+          // 2. Execution-time policy evaluation (sync or async, fail-closed).
+          await runPolicyAuthorize(combinedSignal);
+
+          // 3. Re-check disposal, cancellation, and revocation right before entering approval/execute.
+          assertToolUsable(combinedSignal);
+
+          // 4. Optional trusted target inspection & approval gate (only when configured).
+          let inspection: HostToolTargetInspection | undefined;
+          if (options.approval) {
+            if (entry.approvalInspector) {
+              try {
+                inspection = await awaitWithAbort(
+                  Promise.resolve(entry.approvalInspector.inspect(params, combinedSignal)),
+                  combinedSignal
+                );
+              } catch (error) {
+                governFailure(error);
+              }
+              assertToolUsable(combinedSignal);
+            }
+
+            syncRegisteredSecrets();
+            recordSensitiveValues(toolName, params);
+            const safeArgsPreview = scrubUnknownValueSecrets(
+              sanitizeToolArguments(toolName, toolCallId, params, redactorConfig, {
+                requireRecord: false,
+              }),
+              knownSensitiveValues
             );
-          }
-          if (hiddenTools.has(toolName)) {
-            throw createSafeDenialError(toolName, 'TOOL_HIDDEN');
+            const scrubText = (text: string): string => {
+              syncRegisteredSecrets();
+              return knownSensitiveValues.size > 0
+                ? scrubKnownSensitiveText(text, knownSensitiveValues)
+                : text;
+            };
+
+            const toolWaitController = new AbortController();
+            const onCombinedAbort = (): void => {
+              toolWaitController.abort();
+            };
+            const onToolStateInvalidated = (): void => {
+              toolWaitController.abort();
+            };
+            if (combinedSignal.aborted) {
+              toolWaitController.abort();
+            } else {
+              combinedSignal.addEventListener('abort', onCombinedAbort, { once: true });
+            }
+            let waiterSet = activeToolWaiters.get(toolName);
+            if (!waiterSet) {
+              waiterSet = new Set();
+              activeToolWaiters.set(toolName, waiterSet);
+            }
+            waiterSet.add(onToolStateInvalidated);
+
+            let approvalResult: HostToolApprovalResult;
+            try {
+              approvalResult = await awaitWithAbort(
+                Promise.resolve(
+                  options.approval({
+                    sessionId: resolvedSessionId,
+                    runId: currentRunId,
+                    toolCallId,
+                    toolName,
+                    safeArgsPreview,
+                    scrubText,
+                    ...(inspection !== undefined ? { inspection } : {}),
+                    signal: toolWaitController.signal,
+                    getSignalDenialCode: resolveSignalDenialCode,
+                  })
+                ),
+                toolWaitController.signal
+              );
+            } catch {
+              if (toolWaitController.signal.aborted) {
+                throw createSafeDenialError(toolName, resolveSignalDenialCode());
+              }
+              throw createSafeDenialError(toolName, 'POLICY_ERROR');
+            } finally {
+              combinedSignal.removeEventListener('abort', onCombinedAbort);
+              waiterSet.delete(onToolStateInvalidated);
+              if (waiterSet.size === 0) {
+                activeToolWaiters.delete(toolName);
+              }
+            }
+
+            if (
+              typeof approvalResult !== 'object' ||
+              approvalResult === null ||
+              approvalResult.approved !== true
+            ) {
+              const code = normalizeSafeDenyCode(
+                typeof approvalResult === 'object' && approvalResult !== null
+                  ? approvalResult.code
+                  : undefined,
+                'APPROVAL_DENIED'
+              );
+              throw createSafeDenialError(toolName, code);
+            }
+
+            // Re-verify lifecycle, grants, dynamic policy (if waited), and target binding before real execute.
+            assertToolUsable(combinedSignal);
+            if (approvalResult.waited && options.policy?.authorize) {
+              await runPolicyAuthorize(combinedSignal);
+              assertToolUsable(combinedSignal);
+            }
+            if (inspection) {
+              try {
+                await awaitWithAbort(
+                  Promise.resolve(inspection.verifyBinding(combinedSignal)),
+                  combinedSignal
+                );
+              } catch (error) {
+                governFailure(error);
+              }
+              assertToolUsable(combinedSignal);
+            }
           }
 
-          // 4. Execute underlying tool with untouched original validated params.
+          // 5. Execute underlying tool with untouched original validated params.
           syncRegisteredSecrets();
           recordSensitiveValues(toolName, params);
           const execPromise = (async () => {
             try {
-              const rawResult = await originalTool.execute(
-                toolCallId,
-                params,
-                combinedSignal,
-                onUpdate,
-                ctx
-              );
+              const rawResult =
+                entry.approvalInspector?.executeBound && inspection
+                  ? await entry.approvalInspector.executeBound(
+                      toolCallId,
+                      params,
+                      combinedSignal,
+                      onUpdate,
+                      ctx,
+                      inspection.targetKey
+                    )
+                  : await originalTool.execute(toolCallId, params, combinedSignal, onUpdate, ctx);
               syncRegisteredSecrets();
               const scrubbedResult =
                 knownSensitiveValues.size > 0
                   ? scrubToolResultSecrets(rawResult, knownSensitiveValues).result
                   : rawResult;
               return limitToolResultOutput(scrubbedResult, toolOutputLimits.effectiveMaxBytes)
-                .result;
+                .result as Awaited<ReturnType<HostToolDefinition['execute']>>;
             } catch (error) {
-              if (disposed) {
-                throw createSafeDenialError(toolName, 'SESSION_DISPOSED');
-              }
-              if (combinedSignal.aborted) {
-                throw createSafeDenialError(toolName, 'EXECUTION_ABORTED');
-              }
-              syncRegisteredSecrets();
-              const scrubValues =
-                scrubValuesByCallId.get(toolCallId) ??
-                extractScrubValues(toolName, params, redactorConfig);
-              // Scrub known sensitive/redacted argument values FIRST so truncation can never
-              // split a secret across the cut boundary and leak an unscrubbed fragment.
-              const boundedMessage = governToolErrorText(toolName, formatSafeError(error), {
-                scrubValues,
-                knownSensitiveValues,
-                maxBytes: toolOutputLimits.effectiveMaxBytes,
-              });
-              throw new Error(boundedMessage);
+              return governFailure(error);
             }
           })();
 
@@ -728,6 +903,7 @@ export async function createExecutionHostSession(
         if (!hiddenTools.has(toolName)) {
           hiddenTools.add(toolName);
           syncEngineActiveTools();
+          notifyToolWaiters(toolName);
         }
         return true;
       },
@@ -742,6 +918,7 @@ export async function createExecutionHostSession(
         revokedTools.add(toolName);
         hiddenTools.delete(toolName);
         engineSession.deactivateTool(toolName);
+        notifyToolWaiters(toolName);
         return true;
       },
       revokeAllTools(): void {
@@ -751,6 +928,7 @@ export async function createExecutionHostSession(
         grantedTools.clear();
         hiddenTools.clear();
         engineSession.deactivateAllTools();
+        notifyAllToolWaiters();
       },
       prompt(input: string, promptOptions?: EnginePromptOptions): Promise<EngineRunResult> {
         return executeHostRun({ kind: 'user', input }, promptOptions);

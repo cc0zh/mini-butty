@@ -178,3 +178,8 @@ scope.revokeFile(fileA);
   - 词法命中候选后先执行 `lstat` + `realpath` 校验规范化目标仍在授权文件或授权目录子树内（拦截指向范围外的符号链接与 Windows junction），再经 `open` + `fstat` 校验非常规文件（`[NOT_REGULAR_FILE]`）与体积上限（默认 `1 MiB`，`[FILE_TOO_LARGE]`），分块读取时检测 NUL 字节与无效 UTF-8（`[UNSUPPORTED_BINARY_FILE]`），并在入口、异步 `policy.authorize` 返回后、打开前及读取返回前多次复检最新 `scope` 授权与 `AbortSignal`。
   - 错误消息与 `details` 均不回显无关宿主路径或文件内容，并受 Execution Host `toolOutput.maxBytes`（默认 32 KiB）与参数脱敏约束。
 - **独立观察与未保证边界**：拒绝时未授权文件内容读取量为零（可在独立脚本或测试中通过包裹/spy `node:fs/promises` 的 `open` 为 0 次调用，以及检验 `tool_call_end`/`getMessages()`/网关请求无未授权哨兵文本与宿主路径独立验证）。本能力为**应用层受控工具边界，不宣称 OS 沙箱**：在无 `O_NOFOLLOW`/目录句柄钉扎（如 Windows）的平台上，不保证防御 `realpath()` 与 `open()` 之间的并发文件系统 TOCTOU 路径替换竞争，也不承诺撤回已向模型提供的内容或已发生的操作。
+
+### 10. 通用审批门控与目标绑定检查器（M3.2）
+
+- `CreateExecutionHostSessionOptions.approval` 提供可选、默认关闭的 Host 执行前审批门控（位于 `policy.authorize` 之后、`originalTool.execute` 之前）；未配置时保持原有行为，普通异步 `policy.authorize` 不会误触发人工审批。
+- 通过 `HostToolApprovalInspector`（`HostToolRegistration.approvalInspector` 或 `createReadTextFileTool` 内置注册）实现与核心调度解耦的目标预检、可信范围枚举（单个授权文件或已授权目录）、范围撤权通知、执行前绑定复核（`verifyBinding` / `executeBound`，拦截等待期目标漂移）以及工具撤销/隐藏时的立即等待中止信号。

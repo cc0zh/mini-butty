@@ -7,6 +7,7 @@ import {
   readSanitizedPersistedMessages,
   readSanitizedPersistedVisibleMessages,
 } from '@mini-butty/engine';
+import { normalizeRuntimeApprovalConfig, SerializedApprovalRuleStore } from './approvals.js';
 import { RuntimeError } from './errors.js';
 import { buildSessionInterruptedPayload, RuntimeEventDispatcher } from './events.js';
 import { resolveGoalAutoContinuationConfig } from './goalAutoContinuation.js';
@@ -30,6 +31,7 @@ import {
   createHostForRuntime,
   type GoalToolAuthorizationGuard,
   normalizeGoalTools,
+  type RuntimeApprovalGateSink,
   RuntimeSessionImpl,
 } from './sessionInstance.js';
 import {
@@ -86,9 +88,11 @@ export async function createSessionRuntime(
 
   let indexStore: SerializedIndexStore;
   let goalStore: SerializedGoalStore;
+  let approvalStore: SerializedApprovalRuleStore;
   try {
     indexStore = new SerializedIndexStore(dataDir);
     goalStore = new SerializedGoalStore(dataDir, () => indexStore.getSnapshot());
+    approvalStore = new SerializedApprovalRuleStore(dataDir, () => indexStore.getSnapshot());
   } catch (error) {
     lock.release();
     throw error;
@@ -322,6 +326,9 @@ export async function createSessionRuntime(
         createOptions.goalAutoContinuation,
         enabledDeclarationTools
       );
+      const approvalConfig = normalizeRuntimeApprovalConfig(createOptions.approval);
+      const approvalGate: RuntimeApprovalGateSink | undefined =
+        approvalConfig !== undefined ? {} : undefined;
       const goalTools = new Set<string>([...userGoalTools, ...enabledDeclarationTools]);
       const goalToolGuard: GoalToolAuthorizationGuard = {};
       const goalDeclarationSink: GoalDeclarationSink = {};
@@ -366,6 +373,7 @@ export async function createSessionRuntime(
           goalToolGuard,
           enabledDeclarationTools,
           goalDeclarationSink,
+          ...(approvalGate !== undefined ? { approvalGate } : {}),
         });
 
         const plannedSessionFile = hostSession.persistenceInfo.sessionFile;
@@ -429,6 +437,13 @@ export async function createSessionRuntime(
           enabledDeclarationTools,
           goalDeclarationSink,
           autoContinuationConfig,
+          ...(approvalConfig !== undefined && approvalGate !== undefined
+            ? {
+                approvalConfig,
+                approvalRuleStore: approvalStore,
+                approvalGate,
+              }
+            : {}),
           getActiveGoal: () => goalStore.getActiveGoalForSession(sessionId),
           getGoalById: (goalId) => goalStore.getGoalForSession(sessionId, goalId),
           settleGoal: goalController.settleGoal,
@@ -475,6 +490,9 @@ export async function createSessionRuntime(
         openOptions.goalAutoContinuation,
         enabledDeclarationTools
       );
+      const approvalConfig = normalizeRuntimeApprovalConfig(openOptions.approval);
+      const approvalGate: RuntimeApprovalGateSink | undefined =
+        approvalConfig !== undefined ? {} : undefined;
       const goalTools = new Set<string>([...userGoalTools, ...enabledDeclarationTools]);
       const goalToolGuard: GoalToolAuthorizationGuard = {};
       const goalDeclarationSink: GoalDeclarationSink = {};
@@ -534,6 +552,7 @@ export async function createSessionRuntime(
           goalToolGuard,
           enabledDeclarationTools,
           goalDeclarationSink,
+          ...(approvalGate !== undefined ? { approvalGate } : {}),
         });
 
         const activeSessionFile = hostSession.persistenceInfo.sessionFile;
@@ -578,6 +597,13 @@ export async function createSessionRuntime(
           enabledDeclarationTools,
           goalDeclarationSink,
           autoContinuationConfig,
+          ...(approvalConfig !== undefined && approvalGate !== undefined
+            ? {
+                approvalConfig,
+                approvalRuleStore: approvalStore,
+                approvalGate,
+              }
+            : {}),
           getActiveGoal: () => goalStore.getActiveGoalForSession(sessionId),
           getGoalById: (goalId) => goalStore.getGoalForSession(sessionId, goalId),
           settleGoal: goalController.settleGoal,
@@ -817,6 +843,16 @@ export async function createSessionRuntime(
     resumeGoal: goalController.resumeGoal,
     cancelGoal: goalController.cancelGoal,
 
+    async listApprovalRules(filter) {
+      assertOpen();
+      return approvalStore.listRules(filter);
+    },
+
+    async revokeApprovalRule(revokeOptions) {
+      assertOpen();
+      return approvalStore.revokeRule(revokeOptions);
+    },
+
     async unloadSession(identity: RuntimeSessionLookup): Promise<boolean> {
       assertOpen();
       const projectId = validateIdentifier('projectId', identity.projectId);
@@ -871,6 +907,8 @@ export async function createSessionRuntime(
         await indexStore.flush();
         await goalStore.flush();
         goalStore.close();
+        await approvalStore.flush();
+        approvalStore.close();
         eventDispatcher.close();
         lock.release();
         return drained;

@@ -25,8 +25,89 @@ export type ToolPolicyDenyCode =
   | 'TOOL_HIDDEN'
   | 'POLICY_DENIED'
   | 'POLICY_ERROR'
+  | 'APPROVAL_DENIED'
+  | 'APPROVAL_CANCELLED'
+  | 'APPROVAL_TIMED_OUT'
+  | 'TARGET_BINDING_CHANGED'
   | 'SESSION_DISPOSED'
   | 'EXECUTION_ABORTED';
+
+export type HostApprovalScopeKind = 'file' | 'directory' | 'resource';
+
+export interface HostApprovalScopeOption {
+  readonly scopeId: string;
+  readonly kind: HostApprovalScopeKind;
+  /** Trusted canonical resource identity key used for matching (never raw relative path). */
+  readonly resourceKey: string;
+  /** Safe bounded display target shown to the user before approval. */
+  readonly displayTarget: string;
+}
+
+export interface HostToolTargetInspection {
+  /** Trusted canonical target key for exact target binding and rule matching. */
+  readonly targetKey: string;
+  /** Safe target category (e.g. `'file'`, `'resource'`). */
+  readonly targetKind: string;
+  /** Safe bounded display target shown to the user before approval. */
+  readonly displayTarget: string;
+  /** Safe trusted action label. */
+  readonly action?: string;
+  /** Safe default impact hint when provided by the tool inspector. */
+  readonly impact?: string;
+  /** Concrete scopes eligible for `allow_always` (empty when no stable scope exists). */
+  readonly allowAlwaysScopes: readonly HostApprovalScopeOption[];
+  /** Verifies that an offered `allow_always` scope is still authorized right before saving. */
+  readonly isScopeCurrentlyValid?: (scope: HostApprovalScopeOption) => boolean;
+  /** Re-verifies target resolution and resource authorization (throws on mismatch or revocation). */
+  readonly verifyBinding: (signal: AbortSignal) => Promise<void> | void;
+  /** Subscribes to resource-scope invalidations while awaiting approval. */
+  readonly subscribeInvalidation?: (listener: () => void) => () => void;
+}
+
+export interface HostToolApprovalInspector {
+  inspect(
+    params: unknown,
+    signal: AbortSignal
+  ): Promise<HostToolTargetInspection> | HostToolTargetInspection;
+  /** Optional bound execution verifying `expectedTargetKey` matches inside `execute()`. */
+  executeBound?: (
+    toolCallId: string,
+    params: unknown,
+    signal: AbortSignal | undefined,
+    onUpdate: unknown,
+    ctx: unknown,
+    expectedTargetKey: string
+  ) => ReturnType<HostToolDefinition['execute']>;
+}
+
+export interface HostToolApprovalRequest {
+  readonly sessionId: string;
+  readonly runId: string;
+  readonly toolCallId: string;
+  readonly toolName: string;
+  /** Redacted, bounded safe argument preview produced by Host redaction. */
+  readonly safeArgsPreview: unknown;
+  /** Scrubs registered and extracted secret values from any display string. */
+  readonly scrubText: (text: string) => string;
+  /** Trusted target inspection when the tool supports target binding and scoping. */
+  readonly inspection?: HostToolTargetInspection;
+  /** Combined abort signal (aborts on run abort, dispose, tool revocation, or tool hiding). */
+  readonly signal: AbortSignal;
+  /** Returns the Host denial code corresponding to why `signal` aborted. */
+  readonly getSignalDenialCode: () => ToolPolicyDenyCode;
+}
+
+export interface HostToolApprovalResult {
+  readonly approved: boolean;
+  /** `true` when the handler paused asynchronously for human decision (triggers post-wait policy re-check). */
+  readonly waited?: boolean;
+  /** Safe machine-readable denial/cancellation code when `approved !== true`. */
+  readonly code?: string;
+}
+
+export type HostToolApprovalHandler = (
+  request: HostToolApprovalRequest
+) => HostToolApprovalResult | Promise<HostToolApprovalResult>;
 
 export interface ToolPolicyDecision {
   /** Must be strictly `true` to allow execution; any other value denies (fail-closed). */
@@ -74,6 +155,10 @@ export interface HostToolRegistration {
    * Sensitive parameter markers and built-in sensitive key patterns always take precedence.
    */
   readonly observableArgs?: readonly string[];
+  /**
+   * Optional trusted approval target inspector for tools with scoped resources.
+   */
+  readonly approvalInspector?: HostToolApprovalInspector;
   /**
    * Optional host-session-owned cleanup callback.
    * Once passed to `createExecutionHostSession`, the host guarantees invoking it at most once
@@ -164,6 +249,8 @@ export interface CreateExecutionHostSessionOptions {
   readonly tools?: readonly HostToolInput[];
   /** Per-instance tool grant and execution-time authorization policy (default-deny). */
   readonly policy?: HostToolPolicy;
+  /** Optional trusted approval gate invoked after `policy.authorize` when configured. */
+  readonly approval?: HostToolApprovalHandler;
   /** Outward tool-argument and error redaction settings (default: fail-closed `'redact-all'`). */
   readonly redaction?: HostRedactionOptions;
   /** Single-result UTF-8 byte limit for Host custom tool text outputs (default: 32 KiB, small-window aware). */

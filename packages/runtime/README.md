@@ -174,3 +174,63 @@
 - **终止优先级与用户优先隔离**：
   - 已有安全、目标与用户决定严格优先于 `no_progress`：依次优先判定 `disabled` → `runtime_closed` → `session_unloaded` → `not_prompt_run` → `not_executed` → `run_aborted`（含 `userAborted`）→ `max_tool_calls_per_run` → `session_interrupted` → `run_not_settled` → `run_not_completed` → `goal_not_bound` → `goal_completed`/`goal_blocked`/`goal_waiting` → `declaration_rejected` → `declaration_denied` → `goal_changed`/`goal_paused`/`goal_cancelled` → `declaration_channel_unavailable` → `user_input_pending` → `no_progress` → `max_consecutive_runs`。因此用户排入新消息、目标版本并发变更、主动 `abort()` 或已触发声明结算时绝不会误暂停新目标或旧目标。
   - 任何已受理的新有效用户输入开启全新链（清除/隔离旧链计数与待发纠偏提示）；去重重试、冲突投递、被拒收调用或排队后撤回均不会凭空开链或污染当前链；`abort()`、`compact()`、`unload()` + `openSession()` 或 `pauseGoal`→`resumeGoal` 均不会复活旧链。
+
+17. **M3.2 工具权限审批与可撤销会话级始终允许（`src/approvals.ts`）**
+
+- **默认兼容与分层复用**：未显式传入 `approval` 配置时保持旧行为；普通异步 `policy.authorize` 不会触发 `approval_requested`；`tool_started` 仅表示进入工具门控，不代表工具实际已执行。`ExecutionHostSession` 在 `policy.authorize` 之后、真实 `execute` 之前运行可选通用审批门控，并通过 `HostToolApprovalInspector`（如 `read_text_file` / `ReadResourceScope` 内置绑定，核心调度不硬编码读工具业务）在审批前完成可信目标解析与基础资源权限检查，未授权路径、隐藏/未授予工具、策略拒绝均在进入审批前直接失败关闭，绝不通过审批放宽基础权限。
+- **最小公开用法**：
+
+```ts
+const scope = createReadResourceScope({ directories: [docsDir] });
+const session = await runtime.createSession({
+  project: { projectId: 'proj-1', workspace: '/virtual/proj-1' },
+  magpie,
+  tools: [createReadTextFileTool({ scope })],
+  policy: { allowedTools: [READ_TEXT_FILE_TOOL_NAME] },
+  approval: {
+    defaultTimeoutMs: 60_000,
+    tools: {
+      [READ_TEXT_FILE_TOOL_NAME]: {
+        mode: 'prompt',
+        allowAlways: true,
+        impact: 'Read UTF-8 text from an authorized target file',
+      },
+    },
+  },
+});
+
+const unsub = runtime.subscribe({}, (event) => {
+  if (event.type === 'approval_requested') {
+    const dirOpt = event.allowAlwaysOptions.find((o) => o.kind === 'directory');
+    void session.resolveApproval({
+      approvalId: event.approvalId,
+      decision: 'allow_always', // 或 'allow_once' / 'deny' / 'cancel'
+      ...(dirOpt ? { scopeId: dirOpt.scopeId } : {}),
+    });
+  }
+});
+
+// 列出与撤销持久化的会话级始终允许规则（跨重启生效，加载/未加载会话均可调用）
+const rules = await runtime.listApprovalRules({
+  projectId: 'proj-1',
+  sessionId: session.sessionId,
+});
+if (rules[0]) {
+  await runtime.revokeApprovalRule({
+    projectId: 'proj-1',
+    sessionId: session.sessionId,
+    ruleId: rules[0].ruleId,
+  });
+}
+```
+
+- **待决态与四类决定语义**：
+  - 每个 `RuntimeSession` 实例仅在内存持有唯一待决审批集合（`session.getPendingApprovals()` 与 `session.resolveApproval()`），复用 `runtime.subscribe` 默认状态通道派发 `approval_requested` / `approval_resolved`，并保持既有 `RuntimeSessionPhase` 兼容。
+  - 每次审批分配唯一 `approvalId`（禁止仅按 `runId` 匹配）；并行工具调用各自独立；重复、迟到、错会话的决定不产生额外执行或有效规则。展示信息经 Host 脱敏并做码点有界截断，绝不泄露后台凭据、原始参数、文件正文或无关路径。
+  - `allow_once` 仅本次有效；`deny` 拒绝本次操作；`cancel` 仅取消本次请示而不中止整轮或清空队列；超时按 `defaultTimeoutMs` / `timeoutMs` 安全结束。在等待期间撤销工具（`revokeTool`/`revokeAllTools`）、隐藏工具（`setToolVisibility(..., false)`）、有效资源权限消失（如 `scope.revokeFile`/`revokeDirectory`；文件与目录叠加授权且目标仍有效时不误杀）、`abort()` 或 `unload()`/`close()` 会立即结束对应待决项并清理订阅与定时器。
+  - 批准后、实际执行前仍复核会话有效、工具授予/可见性、动态 `policy.authorize` 与目标绑定（如等待期间解析目标变更则以 `TARGET_BINDING_CHANGED` 拒绝并零读取）；在启用 `goalAutoContinuation` 时，单轮内发生审批拒绝/取消/超时将停止自动续跑（`reason: 'approval_rejected'`），避免误触发。
+- **`allow_always` 范围、重启与失效限制**：
+  - 仅当配置明确允许记忆、非 `always_confirm` / `highRisk`、且可信检查器能安全界定范围时才提供 `allow_always`；禁止记忆的场景伪造 `allow_always` 或伪造 `scopeId` 均直接抛错拒绝（`APPROVAL_DECISION_FORBIDDEN` / `APPROVAL_SCOPE_INVALID`）。
+  - 可选范围事先在 `allowAlwaysOptions` 明确列出（如精确单个文件或明确选定的已授权目录，绝不从单文件默认扩到父目录，不按工具名单独匹配）；匹配严格依据可信规范化身份，不跨会话、项目、workspace、操作或同名不同目录目标。
+  - 持久规则保存在 `<dataDir>/approvals.json`（沿用串行原子写入，不写原始参数、正文或凭据；不存待决项）。重开或跨进程重启后记住的仅是免重复请示，每次仍照常校验 Host 策略与当前 `ReadResourceScope` / Workspace 权限；文件损坏或写失败（`APPROVAL_STORE_CORRUPT` / `WRITE_FAILED`）均失败关闭，绝不悄悄放行或虚报保存/撤销成功；在途撤回/中止竞态不会在磁盘留下失效新规则。
+  - **已知限制**：不提供 RBAC、跨用户策略、UI、Gateway、秘书编排、独立 Trace、M3.3 工具或 F2 修复；在途已开始执行的工具副作用不承诺回滚。

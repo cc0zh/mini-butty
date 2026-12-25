@@ -331,6 +331,7 @@ export interface PostRunAutoContinuationInput {
   readonly goalSettlement: RuntimeGoalSettlement | undefined;
   readonly declarationToolDeniedInRun: boolean;
   readonly declarationChannelAvailable: boolean;
+  readonly approvalRejectedInRun?: boolean;
   readonly userQueueLength: number;
   readonly noProgressReached?: boolean;
 }
@@ -412,6 +413,10 @@ export function evaluatePostRunAutoContinuation(
 
   if (input.declarationToolDeniedInRun) {
     return { shouldContinue: false, reason: 'declaration_denied' };
+  }
+
+  if (input.approvalRejectedInRun === true) {
+    return { shouldContinue: false, reason: 'approval_rejected' };
   }
 
   const latest = input.latestGoal;
