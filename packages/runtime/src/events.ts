@@ -306,28 +306,56 @@ export function buildRunFinishedPayload(params: {
   };
 }
 
-export function buildRunSettledPayload(params: {
-  readonly projectId: string;
-  readonly sessionId: string;
-  readonly kind: 'prompt' | 'compact';
-  readonly runId: string;
-  readonly deliveryId?: string;
-  readonly outcome: EngineRunOutcome | 'unknown';
-  readonly settled: boolean;
-  readonly sessionStatus: PersistedSessionStatus;
-  readonly interrupted: boolean;
-  readonly compacted?: boolean;
-  readonly errorCode?: RuntimeErrorCode;
-}): RuntimeEventPayload {
+export type BuildRunSettledPayloadParams =
+  | {
+      readonly projectId: string;
+      readonly sessionId: string;
+      readonly kind: 'prompt';
+      readonly runId: string;
+      readonly deliveryId?: string;
+      readonly executed: boolean;
+      readonly outcome: EngineRunOutcome | 'unknown';
+      readonly settled: boolean;
+      readonly sessionStatus: PersistedSessionStatus;
+      readonly interrupted: boolean;
+      readonly errorCode?: RuntimeErrorCode;
+    }
+  | {
+      readonly projectId: string;
+      readonly sessionId: string;
+      readonly kind: 'compact';
+      readonly runId: string;
+      readonly outcome: EngineRunOutcome | 'unknown';
+      readonly settled: boolean;
+      readonly sessionStatus: PersistedSessionStatus;
+      readonly interrupted: boolean;
+      readonly compacted?: boolean;
+      readonly errorCode?: RuntimeErrorCode;
+    };
+
+export function buildRunSettledPayload(params: BuildRunSettledPayloadParams): RuntimeEventPayload {
+  if (params.kind === 'prompt') {
+    return {
+      type: 'run_settled',
+      projectId: params.projectId,
+      sessionId: params.sessionId,
+      kind: 'prompt',
+      runId: params.runId,
+      ...(params.deliveryId !== undefined ? { deliveryId: params.deliveryId } : {}),
+      executed: params.executed,
+      outcome: params.outcome,
+      settled: params.settled,
+      sessionStatus: params.sessionStatus,
+      interrupted: params.interrupted,
+      ...(params.errorCode !== undefined ? { errorCode: params.errorCode } : {}),
+    };
+  }
   return {
     type: 'run_settled',
     projectId: params.projectId,
     sessionId: params.sessionId,
-    kind: params.kind,
+    kind: 'compact',
     runId: params.runId,
-    ...(params.kind === 'prompt' && params.deliveryId !== undefined
-      ? { deliveryId: params.deliveryId }
-      : {}),
     outcome: params.outcome,
     settled: params.settled,
     sessionStatus: params.sessionStatus,

@@ -499,6 +499,12 @@ export type RuntimeEvent =
       readonly runId: string;
       /** Present only for message execution (`kind === 'prompt'`); omitted for manual compaction. */
       readonly deliveryId?: string;
+      /**
+       * Single-source execution flag shared with `RuntimeSendResult.executed` (present only for
+       * message execution `kind === 'prompt'`; omitted for manual compaction).
+       * `true` only when execution actually entered Host; `false` when settled before Host.
+       */
+      readonly executed?: boolean;
       readonly outcome: EngineRunOutcome | 'unknown';
       readonly settled: boolean;
       readonly sessionStatus: PersistedSessionStatus;

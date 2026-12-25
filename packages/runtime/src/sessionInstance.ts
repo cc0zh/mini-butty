@@ -27,7 +27,7 @@ import {
   requireDeliveryId,
   snapshotTransientContext,
 } from './delivery.js';
-import { RuntimeError } from './errors.js';
+import { RuntimeError, type RuntimeErrorCode } from './errors.js';
 import {
   buildDeliveryTerminalPayload,
   buildRunFinishedPayload,
@@ -42,6 +42,7 @@ import {
   type ActiveRunHandle,
   createDeferredSignal,
   extractActiveRunInfo,
+  hasEnteredHostExecution,
   makeCancelledSendResult,
   type QueuedSendItem,
   type ResolvedQueueConfig,
@@ -366,6 +367,51 @@ export class RuntimeSessionImpl implements RuntimeSession {
     );
   }
 
+  #emitRunSettled(
+    active: ActiveRunHandle,
+    fields: {
+      readonly outcome: EngineRunOutcome | 'unknown';
+      readonly settled: boolean;
+      readonly sessionStatus: PersistedSessionStatus;
+      readonly interrupted: boolean;
+      readonly compacted?: boolean;
+      readonly errorCode?: RuntimeErrorCode;
+    }
+  ): void {
+    if (active.kind === 'prompt') {
+      this.#emit(
+        buildRunSettledPayload({
+          projectId: this.projectId,
+          sessionId: this.sessionId,
+          kind: 'prompt',
+          runId: active.runId,
+          ...(active.deliveryId !== undefined ? { deliveryId: active.deliveryId } : {}),
+          executed: hasEnteredHostExecution(active.executionStage),
+          outcome: fields.outcome,
+          settled: fields.settled,
+          sessionStatus: fields.sessionStatus,
+          interrupted: fields.interrupted,
+          ...(fields.errorCode !== undefined ? { errorCode: fields.errorCode } : {}),
+        })
+      );
+      return;
+    }
+    this.#emit(
+      buildRunSettledPayload({
+        projectId: this.projectId,
+        sessionId: this.sessionId,
+        kind: 'compact',
+        runId: active.runId,
+        outcome: fields.outcome,
+        settled: fields.settled,
+        sessionStatus: fields.sessionStatus,
+        interrupted: fields.interrupted,
+        ...(fields.compacted !== undefined ? { compacted: fields.compacted } : {}),
+        ...(fields.errorCode !== undefined ? { errorCode: fields.errorCode } : {}),
+      })
+    );
+  }
+
   #settleCancelledQueueItem(item: QueuedSendItem, reason: QueueCancellationReason): void {
     item.cancelled = true;
     item.cleanupAbortListener();
@@ -450,8 +496,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
       startedAt: new Date().toISOString(),
       hostInstance: this.#hostSession,
       abortController,
-      runStarted: false,
-      hostFinished: createDeferredSignal<void>(),
+      executionStage: 'pre_host',
       done: createDeferredSignal<void>(),
     };
     return {
@@ -468,7 +513,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
       phase !== 'unloading' &&
       phase !== 'unloaded' &&
       this.#hostSession === active.hostInstance &&
-      !active.hostFinished.isSettled()
+      active.executionStage === 'in_host'
     );
   }
 
@@ -532,11 +577,11 @@ export class RuntimeSessionImpl implements RuntimeSession {
     const compactFallbackFlag = active.kind === 'compact' ? { compacted: false } : {};
 
     const settlePreHostCancelled = async (reason: QueueCancellationReason): Promise<TResult> => {
-      active.hostFinished.resolve();
       if (this.#phase() === 'unloaded' || this.#eventsClosed) {
         return onPreExecCancelled(reason);
       }
-      if (active.runStarted) {
+      const hadEmittedRunStarted = active.executionStage === 'run_started';
+      if (hadEmittedRunStarted) {
         this.#emit(
           buildRunFinishedPayload({
             ...baseRun,
@@ -559,18 +604,15 @@ export class RuntimeSessionImpl implements RuntimeSession {
         this.#record = buildInterruptedSessionRecord(this.#record, transcriptCreated, info);
         const errorCode = sanitizeRuntimeErrorCode(revertError) ?? 'WRITE_FAILED';
         onDeliverySettled?.({ kind: 'rejected', error: revertError });
-        if (active.runStarted) {
-          this.#emit(
-            buildRunSettledPayload({
-              ...baseRun,
-              outcome: 'failed',
-              settled: false,
-              sessionStatus: 'interrupted',
-              interrupted: true,
-              ...compactFallbackFlag,
-              errorCode,
-            })
-          );
+        if (hadEmittedRunStarted) {
+          this.#emitRunSettled(active, {
+            outcome: 'failed',
+            settled: false,
+            sessionStatus: 'interrupted',
+            interrupted: true,
+            ...compactFallbackFlag,
+            errorCode,
+          });
         } else if (deliveryId !== undefined) {
           this.#emit(
             buildDeliveryTerminalPayload({
@@ -589,17 +631,14 @@ export class RuntimeSessionImpl implements RuntimeSession {
 
       const cancelledResult = onPreExecCancelled(reason);
       onDeliverySettled?.({ kind: 'resolved', status: 'aborted', result: cancelledResult });
-      if (active.runStarted) {
-        this.#emit(
-          buildRunSettledPayload({
-            ...baseRun,
-            outcome: 'aborted',
-            settled: true,
-            sessionStatus: 'idle',
-            interrupted: false,
-            ...compactFallbackFlag,
-          })
-        );
+      if (hadEmittedRunStarted) {
+        this.#emitRunSettled(active, {
+          outcome: 'aborted',
+          settled: true,
+          sessionStatus: 'idle',
+          interrupted: false,
+          ...compactFallbackFlag,
+        });
       } else if (deliveryId !== undefined) {
         this.#emit(
           buildDeliveryTerminalPayload({
@@ -628,7 +667,6 @@ export class RuntimeSessionImpl implements RuntimeSession {
           updatedAt: new Date().toISOString(),
         }));
       } catch (preExecWriteError) {
-        active.hostFinished.resolve();
         const phase = this.#phase();
         if (phase === 'running' || phase === 'aborting') {
           this.#state = { phase: 'idle' };
@@ -662,7 +700,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
 
       // 3. Emit run_started, then re-verify ownership & cancellation BEFORE entering Host so a
       // synchronous unload/close/abort inside the run_started callback never invokes a disposed Host.
-      active.runStarted = true;
+      active.executionStage = 'run_started';
       this.#emit(buildRunStartedPayload(baseRun));
 
       const postStartCancel = this.#getPreHostCancellationReason({
@@ -674,7 +712,8 @@ export class RuntimeSessionImpl implements RuntimeSession {
         return await settlePreHostCancelled(postStartCancel);
       }
 
-      // 4. Execute on Host and resolve `hostFinished` immediately when Host settles/throws.
+      // 4. Execute on Host and transition executionStage immediately when Host settles/throws.
+      active.executionStage = 'in_host';
       let result: TResult | undefined;
       let hostError: unknown;
       let hasHostError = false;
@@ -684,7 +723,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
         hasHostError = true;
         hostError = err;
       } finally {
-        active.hostFinished.resolve();
+        active.executionStage = 'host_finished';
       }
 
       // If unload() timed out past disposeGracePeriodMs, do not touch disk, state, or emit late events.
@@ -730,33 +769,27 @@ export class RuntimeSessionImpl implements RuntimeSession {
             this.#state = { phase: 'idle' };
           }
           onDeliverySettled?.({ kind: 'resolved', status: result.outcome, result });
-          this.#emit(
-            buildRunSettledPayload({
-              ...baseRun,
-              outcome: result.outcome,
-              settled: true,
-              sessionStatus: 'idle',
-              interrupted: false,
-              ...compactedField,
-            })
-          );
+          this.#emitRunSettled(active, {
+            outcome: result.outcome,
+            settled: true,
+            sessionStatus: 'idle',
+            interrupted: false,
+            ...compactedField,
+          });
           return result;
         } catch (settlementWriteError) {
           // Post-execution settlement failed while disk remains in_flight -> force blocking interrupted state.
           const info = this.#enterInterruptedInMemory(active.runId, 'unknown_state');
           this.#record = buildInterruptedSessionRecord(this.#record, transcriptCreated, info);
           onDeliverySettled?.({ kind: 'rejected', error: settlementWriteError });
-          this.#emit(
-            buildRunSettledPayload({
-              ...baseRun,
-              outcome: 'failed',
-              settled: false,
-              sessionStatus: 'interrupted',
-              interrupted: true,
-              ...compactedField,
-              errorCode: sanitizeRuntimeErrorCode(settlementWriteError) ?? 'WRITE_FAILED',
-            })
-          );
+          this.#emitRunSettled(active, {
+            outcome: 'failed',
+            settled: false,
+            sessionStatus: 'interrupted',
+            interrupted: true,
+            ...compactedField,
+            errorCode: sanitizeRuntimeErrorCode(settlementWriteError) ?? 'WRITE_FAILED',
+          });
           this.#emitSessionInterrupted('unknown_state', active.runId, deliveryId);
           throw settlementWriteError;
         }
@@ -774,17 +807,14 @@ export class RuntimeSessionImpl implements RuntimeSession {
       } else if (result) {
         onDeliverySettled?.({ kind: 'resolved', status: result.outcome, result });
       }
-      this.#emit(
-        buildRunSettledPayload({
-          ...baseRun,
-          outcome: 'failed',
-          settled: false,
-          sessionStatus: 'interrupted',
-          interrupted: true,
-          ...compactedField,
-          ...(hostErrorCode !== undefined ? { errorCode: hostErrorCode } : {}),
-        })
-      );
+      this.#emitRunSettled(active, {
+        outcome: 'failed',
+        settled: false,
+        sessionStatus: 'interrupted',
+        interrupted: true,
+        ...compactedField,
+        ...(hostErrorCode !== undefined ? { errorCode: hostErrorCode } : {}),
+      });
       this.#emitSessionInterrupted(interruptReason, active.runId, deliveryId);
 
       if (hasHostError) {
@@ -793,7 +823,9 @@ export class RuntimeSessionImpl implements RuntimeSession {
       return result as TResult;
     } finally {
       cleanupSignal();
-      active.hostFinished.resolve();
+      if (active.executionStage === 'in_host') {
+        active.executionStage = 'host_finished';
+      }
       active.done.resolve();
     }
   }
@@ -837,13 +869,20 @@ export class RuntimeSessionImpl implements RuntimeSession {
     cleanupSignal: () => void
   ): Promise<void> {
     let settleItem: (() => void) | undefined;
-    let preExecCancelledResult: RuntimeSendResult | undefined;
+    let preExecCancellationReason: QueueCancellationReason | undefined;
     const toSendResult = (runResult: EngineRunResult): RuntimeSendResult =>
-      preExecCancelledResult ?? {
-        ...runResult,
-        deliveryId: item.deliveryId,
-        executed: true,
-      };
+      hasEnteredHostExecution(active.executionStage)
+        ? {
+            ...runResult,
+            deliveryId: item.deliveryId,
+            executed: true,
+          }
+        : makeCancelledSendResult(
+            this.sessionId,
+            item.deliveryId,
+            active.runId,
+            preExecCancellationReason ?? 'session_aborted'
+          );
     const commitDeliverySettlement = (
       outcome:
         | {
@@ -895,12 +934,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
             },
           }),
         onPreExecCancelled: (reason) => {
-          preExecCancelledResult = makeCancelledSendResult(
-            this.sessionId,
-            item.deliveryId,
-            active.runId,
-            reason
-          );
+          preExecCancellationReason = reason;
           return {
             sessionId: this.sessionId,
             runId: active.runId,
@@ -918,18 +952,20 @@ export class RuntimeSessionImpl implements RuntimeSession {
             commitDeliverySettlement(outcome);
             return;
           }
+          const sendResult = toSendResult(outcome.result);
           commitDeliverySettlement({
             kind: 'resolved',
-            status: preExecCancelledResult ? 'aborted' : outcome.status,
-            result: toSendResult(outcome.result),
+            status: sendResult.executed ? outcome.status : 'aborted',
+            result: sendResult,
           });
         },
       });
 
+      const sendResult = toSendResult(runResult);
       commitDeliverySettlement({
         kind: 'resolved',
-        status: preExecCancelledResult ? 'aborted' : runResult.outcome,
-        result: toSendResult(runResult),
+        status: sendResult.executed ? runResult.outcome : 'aborted',
+        result: sendResult,
       });
     } catch (error) {
       commitDeliverySettlement({ kind: 'rejected', error });
@@ -1493,8 +1529,9 @@ export class RuntimeSessionImpl implements RuntimeSession {
         }
 
         if (activeBeforeUnload) {
-          if (activeBeforeUnload.hostFinished.isSettled()) {
-            // Host execution finished within grace period; wait for deterministic index settlement.
+          if (activeBeforeUnload.executionStage !== 'in_host') {
+            // Never entered Host (awaiting pre-exec index write or cancelled in run_started) or
+            // Host already finished within grace period; wait for deterministic settlement.
             await activeBeforeUnload.done.promise.catch(() => undefined);
           } else {
             // Non-cooperative tool hung past disposeGracePeriodMs: transition unloaded first so late
@@ -1512,37 +1549,16 @@ export class RuntimeSessionImpl implements RuntimeSession {
             ).catch(() => undefined);
             this.#record = buildInterruptedSessionRecord(this.#record, transcriptCreated, info);
 
-            const activeDeliveryId =
-              activeBeforeUnload.kind === 'prompt' ? activeBeforeUnload.deliveryId : undefined;
-            if (activeBeforeUnload.runStarted) {
-              this.#emit(
-                buildRunSettledPayload({
-                  projectId: this.projectId,
-                  sessionId: this.sessionId,
-                  kind: activeBeforeUnload.kind,
-                  runId: activeBeforeUnload.runId,
-                  ...(activeDeliveryId !== undefined ? { deliveryId: activeDeliveryId } : {}),
-                  outcome: 'unknown',
-                  settled: false,
-                  sessionStatus: 'interrupted',
-                  interrupted: true,
-                })
-              );
-            } else if (activeDeliveryId !== undefined) {
-              this.#emit(
-                buildDeliveryTerminalPayload({
-                  projectId: this.projectId,
-                  sessionId: this.sessionId,
-                  deliveryId: activeDeliveryId,
-                  runId: activeBeforeUnload.runId,
-                  reason: cancelReason,
-                })
-              );
-            }
+            this.#emitRunSettled(activeBeforeUnload, {
+              outcome: 'unknown',
+              settled: false,
+              sessionStatus: 'interrupted',
+              interrupted: true,
+            });
             this.#emitSessionInterrupted(
               'unsettled_run',
               activeBeforeUnload.runId,
-              activeDeliveryId
+              activeBeforeUnload.kind === 'prompt' ? activeBeforeUnload.deliveryId : undefined
             );
           }
         } else {

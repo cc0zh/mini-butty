@@ -109,6 +109,7 @@ describe('[Module Unit] Stage 3.2.2-C event subscription filter, redaction, and 
       kind: 'prompt',
       runId: 'r-2',
       deliveryId: 'd-2',
+      executed: true,
       outcome: 'completed',
       settled: true,
       sessionStatus: 'idle',

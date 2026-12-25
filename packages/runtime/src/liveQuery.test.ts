@@ -54,7 +54,7 @@ describe('[Module Unit] Stage 3.2.2-A live query projection, phases, and nullabi
       startedAt: '2026-12-25T01:00:00.000Z',
       hostInstance: fakeHost,
       abortController: new AbortController(),
-      hostFinished: createDeferredSignal<void>(),
+      executionStage: 'in_host' as const,
       done: createDeferredSignal<void>(),
     };
 

@@ -53,6 +53,12 @@ export function createDeferredSignal<T = void>(): DeferredSignal<T> {
   };
 }
 
+export type ActiveExecutionStage = 'pre_host' | 'run_started' | 'in_host' | 'host_finished';
+
+export function hasEnteredHostExecution(stage: ActiveExecutionStage): boolean {
+  return stage === 'in_host' || stage === 'host_finished';
+}
+
 export interface ActiveRunHandle {
   readonly runId: string;
   readonly deliveryId?: string;
@@ -60,10 +66,8 @@ export interface ActiveRunHandle {
   readonly startedAt: string;
   readonly hostInstance: ExecutionHostSession;
   readonly abortController: AbortController;
-  runStarted?: boolean;
-  /** Resolved as soon as host prompt/compact finishes (or pre-exec cancels), before index settlement write. */
-  readonly hostFinished: DeferredSignal<void>;
-  /** Resolved once both execution and index settlement complete. */
+  executionStage: ActiveExecutionStage;
+  /** Resolved once pre-host cancellation or host execution + index settlement complete. */
   readonly done: DeferredSignal<void>;
 }
 
