@@ -14,7 +14,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve, sep, win32 } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep, win32 } from 'node:path';
 import { isPathWithinDirectory, validateSessionDirPath } from '@mini-butty/engine';
 import { RuntimeError } from './errors.js';
 import type { PersistedSessionRecord, PersistedSessionStatus, RuntimeIndexFile } from './types.js';
@@ -84,7 +84,10 @@ export function validateRuntimeDataDir(rawDataDir: string): string {
   return resolved;
 }
 
-export function validateIdentifier(kind: 'projectId' | 'sessionId', raw: string): string {
+export function validateIdentifier(
+  kind: 'projectId' | 'sessionId' | 'goalId',
+  raw: string
+): string {
   if (
     typeof raw !== 'string' ||
     raw.includes('\0') ||
@@ -349,7 +352,7 @@ export function acquireDataDirLock(dataDir: string): DataDirLockHandle {
   };
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return false;
   }
@@ -502,11 +505,15 @@ function renameWithWindowsRetry(tempPath: string, targetPath: string): void {
   }
 }
 
-export function writeIndexAtomically(dataDir: string, index: RuntimeIndexFile): void {
-  const indexPath = join(dataDir, INDEX_FILENAME);
-  const parentDir = dirname(indexPath);
-  const tempPath = join(parentDir, `${INDEX_FILENAME}.tmp.${process.pid}.${randomUUID()}`);
-  const serialized = `${JSON.stringify(index, null, 2)}\n`;
+export function writeJsonAtomically(
+  targetPath: string,
+  payload: unknown,
+  label = 'runtime data'
+): void {
+  const parentDir = dirname(targetPath);
+  const fileName = basename(targetPath);
+  const tempPath = join(parentDir, `${fileName}.tmp.${process.pid}.${randomUUID()}`);
+  const serialized = `${JSON.stringify(payload, null, 2)}\n`;
 
   try {
     mkdirSync(parentDir, { recursive: true });
@@ -521,7 +528,7 @@ export function writeIndexAtomically(dataDir: string, index: RuntimeIndexFile): 
     } finally {
       closeSync(fd);
     }
-    renameWithWindowsRetry(tempPath, indexPath);
+    renameWithWindowsRetry(tempPath, targetPath);
   } catch (error) {
     try {
       if (existsSync(tempPath)) {
@@ -532,10 +539,14 @@ export function writeIndexAtomically(dataDir: string, index: RuntimeIndexFile): 
     }
     throw new RuntimeError(
       'WRITE_FAILED',
-      `Failed to atomically write runtime index "${indexPath}": ${error instanceof Error ? error.message : String(error)}`,
+      `Failed to atomically write ${label} "${targetPath}": ${error instanceof Error ? error.message : String(error)}`,
       { cause: error }
     );
   }
+}
+
+export function writeIndexAtomically(dataDir: string, index: RuntimeIndexFile): void {
+  writeJsonAtomically(join(dataDir, INDEX_FILENAME), index, 'runtime index');
 }
 
 export class SerializedIndexStore {

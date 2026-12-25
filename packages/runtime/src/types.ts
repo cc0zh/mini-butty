@@ -552,6 +552,58 @@ export type RuntimeEvent =
 export type RuntimeEventListener = (event: RuntimeEvent) => void;
 export type RuntimeUnsubscribe = () => void;
 
+export type SessionGoalStatus =
+  'active' | 'paused' | 'cancelled' | 'completed' | 'blocked' | 'waiting';
+
+export interface SessionGoal {
+  readonly goalId: string;
+  readonly sessionId: string;
+  readonly projectId: string;
+  readonly workspace: string;
+  readonly text: string;
+  readonly status: SessionGoalStatus;
+  readonly revision: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly pausedAt?: string;
+  readonly cancelledAt?: string;
+}
+
+export interface RuntimeGoalsFile {
+  readonly schemaVersion: 1;
+  readonly updatedAt: string;
+  readonly sessions: Record<string, readonly SessionGoal[]>;
+}
+
+export interface CreateSessionGoalOptions extends RuntimeSessionLookup {
+  readonly text: string;
+  readonly goalId?: string;
+}
+
+export interface GetSessionGoalOptions extends RuntimeSessionLookup {
+  readonly goalId?: string;
+  readonly includeTerminal?: boolean;
+}
+
+export interface ListSessionGoalsFilter {
+  readonly projectId?: string;
+  readonly sessionId?: string;
+  readonly workspace?: string;
+  readonly status?: SessionGoalStatus;
+  readonly includeTerminal?: boolean;
+}
+
+export interface UpdateSessionGoalOptions extends RuntimeSessionLookup {
+  readonly goalId: string;
+  readonly expectedRevision: number;
+  readonly text: string;
+}
+
+export interface TransitionSessionGoalOptions extends RuntimeSessionLookup {
+  readonly goalId: string;
+  readonly expectedRevision: number;
+}
+
 export interface SessionRuntime {
   readonly dataDir: string;
   readonly isClosed: boolean;
@@ -571,6 +623,13 @@ export interface SessionRuntime {
   ): Promise<readonly AgentMessage[]>;
   readSessionMessages(options: ReadSessionMessagesOptions): Promise<RuntimeSessionMessagesPage>;
   readSessionMessage(options: ReadSessionMessageOptions): Promise<RuntimeSessionMessageChunk>;
+  createGoal(options: CreateSessionGoalOptions): Promise<SessionGoal>;
+  getGoal(options: GetSessionGoalOptions): Promise<SessionGoal | undefined>;
+  listGoals(filter?: ListSessionGoalsFilter): Promise<readonly SessionGoal[]>;
+  updateGoal(options: UpdateSessionGoalOptions): Promise<SessionGoal>;
+  pauseGoal(options: TransitionSessionGoalOptions): Promise<SessionGoal>;
+  resumeGoal(options: TransitionSessionGoalOptions): Promise<SessionGoal>;
+  cancelGoal(options: TransitionSessionGoalOptions): Promise<SessionGoal>;
   unloadSession(identity: RuntimeSessionLookup): Promise<boolean>;
   close(): Promise<RuntimeCloseResult>;
 }

@@ -11,6 +11,7 @@ import { createSessionRuntime } from '../index.js';
 interface WorkerPayload {
   readonly mode:
     | 'normal-turn'
+    | 'goal-lifecycle'
     | 'crash-during-tool'
     | 'seed-then-crash-during-tool'
     | 'crash-mid-stream';
@@ -31,6 +32,11 @@ async function main(): Promise<void> {
   let turn = 0;
   const server = await startMockMagpieServer(async (ctx) => {
     turn += 1;
+    if (payload.mode === 'goal-lifecycle') {
+      await sendWireText(ctx, 'openai-completions', ['子进程对话保留']);
+      return;
+    }
+
     if (payload.mode === 'normal-turn') {
       if (turn === 1) {
         await sendWireToolCall(ctx, 'openai-completions', {
@@ -107,6 +113,56 @@ async function main(): Promise<void> {
       allowedTools: payload.mode === 'normal-turn' ? [catalogTool.name] : ['side_effect_op'],
     },
   });
+
+  if (payload.mode === 'goal-lifecycle') {
+    const chatRes = await session.send('子进程伴随对话');
+    if (!chatRes.executed || chatRes.outcome !== 'completed') {
+      throw new Error(`Unexpected goal-lifecycle chat outcome: ${chatRes.outcome}`);
+    }
+    const g1 = await runtime.createGoal({
+      projectId: payload.projectId,
+      sessionId: payload.sessionId,
+      workspace: payload.workspace,
+      text: '子进程初版目标\n  保持独立 🚀',
+    });
+    const g1Updated = await runtime.updateGoal({
+      projectId: payload.projectId,
+      sessionId: payload.sessionId,
+      goalId: g1.goalId,
+      expectedRevision: g1.revision,
+      text: '子进程修订目标\n  多行保留 🎯',
+    });
+    const g1Paused = await runtime.pauseGoal({
+      projectId: payload.projectId,
+      sessionId: payload.sessionId,
+      goalId: g1Updated.goalId,
+      expectedRevision: g1Updated.revision,
+    });
+    const g1Cancelled = await runtime.cancelGoal({
+      projectId: payload.projectId,
+      sessionId: payload.sessionId,
+      goalId: g1Paused.goalId,
+      expectedRevision: g1Paused.revision,
+    });
+    const g2 = await runtime.createGoal({
+      projectId: payload.projectId,
+      sessionId: payload.sessionId,
+      workspace: `${payload.workspace}/`,
+      text: '取消后新目标 ✅',
+    });
+    const g2Paused = await runtime.pauseGoal({
+      projectId: payload.projectId,
+      sessionId: payload.sessionId,
+      goalId: g2.goalId,
+      expectedRevision: g2.revision,
+    });
+    await runtime.close();
+    await server.close();
+    process.stdout.write(
+      `GOAL_DONE:${JSON.stringify({ g1Id: g1Cancelled.goalId, g2Id: g2Paused.goalId })}\n`
+    );
+    return;
+  }
 
   if (payload.mode === 'normal-turn') {
     const res = await session.send('子进程查询 MB-001');

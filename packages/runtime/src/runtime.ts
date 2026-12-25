@@ -9,6 +9,7 @@ import {
 } from '@mini-butty/engine';
 import { RuntimeError } from './errors.js';
 import { buildSessionInterruptedPayload, RuntimeEventDispatcher } from './events.js';
+import { createGoalController, SerializedGoalStore } from './goals.js';
 import { resolveQueueConfig } from './lifecycle.js';
 import {
   buildSessionMessageChunk,
@@ -77,8 +78,10 @@ export async function createSessionRuntime(
   const lock = acquireDataDirLock(dataDir);
 
   let indexStore: SerializedIndexStore;
+  let goalStore: SerializedGoalStore;
   try {
     indexStore = new SerializedIndexStore(dataDir);
+    goalStore = new SerializedGoalStore(dataDir, () => indexStore.getSnapshot());
   } catch (error) {
     lock.release();
     throw error;
@@ -88,6 +91,19 @@ export async function createSessionRuntime(
   let closePromise: Promise<RuntimeCloseResult> | undefined;
   const registry = new SessionRegistry();
   const eventDispatcher = new RuntimeEventDispatcher();
+
+  const assertOpen = (): void => {
+    if (closed) {
+      throw new RuntimeError('RUNTIME_CLOSED', 'SessionRuntime has been closed.');
+    }
+  };
+
+  const goalController = createGoalController({
+    goalStore,
+    getIndexSnapshot: () => indexStore.getSnapshot(),
+    registry,
+    assertOpen,
+  });
 
   const emitReconciledInterruption = (record: PersistedSessionRecord): void => {
     if (!record.interruption) {
@@ -102,12 +118,6 @@ export async function createSessionRuntime(
         unpairedToolCallCount: record.interruption.unpairedToolCalls.length,
       })
     );
-  };
-
-  const assertOpen = (): void => {
-    if (closed) {
-      throw new RuntimeError('RUNTIME_CLOSED', 'SessionRuntime has been closed.');
-    }
   };
 
   async function waitForSlotIdleIfInTransition(sessionId: string): Promise<void> {
@@ -738,6 +748,14 @@ export async function createSessionRuntime(
       });
     },
 
+    createGoal: goalController.createGoal,
+    getGoal: goalController.getGoal,
+    listGoals: goalController.listGoals,
+    updateGoal: goalController.updateGoal,
+    pauseGoal: goalController.pauseGoal,
+    resumeGoal: goalController.resumeGoal,
+    cancelGoal: goalController.cancelGoal,
+
     async unloadSession(identity: RuntimeSessionLookup): Promise<boolean> {
       assertOpen();
       const projectId = validateIdentifier('projectId', identity.projectId);
@@ -790,6 +808,8 @@ export async function createSessionRuntime(
       closePromise = (async (): Promise<RuntimeCloseResult> => {
         const drained = await registry.drainAllForClose();
         await indexStore.flush();
+        await goalStore.flush();
+        goalStore.close();
         eventDispatcher.close();
         lock.release();
         return drained;
