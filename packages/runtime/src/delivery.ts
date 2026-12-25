@@ -127,16 +127,35 @@ export function snapshotTransientContext(
   return normalized.length > 0 ? normalized : undefined;
 }
 
+export type DeliveryPayloadOrigin =
+  | { readonly kind: 'user' }
+  | {
+      readonly kind: 'internal_continuation';
+      readonly goalId: string;
+      readonly goalRevision: number;
+    };
+
 export function computeDeliveryPayloadDigest(
   input: string,
   explicitRunId: string | undefined,
-  transientContext: TransientContextInput | undefined
+  transientContext: TransientContextInput | undefined,
+  origin?: DeliveryPayloadOrigin
 ): string {
-  const canonical = JSON.stringify({
+  const basePayload = {
     input,
     explicitRunId: explicitRunId ?? null,
     transientContext: snapshotTransientContext(transientContext) ?? null,
-  });
+  };
+  const canonical = JSON.stringify(
+    origin && origin.kind === 'internal_continuation'
+      ? {
+          ...basePayload,
+          origin: 'internal_continuation',
+          goalId: origin.goalId,
+          goalRevision: origin.goalRevision,
+        }
+      : basePayload
+  );
   return createHash('sha256').update(canonical, 'utf8').digest('hex');
 }
 

@@ -254,6 +254,8 @@ export interface EnginePromptOptions {
   readonly transientContext?: TransientContextInput;
 }
 
+export type EngineInternalContinuationOptions = EnginePromptOptions;
+
 export interface EngineRunResult extends TraceIds {
   readonly outcome: EngineRunOutcome;
   readonly settled: boolean;
@@ -380,6 +382,11 @@ export interface EngineSession {
   /** Deactivates all active custom tool declarations for subsequent model requests. */
   deactivateAllTools(): void;
   prompt(input: string, options?: EnginePromptOptions): Promise<EngineRunResult>;
+  /**
+   * Executes a single controlled internal continuation turn via Pi's `sendCustomMessage`
+   * (`display: false`, fixed non-authorizing signal, no arbitrary business body).
+   */
+  continueInternal(options?: EngineInternalContinuationOptions): Promise<EngineRunResult>;
   /** Triggers manual Pi native compaction when idle; never commits partial/broken summaries on failure or abort. */
   compact(options?: EngineCompactOptions): Promise<EngineCompactResult>;
   abort(): Promise<void>;

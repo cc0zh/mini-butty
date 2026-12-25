@@ -7,6 +7,7 @@ import {
   Type,
 } from '@mini-butty/engine/testing';
 import { createSessionRuntime } from '../index.js';
+import { runInternalContinuation } from '../sessionInstance.js';
 
 interface WorkerPayload {
   readonly mode:
@@ -15,6 +16,7 @@ interface WorkerPayload {
     | 'goal-result-subproc'
     | 'crash-during-tool'
     | 'seed-then-crash-during-tool'
+    | 'seed-then-crash-during-continuation-tool'
     | 'crash-mid-stream';
   readonly dataDir: string;
   readonly projectId: string;
@@ -82,6 +84,19 @@ async function main(): Promise<void> {
         id: 'call_crash_tool_2',
         name: 'side_effect_op',
         args: { targetRef: 'ORDER-99', secretRef: 'SHOULD_NOT_REPLAY_2' },
+      });
+      return;
+    }
+
+    if (payload.mode === 'seed-then-crash-during-continuation-tool') {
+      if (turn === 1) {
+        await sendWireText(ctx, 'openai-completions', ['SEED_CONT_TURN_1_COMPLETED']);
+        return;
+      }
+      await sendWireToolCall(ctx, 'openai-completions', {
+        id: 'call_crash_cont_2',
+        name: 'side_effect_op',
+        args: { targetRef: 'CONT-ORDER-88', secretRef: 'SHOULD_NOT_REPLAY_CONT' },
       });
       return;
     }
@@ -234,6 +249,23 @@ async function main(): Promise<void> {
       throw new Error(`Unexpected seed outcome: ${seedRes.outcome}`);
     }
     await session.send('执行第二轮副作用工具');
+    return;
+  }
+
+  if (payload.mode === 'seed-then-crash-during-continuation-tool') {
+    const seedRes = await session.send('已完成第一轮');
+    if (!seedRes.executed || seedRes.outcome !== 'completed') {
+      throw new Error(`Unexpected seed outcome: ${seedRes.outcome}`);
+    }
+    const goal = await runtime.createGoal({
+      projectId: payload.projectId,
+      sessionId: payload.sessionId,
+      text: 'Subprocess continuation crash test goal',
+    });
+    await runInternalContinuation(session, {
+      expectedGoalId: goal.goalId,
+      expectedGoalRevision: goal.revision,
+    });
     return;
   }
 

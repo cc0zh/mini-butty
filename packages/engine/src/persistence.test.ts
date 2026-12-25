@@ -9,8 +9,10 @@ import {
   EnginePersistenceError,
   type HostToolDefinition,
   REDACTED_VALUE,
+  readPersistedBranchBaseline,
   readSanitizedPersistedMessages,
   readSanitizedPersistedVisibleMessages,
+  resolveInterruptedTranscript,
   validateAndInspectTranscriptFile,
   validateSessionDirPath,
 } from './index.js';
@@ -381,5 +383,374 @@ describe('[Engine Persistence] SessionManager create/open, path isolation, and s
         expectedSessionId: 'eng-cycle',
       })
     ).toThrow(EnginePersistenceError);
+  });
+
+  it('refuses unprovable discard-unsettled-turn without hiding prior settled turn on mixed user/assistant + unsettled custom_message history', () => {
+    const root = createExactTempRoot('mini-butty-eng-mixed-discard-');
+    const sessionDir = join(root, 'proj-mixed', 'sessions');
+    mkdirSync(sessionDir, { recursive: true });
+
+    const sm = SessionManager.create('/virtual/proj-mixed', sessionDir, { id: 'eng-mixed-01' });
+    const zeroUsage = {
+      input: 10,
+      output: 5,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 15,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    };
+
+    const u1 = sm.appendMessage({
+      role: 'user',
+      content: '上一轮真实问题',
+      timestamp: 1_700_000_001_000,
+    });
+    const a1 = sm.appendMessage({
+      role: 'assistant',
+      content: [{ type: 'text', text: '上一轮真实回答' }],
+      api: 'openai-completions',
+      provider: 'magpie',
+      model: 'mock',
+      usage: zeroUsage,
+      stopReason: 'stop',
+      timestamp: 1_700_000_002_000,
+    });
+    sm.appendCustomMessageEntry(
+      'mini_butty_internal_continuation',
+      '[MINI_BUTTY_INTERNAL_CONTINUATION origin=host_runtime user_authorized=false grants_permission=none]',
+      false,
+      { origin: 'host_internal_continuation', version: 1 }
+    );
+
+    const sessionFile = sm.getSessionFile() as string;
+    const rawBefore = readFileSync(sessionFile, 'utf8');
+
+    const beforeMessages = readSanitizedPersistedMessages({
+      sessionDir,
+      sessionFile,
+      expectedSessionId: 'eng-mixed-01',
+      cwd: '/virtual/proj-mixed',
+    });
+    expect(beforeMessages.map((m) => m.role)).toEqual(['user', 'assistant', 'custom']);
+
+    const beforeVisible = readSanitizedPersistedVisibleMessages({
+      sessionDir,
+      sessionFile,
+      expectedSessionId: 'eng-mixed-01',
+      expectedCwd: '/virtual/proj-mixed',
+    });
+    expect(beforeVisible.map((m) => ({ id: m.entryId, role: m.role }))).toEqual([
+      { id: u1, role: 'user' },
+      { id: a1, role: 'assistant' },
+    ]);
+
+    expect(() =>
+      resolveInterruptedTranscript({
+        sessionDir,
+        sessionFile,
+        expectedSessionId: 'eng-mixed-01',
+        expectedCwd: '/virtual/proj-mixed',
+        cwd: '/virtual/proj-mixed',
+        strategy: 'discard-unsettled-turn',
+      })
+    ).toThrow(EnginePersistenceError);
+
+    expect(readFileSync(sessionFile, 'utf8')).toBe(rawBefore);
+    const afterMessages = readSanitizedPersistedMessages({
+      sessionDir,
+      sessionFile,
+      expectedSessionId: 'eng-mixed-01',
+      cwd: '/virtual/proj-mixed',
+    });
+    expect(afterMessages.map((m) => m.role)).toEqual(['user', 'assistant', 'custom']);
+
+    const afterVisible = readSanitizedPersistedVisibleMessages({
+      sessionDir,
+      sessionFile,
+      expectedSessionId: 'eng-mixed-01',
+      expectedCwd: '/virtual/proj-mixed',
+    });
+    expect(afterVisible.map((m) => ({ id: m.entryId, role: m.role }))).toEqual([
+      { id: u1, role: 'user' },
+      { id: a1, role: 'assistant' },
+    ]);
+  });
+
+  it('supports provable turnBaseline discard across mixed history, empty baseline, pre-flush crash, same-ms, idempotent retry, and refuses unprovable boundaries', () => {
+    const root = createExactTempRoot('mini-butty-eng-provable-discard-');
+    const zeroUsage = {
+      input: 10,
+      output: 5,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 15,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    };
+
+    // 1. Mixed history WITH provable baseline (same-ms timestamps + unrelated custom_message before baseline)
+    const dirMixed = join(root, 'mixed', 'sessions');
+    mkdirSync(dirMixed, { recursive: true });
+    const smMixed = SessionManager.create('/virtual/mixed', dirMixed, { id: 'eng-prov-01' });
+    const sameMs = 1_700_000_010_000;
+    const u1 = smMixed.appendMessage({ role: 'user', content: 'q1', timestamp: sameMs });
+    const unrelatedCustom = smMixed.appendCustomMessageEntry('host_note', 'unrelated-note', false);
+    const a1 = smMixed.appendMessage({
+      role: 'assistant',
+      content: [{ type: 'text', text: 'ans1' }],
+      api: 'openai-completions',
+      provider: 'magpie',
+      model: 'mock',
+      usage: zeroUsage,
+      stopReason: 'stop',
+      timestamp: sameMs,
+    });
+    const fileMixed = smMixed.getSessionFile() as string;
+
+    const baselineAfterTurn1 = readPersistedBranchBaseline({
+      sessionDir: dirMixed,
+      sessionFile: fileMixed,
+      expectedSessionId: 'eng-prov-01',
+      expectedCwd: '/virtual/mixed',
+    });
+    expect(baselineAfterTurn1).toEqual({ kind: 'entry', leafId: a1 });
+
+    // Crash BEFORE Turn 2 wrote any JSONL entry -> discard-unsettled-turn is a clean no-op
+    const preWriteInspection = resolveInterruptedTranscript({
+      sessionDir: dirMixed,
+      sessionFile: fileMixed,
+      expectedSessionId: 'eng-prov-01',
+      expectedCwd: '/virtual/mixed',
+      cwd: '/virtual/mixed',
+      strategy: 'discard-unsettled-turn',
+      turnBaseline: baselineAfterTurn1,
+    });
+    expect(preWriteInspection.unpairedToolCalls).toEqual([]);
+    expect(
+      readSanitizedPersistedVisibleMessages({
+        sessionDir: dirMixed,
+        sessionFile: fileMixed,
+        expectedSessionId: 'eng-prov-01',
+      }).map((m) => m.entryId)
+    ).toEqual([u1, a1]);
+
+    // Now append an unsettled continuation turn with unpaired tool call at the same timestamp
+    smMixed.appendCustomMessageEntry('mini_butty_internal_continuation', '[INTERNAL]', false);
+    smMixed.appendMessage({
+      role: 'assistant',
+      content: [{ type: 'toolCall', id: 'call_unsettled_mixed', name: 'op', arguments: { k: 1 } }],
+      api: 'openai-completions',
+      provider: 'magpie',
+      model: 'mock',
+      usage: zeroUsage,
+      stopReason: 'toolUse',
+      timestamp: sameMs,
+    });
+
+    const afterDiscardMixed = resolveInterruptedTranscript({
+      sessionDir: dirMixed,
+      sessionFile: fileMixed,
+      expectedSessionId: 'eng-prov-01',
+      expectedCwd: '/virtual/mixed',
+      cwd: '/virtual/mixed',
+      strategy: 'discard-unsettled-turn',
+      turnBaseline: baselineAfterTurn1,
+    });
+    expect(afterDiscardMixed.unpairedToolCalls).toEqual([]);
+    const projectedAfter = readSanitizedPersistedMessages({
+      sessionDir: dirMixed,
+      sessionFile: fileMixed,
+      expectedSessionId: 'eng-prov-01',
+      cwd: '/virtual/mixed',
+    });
+    // Preserves u1, unrelatedCustom, and a1; discards ONLY post-baseline entries
+    expect(projectedAfter.map((m) => m.role)).toEqual(['user', 'custom', 'assistant']);
+    expect(
+      readSanitizedPersistedVisibleMessages({
+        sessionDir: dirMixed,
+        sessionFile: fileMixed,
+        expectedSessionId: 'eng-prov-01',
+      }).map((m) => m.entryId)
+    ).toEqual([u1, a1]);
+
+    // Repeated recovery (e.g. retry after index write failure) must be idempotent without duplicating edits
+    const jsonlLinesAfterFirst = readFileSync(fileMixed, 'utf8').trimEnd().split('\n').length;
+    resolveInterruptedTranscript({
+      sessionDir: dirMixed,
+      sessionFile: fileMixed,
+      expectedSessionId: 'eng-prov-01',
+      expectedCwd: '/virtual/mixed',
+      cwd: '/virtual/mixed',
+      strategy: 'discard-unsettled-turn',
+      turnBaseline: baselineAfterTurn1,
+    });
+    const jsonlLinesAfterRetry = readFileSync(fileMixed, 'utf8').trimEnd().split('\n').length;
+    expect(jsonlLinesAfterRetry).toBe(jsonlLinesAfterFirst);
+
+    // 2. Empty baseline discards first custom+toolUse turn cleanly
+    const dirEmpty = join(root, 'empty', 'sessions');
+    mkdirSync(dirEmpty, { recursive: true });
+    const missingFile = join(dirEmpty, 'not-yet-created.jsonl');
+    expect(
+      readPersistedBranchBaseline({
+        sessionDir: dirEmpty,
+        sessionFile: missingFile,
+      })
+    ).toEqual({ kind: 'empty' });
+
+    const smEmpty = SessionManager.create('/virtual/empty', dirEmpty, { id: 'eng-empty-01' });
+    smEmpty.appendCustomMessageEntry('mini_butty_internal_continuation', '[INTERNAL]', false);
+    smEmpty.appendMessage({
+      role: 'assistant',
+      content: [{ type: 'toolCall', id: 'call_e1', name: 'op', arguments: {} }],
+      api: 'openai-completions',
+      provider: 'magpie',
+      model: 'mock',
+      usage: zeroUsage,
+      stopReason: 'toolUse',
+      timestamp: sameMs,
+    });
+    const fileEmpty = smEmpty.getSessionFile() as string;
+    const resolvedEmpty = resolveInterruptedTranscript({
+      sessionDir: dirEmpty,
+      sessionFile: fileEmpty,
+      expectedSessionId: 'eng-empty-01',
+      cwd: '/virtual/empty',
+      strategy: 'discard-unsettled-turn',
+      turnBaseline: { kind: 'empty' },
+    });
+    expect(resolvedEmpty.unpairedToolCalls).toEqual([]);
+    expect(
+      readSanitizedPersistedMessages({
+        sessionDir: dirEmpty,
+        sessionFile: fileEmpty,
+        expectedSessionId: 'eng-empty-01',
+        cwd: '/virtual/empty',
+      })
+    ).toEqual([]);
+
+    // 3. Refuses discard when baseline entry is off active branch (rollback/branch) or compaction happened after baseline
+    const dirBranch = join(root, 'branch', 'sessions');
+    mkdirSync(dirBranch, { recursive: true });
+    const smBranch = SessionManager.create('/virtual/branch', dirBranch, { id: 'eng-branch-01' });
+    const bu1 = smBranch.appendMessage({ role: 'user', content: 'b-u1', timestamp: 1 });
+    const ba1 = smBranch.appendMessage({
+      role: 'assistant',
+      content: [{ type: 'text', text: 'b-a1' }],
+      api: 'openai-completions',
+      provider: 'magpie',
+      model: 'mock',
+      usage: zeroUsage,
+      stopReason: 'stop',
+      timestamp: 2,
+    });
+    // Branch back to bu1 -> ba1 is no longer on active branch
+    smBranch.branch(bu1);
+    smBranch.appendMessage({ role: 'user', content: 'b-u2-side', timestamp: 3 });
+    const fileBranch = smBranch.getSessionFile() as string;
+    const rawBranchBefore = readFileSync(fileBranch, 'utf8');
+    expect(() =>
+      resolveInterruptedTranscript({
+        sessionDir: dirBranch,
+        sessionFile: fileBranch,
+        expectedSessionId: 'eng-branch-01',
+        cwd: '/virtual/branch',
+        strategy: 'discard-unsettled-turn',
+        turnBaseline: { kind: 'entry', leafId: ba1 },
+      })
+    ).toThrow(EnginePersistenceError);
+    expect(readFileSync(fileBranch, 'utf8')).toBe(rawBranchBefore);
+
+    // Compaction boundary after baseline must refuse discard
+    const dirComp = join(root, 'comp', 'sessions');
+    mkdirSync(dirComp, { recursive: true });
+    const smComp = SessionManager.create('/virtual/comp', dirComp, { id: 'eng-comp-01' });
+    const cu1 = smComp.appendMessage({ role: 'user', content: 'c-u1', timestamp: 1 });
+    const ca1 = smComp.appendMessage({
+      role: 'assistant',
+      content: [{ type: 'text', text: 'c-a1' }],
+      api: 'openai-completions',
+      provider: 'magpie',
+      model: 'mock',
+      usage: zeroUsage,
+      stopReason: 'stop',
+      timestamp: 2,
+    });
+    const cu2 = smComp.appendMessage({ role: 'user', content: 'c-u2', timestamp: 3 });
+    smComp.appendCompaction('summary', cu2, 100);
+    const fileComp = smComp.getSessionFile() as string;
+    const rawCompBefore = readFileSync(fileComp, 'utf8');
+    expect(() =>
+      resolveInterruptedTranscript({
+        sessionDir: dirComp,
+        sessionFile: fileComp,
+        expectedSessionId: 'eng-comp-01',
+        cwd: '/virtual/comp',
+        strategy: 'discard-unsettled-turn',
+        turnBaseline: { kind: 'entry', leafId: ca1 },
+      })
+    ).toThrow(EnginePersistenceError);
+    expect(readFileSync(fileComp, 'utf8')).toBe(rawCompBefore);
+    expect(
+      readSanitizedPersistedVisibleMessages({
+        sessionDir: dirComp,
+        sessionFile: fileComp,
+        expectedSessionId: 'eng-comp-01',
+      }).map((m) => m.entryId)
+    ).toEqual([cu1, ca1, cu2]);
+    expect(unrelatedCustom).toBeTruthy();
+
+    // 4. Legacy without baseline: settled tail refuses instead of silently acknowledging; ordinary unsettled user turn still works
+    const dirLegacy = join(root, 'legacy', 'sessions');
+    mkdirSync(dirLegacy, { recursive: true });
+    const smLegacy = SessionManager.create('/virtual/legacy', dirLegacy, { id: 'eng-leg-01' });
+    const lu1 = smLegacy.appendMessage({ role: 'user', content: 'leg-u1', timestamp: 1 });
+    const la1 = smLegacy.appendMessage({
+      role: 'assistant',
+      content: [{ type: 'text', text: 'leg-a1' }],
+      api: 'openai-completions',
+      provider: 'magpie',
+      model: 'mock',
+      usage: zeroUsage,
+      stopReason: 'stop',
+      timestamp: 2,
+    });
+    const fileLegacy = smLegacy.getSessionFile() as string;
+    expect(() =>
+      resolveInterruptedTranscript({
+        sessionDir: dirLegacy,
+        sessionFile: fileLegacy,
+        expectedSessionId: 'eng-leg-01',
+        cwd: '/virtual/legacy',
+        strategy: 'discard-unsettled-turn',
+      })
+    ).toThrow(EnginePersistenceError);
+
+    // Append legacy ordinary unsettled turn
+    smLegacy.appendMessage({ role: 'user', content: 'leg-u2', timestamp: 3 });
+    smLegacy.appendMessage({
+      role: 'assistant',
+      content: [{ type: 'toolCall', id: 'call_leg_2', name: 'op', arguments: {} }],
+      api: 'openai-completions',
+      provider: 'magpie',
+      model: 'mock',
+      usage: zeroUsage,
+      stopReason: 'toolUse',
+      timestamp: 4,
+    });
+    const resolvedLegacy = resolveInterruptedTranscript({
+      sessionDir: dirLegacy,
+      sessionFile: fileLegacy,
+      expectedSessionId: 'eng-leg-01',
+      cwd: '/virtual/legacy',
+      strategy: 'discard-unsettled-turn',
+    });
+    expect(resolvedLegacy.unpairedToolCalls).toEqual([]);
+    expect(
+      readSanitizedPersistedVisibleMessages({
+        sessionDir: dirLegacy,
+        sessionFile: fileLegacy,
+        expectedSessionId: 'eng-leg-01',
+      }).map((m) => m.entryId)
+    ).toEqual([lu1, la1]);
   });
 });

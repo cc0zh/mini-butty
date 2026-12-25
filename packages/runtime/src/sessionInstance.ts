@@ -17,6 +17,8 @@ import {
   type HostToolInput,
   type HostToolPolicy,
   type HostToolRegistration,
+  type PersistedTurnBaseline,
+  readPersistedBranchBaseline,
   resolveInterruptedTranscript,
   type TransientContextInput,
   type TransientContextItem,
@@ -54,6 +56,7 @@ import {
 } from './goalTools.js';
 import {
   type ActiveRunHandle,
+  type ContinuationGoalTarget,
   createDeferredSignal,
   extractActiveRunInfo,
   hasEnteredHostExecution,
@@ -73,9 +76,11 @@ import {
   toSessionSummary,
 } from './reconcile.js';
 import {
+  isPlainObject,
   resolveAndVerifySessionPaths,
   type SerializedIndexStore,
   toRelativeDataPath,
+  validateIdentifier,
 } from './storage.js';
 import type {
   GoalDeclarationToolName,
@@ -100,6 +105,43 @@ import type {
 } from './types.js';
 
 const GOAL_TOOL_NAME_PATTERN = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$/u;
+
+export interface InternalContinuationOptions {
+  readonly expectedGoalId: string;
+  readonly expectedGoalRevision: number;
+  readonly deliveryId?: string;
+  readonly runId?: string;
+  readonly busyPolicy?: RuntimeSendOptions['busyPolicy'];
+  readonly signal?: AbortSignal;
+  readonly onEvent?: (event: EngineEvent) => void;
+  readonly transientContext?: TransientContextInput;
+}
+
+const INTERNAL_CONTINUATION_INVOKERS = new WeakMap<
+  RuntimeSession,
+  (options: InternalContinuationOptions) => Promise<RuntimeSendResult>
+>();
+
+/**
+ * Package-internal single-shot internal continuation entry for Runtime (not exported from
+ * `@mini-butty/runtime`). Reuses the session's existing FIFO queue, delivery ledger, Host
+ * guards, per-turn goal snapshot, declaration settlement, and persistence boundaries.
+ */
+export function runInternalContinuation(
+  session: RuntimeSession,
+  options: InternalContinuationOptions
+): Promise<RuntimeSendResult> {
+  const invoke = INTERNAL_CONTINUATION_INVOKERS.get(session);
+  if (!invoke) {
+    return Promise.reject(
+      new RuntimeError(
+        'INVALID_CONFIG',
+        'runInternalContinuation requires a live RuntimeSession created by SessionRuntime.'
+      )
+    );
+  }
+  return invoke(options);
+}
 
 export function normalizeGoalTools(raw: readonly string[] | undefined): ReadonlySet<string> {
   if (raw === undefined) {
@@ -351,6 +393,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
   readonly #enabledDeclarationTools: ReadonlySet<GoalDeclarationToolName>;
   readonly #goalDeclarationSink: GoalDeclarationSink;
   readonly #getActiveGoal: () => SessionGoal | undefined;
+  readonly #getGoalById: (goalId: string) => SessionGoal | undefined;
   readonly #settleGoal: (options: SettleSessionGoalOptions) => Promise<RuntimeGoalSettlement>;
 
   #hostSession: ExecutionHostSession;
@@ -373,6 +416,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
     readonly enabledDeclarationTools: ReadonlySet<GoalDeclarationToolName>;
     readonly goalDeclarationSink: GoalDeclarationSink;
     readonly getActiveGoal: () => SessionGoal | undefined;
+    readonly getGoalById: (goalId: string) => SessionGoal | undefined;
     readonly settleGoal: (options: SettleSessionGoalOptions) => Promise<RuntimeGoalSettlement>;
     readonly isRuntimeClosed: () => boolean;
     readonly emitEvent: (payload: RuntimeEventPayload) => void;
@@ -394,6 +438,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
     this.#enabledDeclarationTools = params.enabledDeclarationTools;
     this.#goalDeclarationSink = params.goalDeclarationSink;
     this.#getActiveGoal = params.getActiveGoal;
+    this.#getGoalById = params.getGoalById;
     this.#settleGoal = params.settleGoal;
     this.#isRuntimeClosed = params.isRuntimeClosed;
     this.#emitEvent = params.emitEvent;
@@ -401,6 +446,9 @@ export class RuntimeSessionImpl implements RuntimeSession {
     this.#onUnloading = params.onUnloading;
     this.#onUnloaded = params.onUnloaded;
     this.#instanceGrantedTools = new Set<string>(params.hostSession.getGrantedTools());
+    INTERNAL_CONTINUATION_INVOKERS.set(this, (options) =>
+      this.#acceptInternalContinuation(options)
+    );
 
     this.#goalToolGuard.isToolValidForRun = (toolName, runId) =>
       this.#isGoalToolValidForRun(toolName, runId);
@@ -691,8 +739,17 @@ export class RuntimeSessionImpl implements RuntimeSession {
     return result;
   }
 
-  #enterInterruptedInMemory(runId: string, reason: InterruptionReason): PersistedInterruptionInfo {
-    const info = buildInterruptionInfo({ reason, runId, unpairedToolCalls: [] });
+  #enterInterruptedInMemory(
+    runId: string,
+    reason: InterruptionReason,
+    baseline?: PersistedTurnBaseline
+  ): PersistedInterruptionInfo {
+    const info = buildInterruptionInfo({
+      reason,
+      runId,
+      ...(baseline !== undefined ? { baseline } : {}),
+      unpairedToolCalls: [],
+    });
     const phase = this.#phase();
     if (phase !== 'unloading' && phase !== 'unloaded') {
       this.#state = { phase: 'interrupted', info };
@@ -705,7 +762,8 @@ export class RuntimeSessionImpl implements RuntimeSession {
     runId: string,
     kind: 'prompt' | 'compact',
     externalSignal: AbortSignal | undefined,
-    deliveryId?: string
+    deliveryId?: string,
+    continuationTarget?: ContinuationGoalTarget
   ): { readonly handle: ActiveRunHandle; readonly cleanupSignal: () => void } {
     const abortController = new AbortController();
     const onExternalAbort = (): void => {
@@ -720,6 +778,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
       startedAt: new Date().toISOString(),
       hostInstance: this.#hostSession,
       abortController,
+      ...(continuationTarget !== undefined ? { continuationTarget } : {}),
       executionStage: 'pre_host',
       goalBound: false,
       boundGoal: undefined,
@@ -732,6 +791,16 @@ export class RuntimeSessionImpl implements RuntimeSession {
         externalSignal?.removeEventListener('abort', onExternalAbort);
       },
     };
+  }
+
+  #matchesContinuationTarget(target: ContinuationGoalTarget): boolean {
+    const latest = this.#getActiveGoal();
+    return (
+      latest !== undefined &&
+      latest.status === 'active' &&
+      latest.goalId === target.goalId &&
+      latest.revision === target.revision
+    );
   }
 
   #canDeliverEventsFor(active: ActiveRunHandle): boolean {
@@ -750,13 +819,17 @@ export class RuntimeSessionImpl implements RuntimeSession {
     readonly callerSignalAborted?: () => boolean;
   }): QueueCancellationReason | undefined {
     const phase = this.#phase();
+    const staleGoal =
+      params.active.continuationTarget !== undefined &&
+      !this.#matchesContinuationTarget(params.active.continuationTarget);
     const cancelled =
       params.isItemCancelled?.() ||
       params.active.abortController.signal.aborted ||
       params.active.hostInstance.isDisposed ||
       this.#hostSession !== params.active.hostInstance ||
       phase !== 'running' ||
-      this.#isRuntimeClosed();
+      this.#isRuntimeClosed() ||
+      staleGoal;
     if (!cancelled) {
       return undefined;
     }
@@ -768,6 +841,9 @@ export class RuntimeSessionImpl implements RuntimeSession {
     }
     if (params.callerSignalAborted?.() && phase !== 'aborting') {
       return 'caller_signal_aborted';
+    }
+    if (staleGoal && phase === 'running' && !params.active.abortController.signal.aborted) {
+      return 'goal_stale';
     }
     return 'session_aborted';
   }
@@ -916,7 +992,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
     ) => void;
   }): Promise<TResult> {
     const { active, cleanupSignal, runOnHost, onPreExecCancelled, onDeliverySettled } = params;
-    const { resolvedFile } = resolveAndVerifySessionPaths(this.#dataDir, this.#record);
+    const { resolvedDir, resolvedFile } = resolveAndVerifySessionPaths(this.#dataDir, this.#record);
     const deliveryId = active.kind === 'prompt' ? active.deliveryId : undefined;
     const baseRun = {
       projectId: this.projectId,
@@ -952,7 +1028,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
           this.syncIdleGoalToolVisibility();
         }
       } catch (revertError) {
-        const info = this.#enterInterruptedInMemory(active.runId, 'unknown_state');
+        const info = this.#enterInterruptedInMemory(active.runId, 'unknown_state', active.baseline);
         this.#record = buildInterruptedSessionRecord(this.#record, transcriptCreated, info);
         const errorCode = sanitizeRuntimeErrorCode(revertError) ?? 'WRITE_FAILED';
         onDeliverySettled?.({ kind: 'rejected', error: revertError });
@@ -1006,8 +1082,23 @@ export class RuntimeSessionImpl implements RuntimeSession {
     };
 
     try {
-      // 1. Pre-execution in_flight persistence: write failures here mean zero model/tool execution occurred.
+      // 1. Capture pre-run persisted branch baseline and record in_flight before any Host execution.
       try {
+        let baseline: PersistedTurnBaseline;
+        try {
+          baseline = existsSync(resolvedFile)
+            ? readPersistedBranchBaseline({
+                sessionDir: resolvedDir,
+                sessionFile: resolvedFile,
+                expectedSessionId: this.sessionId,
+                expectedCwd: this.workspace,
+              })
+            : { kind: 'empty' };
+        } catch (baselineError) {
+          mapEnginePersistenceError(baselineError);
+        }
+        active.baseline = baseline;
+
         await this.#mutateRecord((current) => ({
           ...current,
           status: 'in_flight',
@@ -1015,6 +1106,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
             runId: active.runId,
             kind: active.kind,
             startedAt: active.startedAt,
+            baseline,
           },
           updatedAt: new Date().toISOString(),
         }));
@@ -1137,7 +1229,11 @@ export class RuntimeSessionImpl implements RuntimeSession {
           return finalResult;
         } catch (settlementWriteError) {
           // Post-execution settlement failed while disk remains in_flight -> force blocking interrupted state.
-          const info = this.#enterInterruptedInMemory(active.runId, 'unknown_state');
+          const info = this.#enterInterruptedInMemory(
+            active.runId,
+            'unknown_state',
+            active.baseline
+          );
           this.#record = buildInterruptedSessionRecord(this.#record, transcriptCreated, info);
           const goalSettlement = params.finalizeNonCommittedGoal?.(result);
           onDeliverySettled?.({ kind: 'rejected', error: settlementWriteError });
@@ -1156,7 +1252,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
       }
 
       const interruptReason: InterruptionReason = hasHostError ? 'unknown_state' : 'unsettled_run';
-      const info = this.#enterInterruptedInMemory(active.runId, interruptReason);
+      const info = this.#enterInterruptedInMemory(active.runId, interruptReason, active.baseline);
       this.#record = buildInterruptedSessionRecord(this.#record, transcriptCreated, info);
       await this.#mutateRecord((current) =>
         buildInterruptedSessionRecord(current, transcriptCreated, info)
@@ -1220,12 +1316,20 @@ export class RuntimeSessionImpl implements RuntimeSession {
         this.#settleCancelledQueueItem(next, 'caller_signal_aborted');
         continue;
       }
+      if (
+        next.continuationTarget !== undefined &&
+        !this.#matchesContinuationTarget(next.continuationTarget)
+      ) {
+        this.#settleCancelledQueueItem(next, 'goal_stale');
+        continue;
+      }
 
       const { handle, cleanupSignal } = this.#createActiveHandle(
         next.id,
         'prompt',
         next.signal,
-        next.deliveryId
+        next.deliveryId,
+        next.continuationTarget
       );
       this.#deliveryLedger.markRunning(next.deliveryId);
       this.#state = { phase: 'running', active: handle };
@@ -1325,8 +1429,8 @@ export class RuntimeSessionImpl implements RuntimeSession {
           }
           return contextItems;
         },
-        runOnHost: (transientContext) =>
-          active.hostInstance.prompt(item.input, {
+        runOnHost: (transientContext) => {
+          const runOptions = {
             runId: active.runId,
             signal: active.abortController.signal,
             ...(transientContext !== undefined ? { transientContext } : {}),
@@ -1340,7 +1444,11 @@ export class RuntimeSessionImpl implements RuntimeSession {
               }
               return undefined;
             },
-          }),
+          };
+          return active.continuationTarget !== undefined
+            ? active.hostInstance.continueInternal(runOptions)
+            : active.hostInstance.prompt(item.input, runOptions);
+        },
         settleGoalAfterIndex: async (runResult) => {
           const tracker = active.goalTracker;
           if (!tracker?.shouldEmitGoalSettlement) {
@@ -1454,11 +1562,83 @@ export class RuntimeSessionImpl implements RuntimeSession {
     }
   }
 
+  #acceptInternalContinuation(options: InternalContinuationOptions): Promise<RuntimeSendResult> {
+    try {
+      if (!isPlainObject(options)) {
+        throw new RuntimeError(
+          'INVALID_CONFIG',
+          'Internal continuation options object is required.'
+        );
+      }
+      const expectedGoalId = validateIdentifier('goalId', options.expectedGoalId);
+      const expectedGoalRevision = options.expectedGoalRevision;
+      if (
+        typeof expectedGoalRevision !== 'number' ||
+        !Number.isSafeInteger(expectedGoalRevision) ||
+        expectedGoalRevision < 1
+      ) {
+        throw new RuntimeError(
+          'INVALID_CONFIG',
+          `Invalid expectedGoalRevision "${String(expectedGoalRevision)}": expected a positive safe integer >= 1.`
+        );
+      }
+
+      this.#assertUsableForMutation();
+
+      const targetGoal = this.#getGoalById(expectedGoalId);
+      if (!targetGoal) {
+        throw new RuntimeError(
+          'GOAL_NOT_FOUND',
+          `Goal "${expectedGoalId}" was not found on session "${this.sessionId}".`
+        );
+      }
+      if (targetGoal.status !== 'active') {
+        throw new RuntimeError(
+          'GOAL_INVALID_TRANSITION',
+          `Cannot run internal continuation for goal "${expectedGoalId}" in status "${targetGoal.status}".`
+        );
+      }
+      if (targetGoal.revision !== expectedGoalRevision) {
+        throw new RuntimeError(
+          'GOAL_CONFLICT',
+          `Goal "${expectedGoalId}" revision conflict: expected ${expectedGoalRevision}, current is ${targetGoal.revision}.`
+        );
+      }
+
+      return this.#acceptDeliveryInternal(
+        {
+          kind: 'internal_continuation',
+          targetGoal: { goalId: expectedGoalId, revision: expectedGoalRevision },
+        },
+        {
+          ...(options.deliveryId !== undefined ? { deliveryId: options.deliveryId } : {}),
+          ...(options.runId !== undefined ? { runId: options.runId } : {}),
+          ...(options.busyPolicy !== undefined ? { busyPolicy: options.busyPolicy } : {}),
+          ...(options.signal !== undefined ? { signal: options.signal } : {}),
+          ...(options.onEvent !== undefined ? { onEvent: options.onEvent } : {}),
+          ...(options.transientContext !== undefined
+            ? { transientContext: options.transientContext }
+            : {}),
+        }
+      ).result;
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
   #acceptDelivery(input: string, options?: RuntimeSendOptions): RuntimeDeliveryReceipt {
     if (typeof input !== 'string') {
       throw new RuntimeError('INVALID_CONFIG', 'send() input must be a string.');
     }
+    return this.#acceptDeliveryInternal({ kind: 'user', input }, options);
+  }
 
+  #acceptDeliveryInternal(
+    origin:
+      | { readonly kind: 'user'; readonly input: string }
+      | { readonly kind: 'internal_continuation'; readonly targetGoal: ContinuationGoalTarget },
+    options?: RuntimeSendOptions
+  ): RuntimeDeliveryReceipt {
     this.#assertUsableForMutation();
 
     const deliveryId = normalizeDeliveryId(options?.deliveryId);
@@ -1475,10 +1655,18 @@ export class RuntimeSessionImpl implements RuntimeSession {
         ? options.runId.trim()
         : undefined;
     const transientContextSnapshot = snapshotTransientContext(options?.transientContext);
+    const inputText = origin.kind === 'user' ? origin.input : '';
     const payloadDigest = computeDeliveryPayloadDigest(
-      input,
+      inputText,
       explicitRunId,
-      transientContextSnapshot
+      transientContextSnapshot,
+      origin.kind === 'internal_continuation'
+        ? {
+            kind: 'internal_continuation',
+            goalId: origin.targetGoal.goalId,
+            goalRevision: origin.targetGoal.revision,
+          }
+        : undefined
     );
 
     const existing = this.#deliveryLedger.lookup(deliveryId);
@@ -1570,7 +1758,8 @@ export class RuntimeSessionImpl implements RuntimeSession {
     const item: QueuedSendItem = {
       deliveryId,
       id: runId,
-      input,
+      input: inputText,
+      ...(origin.kind === 'internal_continuation' ? { continuationTarget: origin.targetGoal } : {}),
       transientContext: transientContextSnapshot,
       signal,
       onEvent: options?.onEvent,
@@ -1870,6 +2059,9 @@ export class RuntimeSessionImpl implements RuntimeSession {
             expectedCwd: this.workspace,
             cwd: this.workspace,
             strategy,
+            ...(strategy === 'discard-unsettled-turn' && previousInfo.baseline !== undefined
+              ? { turnBaseline: previousInfo.baseline }
+              : {}),
           });
         } catch (error) {
           mapEnginePersistenceError(error);
@@ -2028,6 +2220,9 @@ export class RuntimeSessionImpl implements RuntimeSession {
             const info = buildInterruptionInfo({
               reason: 'unsettled_run',
               runId: activeBeforeUnload.runId,
+              ...(activeBeforeUnload.baseline !== undefined
+                ? { baseline: activeBeforeUnload.baseline }
+                : {}),
               unpairedToolCalls: [],
             });
             await this.#mutateRecord((current) =>

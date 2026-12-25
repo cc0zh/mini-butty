@@ -141,6 +141,8 @@ export function sanitizeRuntimeErrorCode(error: unknown): RuntimeErrorCode | und
         return 'TRANSCRIPT_CORRUPT';
       case 'SESSION_IDENTITY_MISMATCH':
         return 'PROJECT_MISMATCH';
+      case 'UNSETTLED_BOUNDARY_UNPROVABLE':
+        return 'UNSETTLED_BOUNDARY_UNPROVABLE';
       default:
         return 'INVALID_CONFIG';
     }

@@ -11,6 +11,7 @@ import type {
   EngineCompactResult,
   EngineContextUsage,
   EngineEvent,
+  EngineInternalContinuationOptions,
   EnginePromptOptions,
   EngineRunResult,
   EngineSession,
@@ -580,6 +581,109 @@ export async function createExecutionHostSession(
       engineSession.setActiveTools(visibleNames);
     };
 
+    const executeHostRun = async (
+      trigger:
+        | { readonly kind: 'user'; readonly input: string }
+        | { readonly kind: 'internal_continuation' },
+      promptOptions?: EnginePromptOptions
+    ): Promise<EngineRunResult> => {
+      if (disposed) {
+        throw new Error(`ExecutionHostSession "${resolvedSessionId}" has already been disposed.`);
+      }
+      if (activeRunPromise || activeCompactPromise) {
+        throw new Error(
+          `ExecutionHostSession "${resolvedSessionId}" already has an active run or compaction in progress.`
+        );
+      }
+
+      const runId = (promptOptions?.runId ?? randomUUID()).trim() || randomUUID();
+      const runAbortController = new AbortController();
+      activeRunAbortController = runAbortController;
+      currentRunId = runId;
+
+      const externalSignal = promptOptions?.signal;
+      const onExternalAbort = (): void => {
+        runAbortController.abort();
+      };
+      if (externalSignal) {
+        if (externalSignal.aborted) {
+          runAbortController.abort();
+        } else {
+          externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+        }
+      }
+
+      const onDisposeAbort = (): void => {
+        runAbortController.abort();
+      };
+      if (disposeController.signal.aborted) {
+        runAbortController.abort();
+      } else {
+        disposeController.signal.addEventListener('abort', onDisposeAbort, { once: true });
+      }
+
+      let runPromise: Promise<EngineRunResult> | undefined;
+      runPromise = (async () => {
+        try {
+          const runOptions: EnginePromptOptions = {
+            runId,
+            signal: runAbortController.signal,
+            ...(promptOptions?.transientContext !== undefined
+              ? { transientContext: promptOptions.transientContext }
+              : {}),
+            onEvent: (event: EngineEvent) => {
+              if (event.type === 'tool_call_start') {
+                scrubValuesByCallId.set(
+                  event.toolCallId,
+                  extractScrubValues(event.toolName, event.args, redactorConfig)
+                );
+                recordSensitiveValues(event.toolName, event.args);
+              }
+              if (promptOptions?.onEvent) {
+                const safeEvent = sanitizeEngineEvent(
+                  event,
+                  redactorConfig,
+                  scrubValuesByCallId,
+                  revokedTools,
+                  knownSensitiveValues,
+                  toolOutputLimits.effectiveMaxBytes,
+                  hiddenTools
+                );
+                notifyHostObserver(promptOptions.onEvent, safeEvent);
+              }
+            },
+          };
+          const rawResult =
+            trigger.kind === 'user'
+              ? await engineSession.prompt(trigger.input, runOptions)
+              : await engineSession.continueInternal(runOptions);
+
+          return sanitizeEngineRunResult(
+            rawResult,
+            redactorConfig,
+            scrubValuesByCallId,
+            revokedTools,
+            knownSensitiveValues,
+            toolOutputLimits.effectiveMaxBytes,
+            hiddenTools
+          );
+        } finally {
+          externalSignal?.removeEventListener('abort', onExternalAbort);
+          disposeController.signal.removeEventListener('abort', onDisposeAbort);
+          if (activeRunAbortController === runAbortController) {
+            activeRunAbortController = undefined;
+          }
+          if (activeRunPromise === runPromise) {
+            activeRunPromise = undefined;
+          }
+          currentRunId = '';
+        }
+      })();
+
+      activeRunPromise = runPromise;
+      return runPromise;
+    };
+
     return {
       get sessionId(): string {
         return resolvedSessionId;
@@ -648,98 +752,11 @@ export async function createExecutionHostSession(
         hiddenTools.clear();
         engineSession.deactivateAllTools();
       },
-      async prompt(input: string, promptOptions?: EnginePromptOptions): Promise<EngineRunResult> {
-        if (disposed) {
-          throw new Error(`ExecutionHostSession "${resolvedSessionId}" has already been disposed.`);
-        }
-        if (activeRunPromise || activeCompactPromise) {
-          throw new Error(
-            `ExecutionHostSession "${resolvedSessionId}" already has an active run or compaction in progress.`
-          );
-        }
-
-        const runId = (promptOptions?.runId ?? randomUUID()).trim() || randomUUID();
-        const runAbortController = new AbortController();
-        activeRunAbortController = runAbortController;
-        currentRunId = runId;
-
-        const externalSignal = promptOptions?.signal;
-        const onExternalAbort = (): void => {
-          runAbortController.abort();
-        };
-        if (externalSignal) {
-          if (externalSignal.aborted) {
-            runAbortController.abort();
-          } else {
-            externalSignal.addEventListener('abort', onExternalAbort, { once: true });
-          }
-        }
-
-        const onDisposeAbort = (): void => {
-          runAbortController.abort();
-        };
-        if (disposeController.signal.aborted) {
-          runAbortController.abort();
-        } else {
-          disposeController.signal.addEventListener('abort', onDisposeAbort, { once: true });
-        }
-
-        let runPromise: Promise<EngineRunResult> | undefined;
-        runPromise = (async () => {
-          try {
-            const rawResult = await engineSession.prompt(input, {
-              runId,
-              signal: runAbortController.signal,
-              ...(promptOptions?.transientContext !== undefined
-                ? { transientContext: promptOptions.transientContext }
-                : {}),
-              onEvent: (event: EngineEvent) => {
-                if (event.type === 'tool_call_start') {
-                  scrubValuesByCallId.set(
-                    event.toolCallId,
-                    extractScrubValues(event.toolName, event.args, redactorConfig)
-                  );
-                  recordSensitiveValues(event.toolName, event.args);
-                }
-                if (promptOptions?.onEvent) {
-                  const safeEvent = sanitizeEngineEvent(
-                    event,
-                    redactorConfig,
-                    scrubValuesByCallId,
-                    revokedTools,
-                    knownSensitiveValues,
-                    toolOutputLimits.effectiveMaxBytes,
-                    hiddenTools
-                  );
-                  notifyHostObserver(promptOptions.onEvent, safeEvent);
-                }
-              },
-            });
-
-            return sanitizeEngineRunResult(
-              rawResult,
-              redactorConfig,
-              scrubValuesByCallId,
-              revokedTools,
-              knownSensitiveValues,
-              toolOutputLimits.effectiveMaxBytes,
-              hiddenTools
-            );
-          } finally {
-            externalSignal?.removeEventListener('abort', onExternalAbort);
-            disposeController.signal.removeEventListener('abort', onDisposeAbort);
-            if (activeRunAbortController === runAbortController) {
-              activeRunAbortController = undefined;
-            }
-            if (activeRunPromise === runPromise) {
-              activeRunPromise = undefined;
-            }
-            currentRunId = '';
-          }
-        })();
-
-        activeRunPromise = runPromise;
-        return runPromise;
+      prompt(input: string, promptOptions?: EnginePromptOptions): Promise<EngineRunResult> {
+        return executeHostRun({ kind: 'user', input }, promptOptions);
+      },
+      continueInternal(options?: EngineInternalContinuationOptions): Promise<EngineRunResult> {
+        return executeHostRun({ kind: 'internal_continuation' }, options);
       },
       async compact(compactOptions?: EngineCompactOptions): Promise<EngineCompactResult> {
         if (disposed) {

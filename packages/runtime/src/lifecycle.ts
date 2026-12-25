@@ -2,6 +2,7 @@ import type {
   EngineEvent,
   ExecutionHostSession,
   HostDisposeResult,
+  PersistedTurnBaseline,
   TransientContextItem,
 } from '@mini-butty/engine';
 import { RuntimeError } from './errors.js';
@@ -61,6 +62,11 @@ export function hasEnteredHostExecution(stage: ActiveExecutionStage): boolean {
   return stage === 'in_host' || stage === 'host_finished';
 }
 
+export interface ContinuationGoalTarget {
+  readonly goalId: string;
+  readonly revision: number;
+}
+
 export interface ActiveRunHandle {
   readonly runId: string;
   readonly deliveryId?: string;
@@ -68,6 +74,8 @@ export interface ActiveRunHandle {
   readonly startedAt: string;
   readonly hostInstance: ExecutionHostSession;
   readonly abortController: AbortController;
+  readonly continuationTarget?: ContinuationGoalTarget;
+  baseline?: PersistedTurnBaseline;
   executionStage: ActiveExecutionStage;
   goalBound?: boolean;
   boundGoal?: SessionGoal | undefined;
@@ -98,6 +106,7 @@ export interface QueuedSendItem {
   readonly deliveryId: string;
   readonly id: string;
   readonly input: string;
+  readonly continuationTarget?: ContinuationGoalTarget;
   readonly transientContext: readonly TransientContextItem[] | undefined;
   readonly signal: AbortSignal | undefined;
   readonly onEvent: ((event: EngineEvent) => void) | undefined;

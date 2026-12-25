@@ -137,3 +137,9 @@ try {
 - **`getMessages()` 语义**：返回当前活跃会话投影视图（压缩后包含 `compactionSummary` 及保留片段，不包含已被摘要替代的更早消息）。
 - **明确局限**：脱敏仅针对结构化工具参数、错误清洗及已知敏感参数值，**不承诺清理任意自由文本中的未标记敏感信息**；不提供压缩策略框架、独立分词器、后台预压缩、微压缩或会话持久化。
 - **测试边界与稳定性验证**：新增对外契约回归集中在 [contractInterleaving.test.ts](../contractInterleaving.test.ts)（覆盖 `prompt`/`compact` 重入、溢出与分段摘要中途 `abort`/`dispose` 抗迟到响应、异步授权故障与多会话并发隔离、摘要脱敏正负对照与公开封装断言），模块边界单测集中在 [moduleBoundaries.test.ts](../moduleBoundaries.test.ts)，长程稳定性通过独立的 `pnpm verify:soak`（[verify-soak.ts](../scripts/verify-soak.ts)）离线验证。
+
+### 8. 受控单次内部续跑与可证舍弃边界（阶段 3.3.3-A）
+
+- **受控内部续跑（`continueInternal`）**：`EngineSession` 与 `ExecutionHostSession` 提供专用的 `continueInternal(options)` 入口（不接受任意正文或来源覆盖参数），复用与 `prompt()` 完全相同的单次运行锁、权限授权、撤权、工具输出治理、`transientContext` 与事件/用量结算通路；底层通过 Pi 公开 `sendCustomMessage(..., { triggerTurn: true })` 落盘为 `custom_message`（`customType: 'mini_butty_internal_continuation'`, `display: false`），正文仅为固定无业务正文且明确不新增授权的信号 `INTERNAL_CONTINUATION_SIGNAL`。
+- **临时上下文定位与摘要请求实测边界**：`findTransientContextInsertIndex` 同时识别普通 `user` 触发消息与 `mini_butty_internal_continuation` 自定义触发消息，确保 `transientContext`（含目标快照与声明规则）在初次请求与工具回填请求中均准确插入在当次触发消息之前，并在 split-turn 溢出压缩后置于 `compactionSummary` 之后、保留工具调用之前（不入历史、不入摘要、不跨轮残留）。Pi SDK 1.10.0 的 `convertToLlm()` 与 `serializeConversation()` 会将 `custom_message` 在主请求与摘要请求中转换为 `role: 'user'` / `[User]: ...`，因此固定信号必须保持极短、无业务正文并显式声明 `user_authorized=false; grants_permission=none`，由宿主临时注入、Pi 自定义固定信号与模型主动复述三者严格区分。
+- **可证舍弃边界（`readPersistedBranchBaseline` / `resolveInterruptedTranscript`）**：`persistence.ts` 提供 `readPersistedBranchBaseline()` 读取当前持久化分支尾 ID（明确区分已知空历史 `{ kind: 'empty' }` 与既有记录 `{ kind: 'entry', leafId }`），`resolveInterruptedTranscript(..., { strategy: 'discard-unsettled-turn', turnBaseline })` 严格仅舍弃 `turnBaseline` 之后当前活跃分支的可编辑条目；若基线缺失（如混杂历史或已结算尾部的旧记录）、基线不在活跃分支（回退/切换分支）、基线后发生 `compaction`/`branch_summary` 或跨界 `context_edit`，或基线前已存在未配对调用，则以 `UNSETTLED_BOUNDARY_UNPROVABLE` 拒绝破坏性舍弃并完整保留历史（仅无歧义的旧版普通 `user` 未结算尾部维持兼容）。

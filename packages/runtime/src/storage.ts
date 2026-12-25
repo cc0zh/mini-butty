@@ -362,6 +362,34 @@ export function isPlainObject(value: unknown): value is Record<string, unknown> 
 
 const VALID_STATUSES = new Set<PersistedSessionStatus>(['idle', 'in_flight', 'interrupted']);
 
+function validatePersistedBaselineField(
+  value: unknown,
+  sessionIdKey: string,
+  location: string
+): void {
+  if (value === undefined) {
+    return;
+  }
+  if (!isPlainObject(value) || (value.kind !== 'empty' && value.kind !== 'entry')) {
+    throw new RuntimeError(
+      'INDEX_CORRUPT',
+      `Malformed ${location}.baseline for session "${sessionIdKey}".`
+    );
+  }
+  if (value.kind === 'entry') {
+    if (
+      typeof value.leafId !== 'string' ||
+      value.leafId.includes('\0') ||
+      value.leafId.trim().length === 0
+    ) {
+      throw new RuntimeError(
+        'INDEX_CORRUPT',
+        `Malformed ${location}.baseline.leafId for session "${sessionIdKey}".`
+      );
+    }
+  }
+}
+
 function validatePersistedRecord(
   sessionIdKey: string,
   value: unknown,
@@ -389,6 +417,25 @@ function validatePersistedRecord(
       'INDEX_CORRUPT',
       `Malformed index record fields for session "${sessionIdKey}".`
     );
+  }
+
+  if (rec.activeRun !== undefined) {
+    if (!isPlainObject(rec.activeRun)) {
+      throw new RuntimeError(
+        'INDEX_CORRUPT',
+        `Malformed activeRun field for session "${sessionIdKey}".`
+      );
+    }
+    validatePersistedBaselineField(rec.activeRun.baseline, sessionIdKey, 'activeRun');
+  }
+  if (rec.interruption !== undefined) {
+    if (!isPlainObject(rec.interruption)) {
+      throw new RuntimeError(
+        'INDEX_CORRUPT',
+        `Malformed interruption field for session "${sessionIdKey}".`
+      );
+    }
+    validatePersistedBaselineField(rec.interruption.baseline, sessionIdKey, 'interruption');
   }
 
   const typed = value as unknown as PersistedSessionRecord;

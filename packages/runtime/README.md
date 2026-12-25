@@ -131,3 +131,10 @@
 - **受控查询入口与范围边界**：
   - `runtime.getGoalResult({projectId, sessionId, workspace?, goalId?, resultId?})` 要求 `goalId`/`resultId` 至少提供一个，两者同传须一致匹配；先校验运行时状态、身份合法性与会话/项目/工作区归属（语义同 `getGoal`），对无结果、未完成、旧目标、不匹配或跨会话键返回 `undefined`（绝不回落最新结果），返回深冻结隔离副本且不加载 Host、不读取历史或产物文件。
   - 发现仍通过 `listGoals` 完成，不提供 `listGoalResults`；不包含 Task、Assignment、attemptId、TaskResult、`reopenGoal`、核验/关单、自动续跑/唤醒、工作流、`runId`→`entryId` 或 SQLite。
+
+14. **受控单次内部续跑输入与可证中断恢复基线（阶段 3.3.3-A）**
+
+- **自然聊天零负担与来源不可伪造**：普通 `send` / `deliver`（含 `'继续'`、进度询问、补充要求或与系统信号文本相同的输入）始终作为普通可见 `user` 消息处理，不自动创建/改写/暂停/恢复 Goal，不从关键词猜测来源或授权，也不接受来源或自定义消息伪造字段；`createGoal`、`resumeGoal`、`openSession` 与 `resolveInterruption` 均不发送任何模型请求。
+- **包内单次内部续跑入口（`runInternalContinuation`）**：仅在包内（`src/sessionInstance.ts`，不从 `@mini-butty/runtime` 公开导出）提供受控单次执行入口，强制绑定已成功提交的 `active` 目标 `(expectedGoalId, expectedGoalRevision)`，完全复用现有内存 FIFO 队列、`DeliveryLedger`（含不同来源同 `deliveryId` 冲突检测）、Host 权限与异步撤权守卫、按轮目标快照、内置声明结算与生命周期事件。若排队期间或入 Host 前绑定目标不再满足活跃与精确版本要求，自动以 `cancellationReason: 'goal_stale'` 安全取消（零模型/工具请求，零 JSONL 落盘）。
+- **可证恢复边界记录与兼容性**：每次运行在写入 `in_flight` 前通过 Engine `readPersistedBranchBaseline` 记录当前持久化分支基线（已知空历史 `{ kind: 'empty' }` 或确切持久化尾 `leafId`）并随 `activeRun.baseline` / `interruption.baseline` 持久化（无 `baseline` 字段的旧版 `index.json` 保持完全兼容）。显式 `resolveInterruption({ strategy: 'discard-unsettled-turn' })` 严格按 `baseline` 仅舍弃该次未结算尾部，保护此前所有用户消息、助手回复及未关联 `custom_message`；若基线无法证明（如混杂历史无基线、基线不在当前活跃分支、基线后存在 `compaction`/`branch_summary` 或跨界编辑），则明确抛出 `UNSETTLED_BOUNDARY_UNPROVABLE` 拒绝破坏性舍弃并完整保留历史，绝不擅自 `acknowledge` 或自动重放。
+- **范围限制**：阶段 3.3.3-A 仅建立单次受控续跑输入与恢复基础，不包含自动调度循环、预算、无进展算法、唤醒、Task/秘书或 `runId`→`entryId` 完整映射。

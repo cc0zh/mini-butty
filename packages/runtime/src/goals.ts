@@ -815,6 +815,15 @@ export class SerializedGoalStore {
     return getActiveGoalFromSnapshot(this.#cached, sessionId);
   }
 
+  getGoalForSession(sessionId: string, goalId: string): SessionGoal | undefined {
+    const list = this.#cached.sessions[sessionId];
+    if (!list || list.length === 0) {
+      return undefined;
+    }
+    const found = list.find((g) => g.goalId === goalId);
+    return found ? cloneFrozenGoal(found) : undefined;
+  }
+
   async mutate<T>(
     mutator: (
       draft: { sessions: Record<string, SessionGoal[]>; results?: Record<string, GoalResult> },

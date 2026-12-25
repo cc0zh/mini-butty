@@ -1,5 +1,9 @@
 import { existsSync } from 'node:fs';
-import { EnginePersistenceError, validateAndInspectTranscriptFile } from '@mini-butty/engine';
+import {
+  EnginePersistenceError,
+  type PersistedTurnBaseline,
+  validateAndInspectTranscriptFile,
+} from '@mini-butty/engine';
 import { RuntimeError } from './errors.js';
 import { resolveAndVerifySessionPaths, type SerializedIndexStore } from './storage.js';
 import type {
@@ -31,6 +35,8 @@ export function mapEnginePersistenceError(error: unknown): never {
         throw new RuntimeError('TRANSCRIPT_CORRUPT', error.message, { cause: error });
       case 'SESSION_IDENTITY_MISMATCH':
         throw new RuntimeError('PROJECT_MISMATCH', error.message, { cause: error });
+      case 'UNSETTLED_BOUNDARY_UNPROVABLE':
+        throw new RuntimeError('UNSETTLED_BOUNDARY_UNPROVABLE', error.message, { cause: error });
       default:
         throw new RuntimeError('INVALID_CONFIG', error.message, { cause: error });
     }
@@ -41,6 +47,7 @@ export function mapEnginePersistenceError(error: unknown): never {
 export function buildInterruptionInfo(params: {
   readonly reason: InterruptionReason;
   readonly runId?: string;
+  readonly baseline?: PersistedTurnBaseline;
   readonly unpairedToolCalls: PersistedInterruptionInfo['unpairedToolCalls'];
   readonly detectedAt?: string;
 }): PersistedInterruptionInfo {
@@ -49,6 +56,7 @@ export function buildInterruptionInfo(params: {
     reason: params.reason,
     detectedAt: params.detectedAt ?? new Date().toISOString(),
     ...(params.runId !== undefined ? { runId: params.runId } : {}),
+    ...(params.baseline !== undefined ? { baseline: structuredClone(params.baseline) } : {}),
     unpairedToolCalls: params.unpairedToolCalls,
     warning: DEFAULT_INTERRUPTION_WARNING,
     requiresExplicitHandling: true,
@@ -214,6 +222,7 @@ export function refreshInterruptionFromTranscript(params: {
     return buildInterruptionInfo({
       reason: params.fallback.reason,
       ...(params.fallback.runId !== undefined ? { runId: params.fallback.runId } : {}),
+      ...(params.fallback.baseline !== undefined ? { baseline: params.fallback.baseline } : {}),
       unpairedToolCalls: inspection.unpairedToolCalls,
       detectedAt: params.fallback.detectedAt,
     });
@@ -254,11 +263,13 @@ export async function reconcileSessionRecord(params: {
     if (current.status === 'interrupted' && current.interruption !== undefined) {
       return current;
     }
+    const baseline = current.activeRun?.baseline ?? current.interruption?.baseline;
     const interruption =
       current.interruption ??
       buildInterruptionInfo({
         reason: current.status === 'in_flight' ? 'unsettled_run' : 'unknown_state',
         ...(current.activeRun?.runId !== undefined ? { runId: current.activeRun.runId } : {}),
+        ...(baseline !== undefined ? { baseline } : {}),
         unpairedToolCalls: [],
       });
     const { result } = await params.indexStore.mutate((draft) => {
@@ -321,6 +332,7 @@ export async function reconcileSessionRecord(params: {
       : current.status === 'in_flight'
         ? 'unsettled_run'
         : (current.interruption?.reason ?? 'unknown_state');
+    const baseline = current.activeRun?.baseline ?? current.interruption?.baseline;
     const interruption = buildInterruptionInfo({
       reason,
       ...(current.activeRun?.runId !== undefined
@@ -328,6 +340,7 @@ export async function reconcileSessionRecord(params: {
         : current.interruption?.runId !== undefined
           ? { runId: current.interruption.runId }
           : {}),
+      ...(baseline !== undefined ? { baseline } : {}),
       unpairedToolCalls: inspection.unpairedToolCalls,
       ...(current.interruption?.detectedAt !== undefined && !hasUnpaired
         ? { detectedAt: current.interruption.detectedAt }
@@ -338,6 +351,8 @@ export async function reconcileSessionRecord(params: {
       current.status !== 'interrupted' ||
       !current.transcriptCreated ||
       current.activeRun !== undefined ||
+      JSON.stringify(current.interruption?.baseline ?? null) !==
+        JSON.stringify(interruption.baseline ?? null) ||
       JSON.stringify(current.interruption?.unpairedToolCalls ?? []) !==
         JSON.stringify(interruption.unpairedToolCalls);
 

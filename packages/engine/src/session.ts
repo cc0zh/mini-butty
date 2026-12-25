@@ -30,7 +30,12 @@ import {
 import { createMagpieRegistration } from './magpie.js';
 import { createConfiguredSessionManager } from './persistence.js';
 import { HeadlessResourceLoader } from './resourceLoader.js';
-import { formatTransientContext, TRANSIENT_CONTEXT_CUSTOM_TYPE } from './transientContext.js';
+import {
+  formatTransientContext,
+  INTERNAL_CONTINUATION_CUSTOM_TYPE,
+  INTERNAL_CONTINUATION_SIGNAL,
+  TRANSIENT_CONTEXT_CUSTOM_TYPE,
+} from './transientContext.js';
 import type {
   CompactionOutcome,
   CompactionReason,
@@ -42,6 +47,7 @@ import type {
   EngineCompactResult,
   EngineContextUsage,
   EngineEvent,
+  EngineInternalContinuationOptions,
   EnginePromptOptions,
   EngineRunOutcome,
   EngineRunResult,
@@ -389,12 +395,16 @@ interface ActiveCompactionControl {
   disposedWhileActive: boolean;
 }
 
+type RunTrigger =
+  { readonly kind: 'user'; readonly input: string } | { readonly kind: 'internal_continuation' };
+
 interface ActiveTransientContext {
   readonly text: string;
   readonly runStartedAtMs: number;
   readonly timestamp: number;
-  userMessageRef?: AgentMessage;
-  userMessageTimestamp?: number;
+  readonly triggerKind: RunTrigger['kind'];
+  triggerMessageRef?: AgentMessage;
+  triggerMessageTimestamp?: number;
 }
 
 interface PendingGuardFailure {
@@ -402,13 +412,25 @@ interface PendingGuardFailure {
   readonly message: string;
 }
 
+function matchesTriggerMessage(message: AgentMessage, triggerKind: RunTrigger['kind']): boolean {
+  if (triggerKind === 'user') {
+    return message.role === 'user';
+  }
+  return (
+    message.role === 'custom' &&
+    'customType' in message &&
+    message.customType === INTERNAL_CONTINUATION_CUSTOM_TYPE
+  );
+}
+
 /**
  * Computes the safe insertion index for the current run's transient context inside Pi's
  * transient request view:
- * 1. Immediately BEFORE this run's user message when present (normal turns, tool backfill,
- *    pre-prompt compaction, and non-split-turn overflow compaction).
+ * 1. Immediately BEFORE this run's trigger message (`user` or internal continuation `custom`)
+ *    when present (normal turns, tool backfill, pre-prompt compaction, and non-split-turn
+ *    overflow compaction).
  * 2. Immediately AFTER the latest `compactionSummary` (and BEFORE any kept assistant/toolResult
- *    messages) when split-turn compaction has folded this run's original user message into
+ *    messages) when split-turn compaction has folded this run's original trigger message into
  *    the summary — ensuring transient context stays bound to this run and NEVER lands after
  *    the final `toolResult` masquerading as a new user message.
  */
@@ -416,29 +438,31 @@ function findTransientContextInsertIndex(
   visible: readonly AgentMessage[],
   ctx: ActiveTransientContext
 ): number {
-  if (ctx.userMessageRef !== undefined) {
+  if (ctx.triggerMessageRef !== undefined) {
     for (let i = visible.length - 1; i >= 0; i -= 1) {
-      if (visible[i] === ctx.userMessageRef) {
+      if (visible[i] === ctx.triggerMessageRef) {
         return i;
       }
     }
   }
 
-  if (ctx.userMessageTimestamp !== undefined) {
+  if (ctx.triggerMessageTimestamp !== undefined) {
     for (let i = visible.length - 1; i >= 0; i -= 1) {
       const msg = visible[i];
-      if (msg && msg.role === 'user' && msg.timestamp === ctx.userMessageTimestamp) {
+      if (
+        msg &&
+        matchesTriggerMessage(msg, ctx.triggerKind) &&
+        msg.timestamp === ctx.triggerMessageTimestamp
+      ) {
         return i;
       }
     }
   }
 
-  if (ctx.userMessageRef === undefined) {
-    for (let i = visible.length - 1; i >= 0; i -= 1) {
-      const msg = visible[i];
-      if (msg && msg.role === 'user' && msg.timestamp >= ctx.runStartedAtMs) {
-        return i;
-      }
+  for (let i = visible.length - 1; i >= 0; i -= 1) {
+    const msg = visible[i];
+    if (msg && matchesTriggerMessage(msg, ctx.triggerKind) && msg.timestamp >= ctx.runStartedAtMs) {
+      return i;
     }
   }
 
@@ -818,6 +842,486 @@ export async function createEngineSessionInternal(
     session.setActiveToolsByName(orderedActive);
   };
 
+  const executeRun = async (
+    trigger: RunTrigger,
+    promptOptions?: EnginePromptOptions
+  ): Promise<EngineRunResult> => {
+    if (disposed) {
+      throw new Error(`EngineSession "${session.sessionId}" has already been disposed.`);
+    }
+    if (activeRun || activeCompaction) {
+      throw new Error(
+        `EngineSession "${session.sessionId}" already has an active run in progress.`
+      );
+    }
+
+    const runControl: ActiveRunControl = {
+      settled: false,
+      abortRequested: false,
+      disposedWhileActive: false,
+    };
+    activeRun = runControl;
+    const runId = (promptOptions?.runId ?? randomUUID()).trim() || randomUUID();
+    const startedAt = performance.now();
+    const events: EngineEvent[] = [];
+    let seq = 0;
+
+    const emit = (event: EngineEvent): void => {
+      events.push(event);
+      if (promptOptions?.onEvent) {
+        notifyObserver(promptOptions.onEvent, cloneEventForObserver(event));
+      }
+    };
+
+    const nextBase = () => ({
+      sessionId: session.sessionId,
+      runId,
+      seq: ++seq,
+      timestampMs: Date.now(),
+    });
+
+    let unsubscribe: (() => void) | undefined;
+    let onAbortSignal: (() => void) | undefined;
+    let sessionRunStarted = false;
+
+    try {
+      emit({
+        ...nextBase(),
+        type: 'run_start',
+        inputLength:
+          trigger.kind === 'user' ? trigger.input.length : INTERNAL_CONTINUATION_SIGNAL.length,
+      });
+
+      if (
+        promptOptions?.signal?.aborted ||
+        runControl.abortRequested ||
+        runControl.disposedWhileActive
+      ) {
+        runControl.settled = true;
+        emit({
+          ...nextBase(),
+          type: 'session_settled',
+          aborted: true,
+        });
+        const durationMs = performance.now() - startedAt;
+        emit({
+          ...nextBase(),
+          type: 'run_end',
+          outcome: 'aborted',
+          settled: true,
+          durationMs,
+        });
+        return {
+          sessionId: session.sessionId,
+          runId,
+          outcome: 'aborted',
+          settled: true,
+          text: '',
+          streamedText: '',
+          toolCalls: [],
+          events,
+          inputCache: summarizeRunInputCacheStats([]),
+          durationMs,
+        };
+      }
+
+      const formattedTransient = formatTransientContext(promptOptions?.transientContext);
+      const runStartedAtMs = Date.now();
+      if (formattedTransient !== undefined) {
+        activeTransientContext = {
+          text: formattedTransient,
+          runStartedAtMs,
+          timestamp: runStartedAtMs,
+          triggerKind: trigger.kind,
+        };
+      }
+
+      let turnIndex = 0;
+      let streamedText = '';
+      let currentTurnStreamedText = '';
+      let lastAssistantMessage: AssistantMessage | undefined;
+      let aggregatedUsage: Usage | undefined;
+      let aggregatedCompactionUsage: Usage | undefined;
+      let settledAborted = false;
+      let externalAborted = false;
+      let promptThrownError: string | undefined;
+      let openCompactionReason: CompactionReason | undefined;
+      const turnInputCacheStats: TurnInputCacheStats[] = [];
+      const runCompactions: CompactionSummaryRecord[] = [];
+
+      const pendingTools = new Map<string, { toolName: string; args: unknown }>();
+      const toolCalls: ObservedToolCall[] = [];
+
+      unsubscribe = session.subscribe((event: AgentSessionEvent) => {
+        switch (event.type) {
+          case 'message_start': {
+            if (
+              activeTransientContext &&
+              activeTransientContext.triggerMessageRef === undefined &&
+              matchesTriggerMessage(event.message, activeTransientContext.triggerKind)
+            ) {
+              activeTransientContext.triggerMessageRef = event.message;
+              activeTransientContext.triggerMessageTimestamp = event.message.timestamp;
+            }
+            break;
+          }
+          case 'turn_start': {
+            turnIndex += 1;
+            inMainTurn = true;
+            currentTurnStreamedText = '';
+            lastAssistantMessage = undefined;
+            currentTurnSawRawUsage = false;
+            currentTurnCacheReadReported = undefined;
+            emit({
+              ...nextBase(),
+              type: 'turn_start',
+              turnIndex,
+            });
+            break;
+          }
+          case 'message_update': {
+            if (event.assistantMessageEvent.type === 'text_delta') {
+              const delta = event.assistantMessageEvent.delta;
+              streamedText += delta;
+              currentTurnStreamedText += delta;
+              emit({
+                ...nextBase(),
+                type: 'text_delta',
+                delta,
+              });
+            }
+            break;
+          }
+          case 'tool_execution_start': {
+            const argsForResult = cloneValue(event.args);
+            const argsForEvent = cloneValue(event.args);
+            pendingTools.set(event.toolCallId, {
+              toolName: event.toolName,
+              args: argsForResult,
+            });
+            emit({
+              ...nextBase(),
+              type: 'tool_call_start',
+              toolCallId: event.toolCallId,
+              toolName: event.toolName,
+              args: argsForEvent,
+            });
+            break;
+          }
+          case 'tool_execution_end': {
+            const started = pendingTools.get(event.toolCallId);
+            pendingTools.delete(event.toolCallId);
+            const resultText = extractToolResultText(event.result);
+            const observed: ObservedToolCall = {
+              toolCallId: event.toolCallId,
+              toolName: event.toolName,
+              args: started?.args,
+              isError: event.isError,
+              resultText,
+              ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
+            };
+            toolCalls.push(observed);
+            emit({
+              ...nextBase(),
+              type: 'tool_call_end',
+              toolCallId: event.toolCallId,
+              toolName: event.toolName,
+              isError: event.isError,
+              resultText,
+              ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
+            });
+            break;
+          }
+          case 'turn_end': {
+            inMainTurn = false;
+            let stopReason: StopReason | undefined;
+            let turnUsage: Usage | undefined;
+            let turnUsageForCache: Usage | undefined;
+            if (isAssistantMessage(event.message)) {
+              lastAssistantMessage = event.message;
+              stopReason = event.message.stopReason;
+              if (isReportedUsage(event.message.usage)) {
+                turnUsage = cloneUsage(event.message.usage);
+                turnUsageForCache = turnUsage;
+                aggregatedUsage = mergeUsage(aggregatedUsage, turnUsage);
+              } else if (currentTurnSawRawUsage) {
+                // Upstream explicitly emitted a usage object with all-zero counters (denominator 0).
+                turnUsageForCache = cloneUsage(event.message.usage);
+              }
+            }
+            const turnInputCache = computeTurnInputCacheStats({
+              ...(turnUsageForCache !== undefined ? { usage: turnUsageForCache } : {}),
+              ...(currentTurnCacheReadReported !== undefined
+                ? { cacheReadReported: currentTurnCacheReadReported }
+                : {}),
+            });
+            turnInputCacheStats.push(turnInputCache);
+            emit({
+              ...nextBase(),
+              type: 'turn_end',
+              turnIndex,
+              toolResultCount: event.toolResults.length,
+              ...(stopReason !== undefined ? { stopReason } : {}),
+              ...(turnUsage !== undefined ? { usage: turnUsage } : {}),
+              inputCache: cloneTurnInputCacheStats(turnInputCache),
+            });
+            break;
+          }
+          case 'agent_end': {
+            emit({
+              ...nextBase(),
+              type: 'agent_end',
+              willRetry: event.willRetry,
+              messageCount: event.messages.length,
+            });
+            break;
+          }
+          case 'compaction_start': {
+            inCompaction = true;
+            openCompactionReason = event.reason;
+            pendingGuardFailure = undefined;
+            emit({
+              ...nextBase(),
+              type: 'compaction_start',
+              reason: event.reason,
+            });
+            break;
+          }
+          case 'compaction_end': {
+            inCompaction = false;
+            openCompactionReason = undefined;
+            const guardFailure = pendingGuardFailure;
+            pendingGuardFailure = undefined;
+            const genuinelyAborted =
+              externalAborted || runControl.abortRequested || runControl.disposedWhileActive;
+            const effectiveAborted = guardFailure ? genuinelyAborted : event.aborted;
+            const rawErrorMessage =
+              guardFailure && !genuinelyAborted ? guardFailure.message : event.errorMessage;
+            const safeErrorMessage =
+              rawErrorMessage !== undefined
+                ? compactionGuard
+                  ? compactionGuard.sanitizeErrorMessage(rawErrorMessage)
+                  : rawErrorMessage
+                : undefined;
+            const compactionOutcome: CompactionOutcome = effectiveAborted
+              ? 'aborted'
+              : event.result !== undefined && safeErrorMessage === undefined
+                ? 'completed'
+                : 'failed';
+            const summaryUsage =
+              event.result?.usage && isReportedUsage(event.result.usage)
+                ? cloneUsage(event.result.usage)
+                : undefined;
+            if (summaryUsage) {
+              aggregatedCompactionUsage = mergeUsage(aggregatedCompactionUsage, summaryUsage);
+            }
+            const record: CompactionSummaryRecord = {
+              reason: event.reason,
+              outcome: compactionOutcome,
+              aborted: effectiveAborted,
+              willRetry: event.willRetry,
+              ...(event.result?.tokensBefore !== undefined
+                ? { tokensBefore: event.result.tokensBefore }
+                : {}),
+              ...(event.result?.estimatedTokensAfter !== undefined
+                ? { estimatedTokensAfter: event.result.estimatedTokensAfter }
+                : {}),
+              ...(summaryUsage !== undefined ? { usage: cloneUsage(summaryUsage) } : {}),
+              ...(safeErrorMessage !== undefined ? { errorMessage: safeErrorMessage } : {}),
+            };
+            runCompactions.push(record);
+            emit({
+              ...nextBase(),
+              type: 'compaction_end',
+              reason: event.reason,
+              outcome: compactionOutcome,
+              aborted: effectiveAborted,
+              willRetry: event.willRetry,
+              ...(record.tokensBefore !== undefined ? { tokensBefore: record.tokensBefore } : {}),
+              ...(record.estimatedTokensAfter !== undefined
+                ? { estimatedTokensAfter: record.estimatedTokensAfter }
+                : {}),
+              ...(summaryUsage !== undefined ? { usage: summaryUsage } : {}),
+              ...(safeErrorMessage !== undefined ? { errorMessage: safeErrorMessage } : {}),
+            });
+            break;
+          }
+          case 'agent_settled': {
+            if (!runControl.settled) {
+              runControl.settled = true;
+              settledAborted = event.aborted;
+              emit({
+                ...nextBase(),
+                type: 'session_settled',
+                aborted: event.aborted,
+              });
+            }
+            break;
+          }
+          default:
+            break;
+        }
+      });
+
+      onAbortSignal = () => {
+        externalAborted = true;
+        runControl.abortRequested = true;
+        void session.abort().catch(() => {
+          // Abort errors are surfaced via session outcome rather than unhandled rejections.
+        });
+      };
+      promptOptions?.signal?.addEventListener('abort', onAbortSignal, { once: true });
+
+      sessionRunStarted = true;
+      try {
+        if (trigger.kind === 'user') {
+          await session.prompt(trigger.input, { expandPromptTemplates: false });
+        } else {
+          await session.sendCustomMessage(
+            {
+              customType: INTERNAL_CONTINUATION_CUSTOM_TYPE,
+              content: INTERNAL_CONTINUATION_SIGNAL,
+              display: false,
+              details: {
+                origin: 'host_internal_continuation',
+                version: 1,
+              },
+            },
+            { triggerTurn: true }
+          );
+        }
+      } catch (error) {
+        promptThrownError = formatErrorMessage(error);
+      } finally {
+        await session.waitForIdle();
+        if (onAbortSignal) {
+          promptOptions?.signal?.removeEventListener('abort', onAbortSignal);
+          onAbortSignal = undefined;
+        }
+        if (unsubscribe) {
+          unsubscribe();
+          unsubscribe = undefined;
+        }
+      }
+
+      const stopReason = lastAssistantMessage?.stopReason;
+      const assistantError = lastAssistantMessage?.errorMessage;
+      const isAborted =
+        externalAborted ||
+        settledAborted ||
+        runControl.abortRequested ||
+        runControl.disposedWhileActive ||
+        stopReason === 'aborted';
+      const errorMessage = promptThrownError ?? assistantError;
+
+      // If dispose() cleared Pi's listeners mid-compaction, close the open compaction event cleanly.
+      if (openCompactionReason !== undefined) {
+        const closingReason = openCompactionReason;
+        openCompactionReason = undefined;
+        inCompaction = false;
+        const record: CompactionSummaryRecord = {
+          reason: closingReason,
+          outcome: 'aborted',
+          aborted: true,
+          willRetry: false,
+        };
+        runCompactions.push(record);
+        emit({
+          ...nextBase(),
+          type: 'compaction_end',
+          reason: closingReason,
+          outcome: 'aborted',
+          aborted: true,
+          willRetry: false,
+        });
+      }
+
+      if (!runControl.settled && session.isIdle) {
+        runControl.settled = true;
+        emit({
+          ...nextBase(),
+          type: 'session_settled',
+          aborted: isAborted,
+        });
+      }
+
+      let outcome: EngineRunOutcome;
+      if (isAborted) {
+        outcome = 'aborted';
+      } else if (promptThrownError !== undefined || stopReason === 'error') {
+        outcome = 'failed';
+      } else {
+        outcome = 'completed';
+      }
+
+      // Only reflect the final turn's output; never fall back to earlier turns' preamble text
+      // when the final turn returned empty text or failed.
+      const finalText =
+        outcome === 'failed'
+          ? ''
+          : lastAssistantMessage !== undefined
+            ? extractTextFromAssistantMessage(lastAssistantMessage)
+            : currentTurnStreamedText;
+      const durationMs = performance.now() - startedAt;
+      const usage: Usage | undefined =
+        aggregatedUsage !== undefined ? cloneUsage(aggregatedUsage) : undefined;
+      const compactionUsage: Usage | undefined =
+        aggregatedCompactionUsage !== undefined ? cloneUsage(aggregatedCompactionUsage) : undefined;
+      const inputCache = cloneRunInputCacheStats(summarizeRunInputCacheStats(turnInputCacheStats));
+      const isSettled = runControl.settled && session.isIdle;
+
+      emit({
+        ...nextBase(),
+        type: 'run_end',
+        outcome,
+        settled: isSettled,
+        durationMs,
+        ...(errorMessage !== undefined ? { errorMessage } : {}),
+      });
+
+      return {
+        sessionId: session.sessionId,
+        runId,
+        outcome,
+        settled: isSettled,
+        text: finalText,
+        streamedText,
+        toolCalls,
+        events,
+        inputCache,
+        durationMs,
+        ...(stopReason !== undefined ? { stopReason } : {}),
+        ...(errorMessage !== undefined ? { errorMessage } : {}),
+        ...(usage !== undefined ? { usage } : {}),
+        ...(runCompactions.length > 0 ? { compactions: runCompactions } : {}),
+        ...(compactionUsage !== undefined ? { compactionUsage } : {}),
+      };
+    } finally {
+      activeTransientContext = undefined;
+      inMainTurn = false;
+      inCompaction = false;
+      pendingGuardFailure = undefined;
+      currentTurnSawRawUsage = false;
+      currentTurnCacheReadReported = undefined;
+      if (sessionRunStarted && !session.isIdle) {
+        try {
+          await session.waitForIdle();
+        } catch {
+          // Ensure activeRun is always released even if waitForIdle rejects during cleanup.
+        }
+      }
+      if (onAbortSignal) {
+        promptOptions?.signal?.removeEventListener('abort', onAbortSignal);
+      }
+      if (unsubscribe) {
+        unsubscribe();
+      }
+      if (activeRun === runControl) {
+        activeRun = undefined;
+      }
+    }
+  };
+
   return {
     get sessionId(): string {
       return session.sessionId;
@@ -871,468 +1375,11 @@ export async function createEngineSessionInternal(
       activeCustomTools.clear();
       session.setActiveToolsByName([]);
     },
-    async prompt(input: string, promptOptions?: EnginePromptOptions): Promise<EngineRunResult> {
-      if (disposed) {
-        throw new Error(`EngineSession "${session.sessionId}" has already been disposed.`);
-      }
-      if (activeRun || activeCompaction) {
-        throw new Error(
-          `EngineSession "${session.sessionId}" already has an active run in progress.`
-        );
-      }
-
-      const runControl: ActiveRunControl = {
-        settled: false,
-        abortRequested: false,
-        disposedWhileActive: false,
-      };
-      activeRun = runControl;
-      const runId = (promptOptions?.runId ?? randomUUID()).trim() || randomUUID();
-      const startedAt = performance.now();
-      const events: EngineEvent[] = [];
-      let seq = 0;
-
-      const emit = (event: EngineEvent): void => {
-        events.push(event);
-        if (promptOptions?.onEvent) {
-          notifyObserver(promptOptions.onEvent, cloneEventForObserver(event));
-        }
-      };
-
-      const nextBase = () => ({
-        sessionId: session.sessionId,
-        runId,
-        seq: ++seq,
-        timestampMs: Date.now(),
-      });
-
-      let unsubscribe: (() => void) | undefined;
-      let onAbortSignal: (() => void) | undefined;
-      let sessionRunStarted = false;
-
-      try {
-        emit({
-          ...nextBase(),
-          type: 'run_start',
-          inputLength: input.length,
-        });
-
-        if (
-          promptOptions?.signal?.aborted ||
-          runControl.abortRequested ||
-          runControl.disposedWhileActive
-        ) {
-          runControl.settled = true;
-          emit({
-            ...nextBase(),
-            type: 'session_settled',
-            aborted: true,
-          });
-          const durationMs = performance.now() - startedAt;
-          emit({
-            ...nextBase(),
-            type: 'run_end',
-            outcome: 'aborted',
-            settled: true,
-            durationMs,
-          });
-          return {
-            sessionId: session.sessionId,
-            runId,
-            outcome: 'aborted',
-            settled: true,
-            text: '',
-            streamedText: '',
-            toolCalls: [],
-            events,
-            inputCache: summarizeRunInputCacheStats([]),
-            durationMs,
-          };
-        }
-
-        const formattedTransient = formatTransientContext(promptOptions?.transientContext);
-        const runStartedAtMs = Date.now();
-        if (formattedTransient !== undefined) {
-          activeTransientContext = {
-            text: formattedTransient,
-            runStartedAtMs,
-            timestamp: runStartedAtMs,
-          };
-        }
-
-        let turnIndex = 0;
-        let streamedText = '';
-        let currentTurnStreamedText = '';
-        let lastAssistantMessage: AssistantMessage | undefined;
-        let aggregatedUsage: Usage | undefined;
-        let aggregatedCompactionUsage: Usage | undefined;
-        let settledAborted = false;
-        let externalAborted = false;
-        let promptThrownError: string | undefined;
-        let openCompactionReason: CompactionReason | undefined;
-        const turnInputCacheStats: TurnInputCacheStats[] = [];
-        const runCompactions: CompactionSummaryRecord[] = [];
-
-        const pendingTools = new Map<string, { toolName: string; args: unknown }>();
-        const toolCalls: ObservedToolCall[] = [];
-
-        unsubscribe = session.subscribe((event: AgentSessionEvent) => {
-          switch (event.type) {
-            case 'message_start': {
-              if (
-                activeTransientContext &&
-                activeTransientContext.userMessageRef === undefined &&
-                event.message.role === 'user'
-              ) {
-                activeTransientContext.userMessageRef = event.message;
-                activeTransientContext.userMessageTimestamp = event.message.timestamp;
-              }
-              break;
-            }
-            case 'turn_start': {
-              turnIndex += 1;
-              inMainTurn = true;
-              currentTurnStreamedText = '';
-              lastAssistantMessage = undefined;
-              currentTurnSawRawUsage = false;
-              currentTurnCacheReadReported = undefined;
-              emit({
-                ...nextBase(),
-                type: 'turn_start',
-                turnIndex,
-              });
-              break;
-            }
-            case 'message_update': {
-              if (event.assistantMessageEvent.type === 'text_delta') {
-                const delta = event.assistantMessageEvent.delta;
-                streamedText += delta;
-                currentTurnStreamedText += delta;
-                emit({
-                  ...nextBase(),
-                  type: 'text_delta',
-                  delta,
-                });
-              }
-              break;
-            }
-            case 'tool_execution_start': {
-              const argsForResult = cloneValue(event.args);
-              const argsForEvent = cloneValue(event.args);
-              pendingTools.set(event.toolCallId, {
-                toolName: event.toolName,
-                args: argsForResult,
-              });
-              emit({
-                ...nextBase(),
-                type: 'tool_call_start',
-                toolCallId: event.toolCallId,
-                toolName: event.toolName,
-                args: argsForEvent,
-              });
-              break;
-            }
-            case 'tool_execution_end': {
-              const started = pendingTools.get(event.toolCallId);
-              pendingTools.delete(event.toolCallId);
-              const resultText = extractToolResultText(event.result);
-              const observed: ObservedToolCall = {
-                toolCallId: event.toolCallId,
-                toolName: event.toolName,
-                args: started?.args,
-                isError: event.isError,
-                resultText,
-                ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
-              };
-              toolCalls.push(observed);
-              emit({
-                ...nextBase(),
-                type: 'tool_call_end',
-                toolCallId: event.toolCallId,
-                toolName: event.toolName,
-                isError: event.isError,
-                resultText,
-                ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
-              });
-              break;
-            }
-            case 'turn_end': {
-              inMainTurn = false;
-              let stopReason: StopReason | undefined;
-              let turnUsage: Usage | undefined;
-              let turnUsageForCache: Usage | undefined;
-              if (isAssistantMessage(event.message)) {
-                lastAssistantMessage = event.message;
-                stopReason = event.message.stopReason;
-                if (isReportedUsage(event.message.usage)) {
-                  turnUsage = cloneUsage(event.message.usage);
-                  turnUsageForCache = turnUsage;
-                  aggregatedUsage = mergeUsage(aggregatedUsage, turnUsage);
-                } else if (currentTurnSawRawUsage) {
-                  // Upstream explicitly emitted a usage object with all-zero counters (denominator 0).
-                  turnUsageForCache = cloneUsage(event.message.usage);
-                }
-              }
-              const turnInputCache = computeTurnInputCacheStats({
-                ...(turnUsageForCache !== undefined ? { usage: turnUsageForCache } : {}),
-                ...(currentTurnCacheReadReported !== undefined
-                  ? { cacheReadReported: currentTurnCacheReadReported }
-                  : {}),
-              });
-              turnInputCacheStats.push(turnInputCache);
-              emit({
-                ...nextBase(),
-                type: 'turn_end',
-                turnIndex,
-                toolResultCount: event.toolResults.length,
-                ...(stopReason !== undefined ? { stopReason } : {}),
-                ...(turnUsage !== undefined ? { usage: turnUsage } : {}),
-                inputCache: cloneTurnInputCacheStats(turnInputCache),
-              });
-              break;
-            }
-            case 'agent_end': {
-              emit({
-                ...nextBase(),
-                type: 'agent_end',
-                willRetry: event.willRetry,
-                messageCount: event.messages.length,
-              });
-              break;
-            }
-            case 'compaction_start': {
-              inCompaction = true;
-              openCompactionReason = event.reason;
-              pendingGuardFailure = undefined;
-              emit({
-                ...nextBase(),
-                type: 'compaction_start',
-                reason: event.reason,
-              });
-              break;
-            }
-            case 'compaction_end': {
-              inCompaction = false;
-              openCompactionReason = undefined;
-              const guardFailure = pendingGuardFailure;
-              pendingGuardFailure = undefined;
-              const genuinelyAborted =
-                externalAborted || runControl.abortRequested || runControl.disposedWhileActive;
-              const effectiveAborted = guardFailure ? genuinelyAborted : event.aborted;
-              const rawErrorMessage =
-                guardFailure && !genuinelyAborted ? guardFailure.message : event.errorMessage;
-              const safeErrorMessage =
-                rawErrorMessage !== undefined
-                  ? compactionGuard
-                    ? compactionGuard.sanitizeErrorMessage(rawErrorMessage)
-                    : rawErrorMessage
-                  : undefined;
-              const compactionOutcome: CompactionOutcome = effectiveAborted
-                ? 'aborted'
-                : event.result !== undefined && safeErrorMessage === undefined
-                  ? 'completed'
-                  : 'failed';
-              const summaryUsage =
-                event.result?.usage && isReportedUsage(event.result.usage)
-                  ? cloneUsage(event.result.usage)
-                  : undefined;
-              if (summaryUsage) {
-                aggregatedCompactionUsage = mergeUsage(aggregatedCompactionUsage, summaryUsage);
-              }
-              const record: CompactionSummaryRecord = {
-                reason: event.reason,
-                outcome: compactionOutcome,
-                aborted: effectiveAborted,
-                willRetry: event.willRetry,
-                ...(event.result?.tokensBefore !== undefined
-                  ? { tokensBefore: event.result.tokensBefore }
-                  : {}),
-                ...(event.result?.estimatedTokensAfter !== undefined
-                  ? { estimatedTokensAfter: event.result.estimatedTokensAfter }
-                  : {}),
-                ...(summaryUsage !== undefined ? { usage: cloneUsage(summaryUsage) } : {}),
-                ...(safeErrorMessage !== undefined ? { errorMessage: safeErrorMessage } : {}),
-              };
-              runCompactions.push(record);
-              emit({
-                ...nextBase(),
-                type: 'compaction_end',
-                reason: event.reason,
-                outcome: compactionOutcome,
-                aborted: effectiveAborted,
-                willRetry: event.willRetry,
-                ...(record.tokensBefore !== undefined ? { tokensBefore: record.tokensBefore } : {}),
-                ...(record.estimatedTokensAfter !== undefined
-                  ? { estimatedTokensAfter: record.estimatedTokensAfter }
-                  : {}),
-                ...(summaryUsage !== undefined ? { usage: summaryUsage } : {}),
-                ...(safeErrorMessage !== undefined ? { errorMessage: safeErrorMessage } : {}),
-              });
-              break;
-            }
-            case 'agent_settled': {
-              if (!runControl.settled) {
-                runControl.settled = true;
-                settledAborted = event.aborted;
-                emit({
-                  ...nextBase(),
-                  type: 'session_settled',
-                  aborted: event.aborted,
-                });
-              }
-              break;
-            }
-            default:
-              break;
-          }
-        });
-
-        onAbortSignal = () => {
-          externalAborted = true;
-          runControl.abortRequested = true;
-          void session.abort().catch(() => {
-            // Abort errors are surfaced via session outcome rather than unhandled rejections.
-          });
-        };
-        promptOptions?.signal?.addEventListener('abort', onAbortSignal, { once: true });
-
-        sessionRunStarted = true;
-        try {
-          await session.prompt(input, { expandPromptTemplates: false });
-        } catch (error) {
-          promptThrownError = formatErrorMessage(error);
-        } finally {
-          await session.waitForIdle();
-          if (onAbortSignal) {
-            promptOptions?.signal?.removeEventListener('abort', onAbortSignal);
-            onAbortSignal = undefined;
-          }
-          if (unsubscribe) {
-            unsubscribe();
-            unsubscribe = undefined;
-          }
-        }
-
-        const stopReason = lastAssistantMessage?.stopReason;
-        const assistantError = lastAssistantMessage?.errorMessage;
-        const isAborted =
-          externalAborted ||
-          settledAborted ||
-          runControl.abortRequested ||
-          runControl.disposedWhileActive ||
-          stopReason === 'aborted';
-        const errorMessage = promptThrownError ?? assistantError;
-
-        // If dispose() cleared Pi's listeners mid-compaction, close the open compaction event cleanly.
-        if (openCompactionReason !== undefined) {
-          const closingReason = openCompactionReason;
-          openCompactionReason = undefined;
-          inCompaction = false;
-          const record: CompactionSummaryRecord = {
-            reason: closingReason,
-            outcome: 'aborted',
-            aborted: true,
-            willRetry: false,
-          };
-          runCompactions.push(record);
-          emit({
-            ...nextBase(),
-            type: 'compaction_end',
-            reason: closingReason,
-            outcome: 'aborted',
-            aborted: true,
-            willRetry: false,
-          });
-        }
-
-        if (!runControl.settled && session.isIdle) {
-          runControl.settled = true;
-          emit({
-            ...nextBase(),
-            type: 'session_settled',
-            aborted: isAborted,
-          });
-        }
-
-        let outcome: EngineRunOutcome;
-        if (isAborted) {
-          outcome = 'aborted';
-        } else if (promptThrownError !== undefined || stopReason === 'error') {
-          outcome = 'failed';
-        } else {
-          outcome = 'completed';
-        }
-
-        // Only reflect the final turn's output; never fall back to earlier turns' preamble text
-        // when the final turn returned empty text or failed.
-        const finalText =
-          outcome === 'failed'
-            ? ''
-            : lastAssistantMessage !== undefined
-              ? extractTextFromAssistantMessage(lastAssistantMessage)
-              : currentTurnStreamedText;
-        const durationMs = performance.now() - startedAt;
-        const usage: Usage | undefined =
-          aggregatedUsage !== undefined ? cloneUsage(aggregatedUsage) : undefined;
-        const compactionUsage: Usage | undefined =
-          aggregatedCompactionUsage !== undefined
-            ? cloneUsage(aggregatedCompactionUsage)
-            : undefined;
-        const inputCache = cloneRunInputCacheStats(
-          summarizeRunInputCacheStats(turnInputCacheStats)
-        );
-        const isSettled = runControl.settled && session.isIdle;
-
-        emit({
-          ...nextBase(),
-          type: 'run_end',
-          outcome,
-          settled: isSettled,
-          durationMs,
-          ...(errorMessage !== undefined ? { errorMessage } : {}),
-        });
-
-        return {
-          sessionId: session.sessionId,
-          runId,
-          outcome,
-          settled: isSettled,
-          text: finalText,
-          streamedText,
-          toolCalls,
-          events,
-          inputCache,
-          durationMs,
-          ...(stopReason !== undefined ? { stopReason } : {}),
-          ...(errorMessage !== undefined ? { errorMessage } : {}),
-          ...(usage !== undefined ? { usage } : {}),
-          ...(runCompactions.length > 0 ? { compactions: runCompactions } : {}),
-          ...(compactionUsage !== undefined ? { compactionUsage } : {}),
-        };
-      } finally {
-        activeTransientContext = undefined;
-        inMainTurn = false;
-        inCompaction = false;
-        pendingGuardFailure = undefined;
-        currentTurnSawRawUsage = false;
-        currentTurnCacheReadReported = undefined;
-        if (sessionRunStarted && !session.isIdle) {
-          try {
-            await session.waitForIdle();
-          } catch {
-            // Ensure activeRun is always released even if waitForIdle rejects during cleanup.
-          }
-        }
-        if (onAbortSignal) {
-          promptOptions?.signal?.removeEventListener('abort', onAbortSignal);
-        }
-        if (unsubscribe) {
-          unsubscribe();
-        }
-        if (activeRun === runControl) {
-          activeRun = undefined;
-        }
-      }
+    prompt(input: string, promptOptions?: EnginePromptOptions): Promise<EngineRunResult> {
+      return executeRun({ kind: 'user', input }, promptOptions);
+    },
+    continueInternal(options?: EngineInternalContinuationOptions): Promise<EngineRunResult> {
+      return executeRun({ kind: 'internal_continuation' }, options);
     },
     async compact(compactOptions?: EngineCompactOptions): Promise<EngineCompactResult> {
       if (disposed) {

@@ -5,6 +5,7 @@ import type {
   EngineCompactOptions,
   EngineCompactResult,
   EngineContextUsage,
+  EngineInternalContinuationOptions,
   EnginePromptOptions,
   EngineRunResult,
   EngineSessionPersistenceConfig,
@@ -216,6 +217,11 @@ export interface ExecutionHostSession {
   revokeAllTools(): void;
   /** Executes a prompt through the host with policy enforcement and fail-closed redaction. */
   prompt(input: string, options?: EnginePromptOptions): Promise<EngineRunResult>;
+  /**
+   * Executes a single controlled internal continuation turn through the host, preserving
+   * all policy, authorization, redaction, and lifecycle guards without exposing raw Pi.
+   */
+  continueInternal(options?: EngineInternalContinuationOptions): Promise<EngineRunResult>;
   /**
    * Manually compacts the host session using Pi's native summarization with fail-closed
    * argument/error redaction and sensitive-value protection.

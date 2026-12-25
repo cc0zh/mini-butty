@@ -57,7 +57,9 @@ export {
   type EnginePersistenceErrorCode,
   type InspectTranscriptOptions,
   isPathWithinDirectory,
+  type PersistedTurnBaseline,
   type ResolveInterruptedTranscriptOptions,
+  readPersistedBranchBaseline,
   resolveInterruptedTranscript,
   type TranscriptInspection,
   type UnpairedToolCallInfo,
@@ -91,6 +93,10 @@ export {
   type GlossaryLookupDetails,
   type GlossaryLookupParams,
 } from './tools/glossaryLookup.js';
+export {
+  INTERNAL_CONTINUATION_CUSTOM_TYPE,
+  INTERNAL_CONTINUATION_SIGNAL,
+} from './transientContext.js';
 export type {
   AgentMessage,
   CatalogEntry,
@@ -105,6 +111,7 @@ export type {
   EngineContextUsage,
   EngineEvent,
   EngineEventBase,
+  EngineInternalContinuationOptions,
   EnginePromptOptions,
   EngineRunOutcome,
   EngineRunResult,

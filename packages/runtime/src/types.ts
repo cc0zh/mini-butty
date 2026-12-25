@@ -18,6 +18,7 @@ import type {
   HostToolOutputOptions,
   HostToolPolicy,
   MagpieConfig,
+  PersistedTurnBaseline,
   UnpairedToolCallInfo,
 } from '@mini-butty/engine';
 import type { RuntimeErrorCode } from './errors.js';
@@ -59,7 +60,8 @@ export type QueueCancellationReason =
   | 'session_unloaded'
   | 'runtime_closed'
   | 'session_interrupted'
-  | 'delivery_withdrawn';
+  | 'delivery_withdrawn'
+  | 'goal_stale';
 
 export interface SessionQueueConfig {
   /** Behavior when session is busy (active run, active compaction, or draining). Default: `'queue'`. */
@@ -157,6 +159,7 @@ export interface PersistedInterruptionInfo {
   readonly reason: InterruptionReason;
   readonly detectedAt: string;
   readonly runId?: string;
+  readonly baseline?: PersistedTurnBaseline;
   readonly unpairedToolCalls: readonly UnpairedToolCallInfo[];
   readonly warning: string;
   readonly requiresExplicitHandling: true;
@@ -166,6 +169,7 @@ export interface PersistedActiveRunInfo {
   readonly runId: string;
   readonly kind: 'prompt' | 'compact';
   readonly startedAt: string;
+  readonly baseline?: PersistedTurnBaseline;
 }
 
 export interface RuntimeActiveRunInfo {

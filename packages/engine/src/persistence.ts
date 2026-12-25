@@ -20,7 +20,11 @@ export type EnginePersistenceErrorCode =
   | 'STORAGE_BOUNDARY_VIOLATION'
   | 'TRANSCRIPT_MISSING'
   | 'TRANSCRIPT_CORRUPT'
-  | 'SESSION_IDENTITY_MISMATCH';
+  | 'SESSION_IDENTITY_MISMATCH'
+  | 'UNSETTLED_BOUNDARY_UNPROVABLE';
+
+export type PersistedTurnBaseline =
+  { readonly kind: 'empty' } | { readonly kind: 'entry'; readonly leafId: string };
 
 export class EnginePersistenceError extends Error {
   readonly code: EnginePersistenceErrorCode;
@@ -70,6 +74,7 @@ export interface PersistedBranchMessagesResult {
 export interface ResolveInterruptedTranscriptOptions extends InspectTranscriptOptions {
   readonly cwd: string;
   readonly strategy: 'close-unpaired-tool-calls' | 'discard-unsettled-turn';
+  readonly turnBaseline?: PersistedTurnBaseline;
 }
 
 function normalizeForComparison(targetPath: string): string {
@@ -598,12 +603,221 @@ export function createConfiguredSessionManager(
   return manager;
 }
 
+export function readPersistedBranchBaseline(
+  options: InspectTranscriptOptions
+): PersistedTurnBaseline {
+  const resolvedDir = validateSessionDirPath(options.sessionDir);
+  const resolvedFile = validateTranscriptPath(resolvedDir, options.sessionFile);
+  if (!existsSync(resolvedFile)) {
+    return { kind: 'empty' };
+  }
+  const { entries } = readValidatedTranscriptEntries(options);
+  if (entries.length === 0) {
+    return { kind: 'empty' };
+  }
+  const tail = entries[entries.length - 1];
+  if (!tail || typeof tail.id !== 'string' || tail.id.trim().length === 0) {
+    throw new EnginePersistenceError(
+      'TRANSCRIPT_CORRUPT',
+      `Transcript tail entry missing valid id in "${resolvedFile}".`
+    );
+  }
+  return { kind: 'entry', leafId: tail.id };
+}
+
+function isDiscardableTurnEntry(entry: SessionEntry): boolean {
+  return (
+    entry.type === 'custom_message' ||
+    (entry.type === 'message' &&
+      (entry.message.role === 'user' ||
+        entry.message.role === 'assistant' ||
+        entry.message.role === 'toolResult'))
+  );
+}
+
+function validateTurnBaseline(baseline: PersistedTurnBaseline): PersistedTurnBaseline {
+  if (typeof baseline !== 'object' || baseline === null) {
+    throw new EnginePersistenceError(
+      'UNSETTLED_BOUNDARY_UNPROVABLE',
+      'Invalid turnBaseline: expected an object.'
+    );
+  }
+  if (baseline.kind === 'empty') {
+    return baseline;
+  }
+  if (
+    baseline.kind === 'entry' &&
+    typeof baseline.leafId === 'string' &&
+    !baseline.leafId.includes('\0') &&
+    baseline.leafId.trim().length > 0
+  ) {
+    return baseline;
+  }
+  throw new EnginePersistenceError(
+    'UNSETTLED_BOUNDARY_UNPROVABLE',
+    'Invalid turnBaseline: entry baseline must carry a non-empty leafId.'
+  );
+}
+
+function discardWithProvableBaseline(
+  manager: SessionManager,
+  rawBaseline: PersistedTurnBaseline
+): void {
+  const baseline = validateTurnBaseline(rawBaseline);
+  const branchEntries = manager.getBranch();
+  const projection = manager.buildSessionProjection();
+  const projectedById = new Map<string, readonly AgentMessage[]>();
+  for (const projected of projection.entries) {
+    projectedById.set(projected.sourceEntry.id, projected.messages);
+  }
+
+  let discardScope: readonly SessionEntry[];
+  if (baseline.kind === 'empty') {
+    discardScope = branchEntries;
+  } else {
+    const baselineIdx = branchEntries.findIndex((entry) => entry.id === baseline.leafId);
+    if (baselineIdx < 0) {
+      throw new EnginePersistenceError(
+        'UNSETTLED_BOUNDARY_UNPROVABLE',
+        `Cannot discard unsettled turn safely: baseline entry "${baseline.leafId}" is not on the active branch (possible rollback, branch switch, or mismatched history). Use "acknowledge" or "close-unpaired-tool-calls" instead.`
+      );
+    }
+
+    const preBaselineMessages = branchEntries
+      .slice(0, baselineIdx + 1)
+      .flatMap((entry) => projectedById.get(entry.id) ?? []);
+    const preBaselineUnpaired = collectUnpairedToolCallsFromMessages(preBaselineMessages);
+    if (preBaselineUnpaired.length > 0) {
+      throw new EnginePersistenceError(
+        'UNSETTLED_BOUNDARY_UNPROVABLE',
+        `Cannot discard unsettled turn safely: ${preBaselineUnpaired.length} unpaired tool call(s) already exist at or before baseline "${baseline.leafId}". Use "close-unpaired-tool-calls" instead.`
+      );
+    }
+
+    discardScope = branchEntries.slice(baselineIdx + 1);
+  }
+
+  const discardScopeIds = new Set(discardScope.map((entry) => entry.id));
+  for (const entry of discardScope) {
+    if (entry.type === 'compaction' || entry.type === 'branch_summary') {
+      throw new EnginePersistenceError(
+        'UNSETTLED_BOUNDARY_UNPROVABLE',
+        `Cannot discard unsettled turn safely: a "${entry.type}" boundary occurred after the pre-run baseline. Use "acknowledge" or "close-unpaired-tool-calls" instead.`
+      );
+    }
+    if (entry.type === 'context_edit' && !discardScopeIds.has(entry.targetId)) {
+      throw new EnginePersistenceError(
+        'UNSETTLED_BOUNDARY_UNPROVABLE',
+        `Cannot discard unsettled turn safely: context_edit "${entry.id}" after the pre-run baseline targets earlier entry "${entry.targetId}".`
+      );
+    }
+  }
+
+  for (const entry of discardScope) {
+    if (!isDiscardableTurnEntry(entry)) {
+      continue;
+    }
+    const projectedMessages = projectedById.get(entry.id);
+    if (!projectedMessages || projectedMessages.length === 0) {
+      continue;
+    }
+    manager.appendContextEdit(entry.id, null);
+  }
+}
+
+function discardLegacyWithoutBaseline(
+  manager: SessionManager,
+  inspection: TranscriptInspection
+): void {
+  const projection = manager.buildSessionProjection();
+  const effectiveEntries = projection.entries
+    .filter((projected) => projected.messages.length > 0)
+    .map((projected) => projected.sourceEntry);
+  const projectedById = new Map<string, readonly AgentMessage[]>();
+  for (const projected of projection.entries) {
+    projectedById.set(projected.sourceEntry.id, projected.messages);
+  }
+
+  if (effectiveEntries.length === 0 && inspection.unpairedToolCalls.length === 0) {
+    return;
+  }
+
+  let lastUserIdx = -1;
+  for (let i = effectiveEntries.length - 1; i >= 0; i -= 1) {
+    const entry = effectiveEntries[i];
+    if (entry?.type === 'message' && entry.message.role === 'user') {
+      lastUserIdx = i;
+      break;
+    }
+  }
+
+  if (lastUserIdx < 0) {
+    throw new EnginePersistenceError(
+      'UNSETTLED_BOUNDARY_UNPROVABLE',
+      'Cannot discard unsettled turn safely without a pre-run baseline when no ordinary user turn boundary exists; use "acknowledge" or "close-unpaired-tool-calls" after inspecting history.'
+    );
+  }
+
+  const tail = effectiveEntries.slice(lastUserIdx);
+  for (const entry of tail) {
+    if (
+      entry.type === 'custom_message' ||
+      entry.type === 'compaction' ||
+      entry.type === 'branch_summary'
+    ) {
+      throw new EnginePersistenceError(
+        'UNSETTLED_BOUNDARY_UNPROVABLE',
+        `Cannot discard unsettled turn safely without a pre-run baseline because "${entry.type}" entry "${entry.id}" lies in or after the last user turn; refuse destructive discard to protect prior turns.`
+      );
+    }
+  }
+
+  const preTailMessages = effectiveEntries
+    .slice(0, lastUserIdx)
+    .flatMap((entry) => projectedById.get(entry.id) ?? []);
+  const preTailUnpaired = collectUnpairedToolCallsFromMessages(preTailMessages);
+  if (preTailUnpaired.length > 0) {
+    throw new EnginePersistenceError(
+      'UNSETTLED_BOUNDARY_UNPROVABLE',
+      `Cannot discard unsettled turn safely: ${preTailUnpaired.length} unpaired tool call(s) exist before the last user turn. Use "close-unpaired-tool-calls" instead.`
+    );
+  }
+
+  const lastEntry = tail[tail.length - 1];
+  const hasUnpaired = inspection.unpairedToolCalls.length > 0;
+  const tailSettledAssistant =
+    lastEntry?.type === 'message' &&
+    lastEntry.message.role === 'assistant' &&
+    lastEntry.message.stopReason !== 'toolUse' &&
+    lastEntry.message.stopReason !== 'aborted' &&
+    lastEntry.message.stopReason !== 'error';
+
+  if (!hasUnpaired && tailSettledAssistant) {
+    throw new EnginePersistenceError(
+      'UNSETTLED_BOUNDARY_UNPROVABLE',
+      'Cannot discard unsettled turn safely without a pre-run baseline when the active branch already ends in a settled assistant reply; inspect history and use "acknowledge" if appropriate.'
+    );
+  }
+
+  for (const entry of tail) {
+    if (
+      entry.type === 'message' &&
+      (entry.message.role === 'user' ||
+        entry.message.role === 'assistant' ||
+        entry.message.role === 'toolResult')
+    ) {
+      manager.appendContextEdit(entry.id, null);
+    }
+  }
+}
+
 /**
  * Explicitly reconciles an interrupted JSONL transcript on disk ONLY when requested by the caller:
  * - `'close-unpaired-tool-calls'`: appends explicit interrupted error `toolResult` entries for any
  *   unpaired `toolCall` blocks without executing any tools or calling any model.
  * - `'discard-unsettled-turn'`: marks unsettled turn messages as omitted via Pi's append-only
- *   `appendContextEdit(id, null)` without rewriting or deleting existing JSONL lines.
+ *   `appendContextEdit(id, null)` without rewriting or deleting existing JSONL lines, strictly
+ *   bounded by the pre-run persisted baseline (or refusing when the boundary cannot be proven).
  */
 export function resolveInterruptedTranscript(
   options: ResolveInterruptedTranscriptOptions
@@ -635,46 +849,10 @@ export function resolveInterruptedTranscript(
       };
       manager.appendMessage(toolResult);
     }
+  } else if (options.turnBaseline !== undefined) {
+    discardWithProvableBaseline(manager, options.turnBaseline);
   } else {
-    // Inspect the effective projected entries (respecting any prior context_edit omissions)
-    // so only the active unsettled tail is omitted while physical JSONL remains append-only.
-    const projection = manager.buildSessionProjection();
-    const effectiveEntries = projection.entries
-      .filter((projected) => projected.messages.length > 0)
-      .map((projected) => projected.sourceEntry);
-
-    let lastUserIdx = -1;
-    for (let i = effectiveEntries.length - 1; i >= 0; i -= 1) {
-      const entry = effectiveEntries[i];
-      if (entry?.type === 'message' && entry.message.role === 'user') {
-        lastUserIdx = i;
-        break;
-      }
-    }
-    if (lastUserIdx >= 0) {
-      const tail = effectiveEntries.slice(lastUserIdx);
-      const lastEntry = tail[tail.length - 1];
-      const hasUnpaired = inspection.unpairedToolCalls.length > 0;
-      const tailSettledAssistant =
-        lastEntry?.type === 'message' &&
-        lastEntry.message.role === 'assistant' &&
-        lastEntry.message.stopReason !== 'toolUse' &&
-        lastEntry.message.stopReason !== 'aborted' &&
-        lastEntry.message.stopReason !== 'error';
-      if (hasUnpaired || !tailSettledAssistant) {
-        for (const entry of tail) {
-          if (
-            entry.type === 'custom_message' ||
-            (entry.type === 'message' &&
-              (entry.message.role === 'user' ||
-                entry.message.role === 'assistant' ||
-                entry.message.role === 'toolResult'))
-          ) {
-            manager.appendContextEdit(entry.id, null);
-          }
-        }
-      }
-    }
+    discardLegacyWithoutBaseline(manager, inspection);
   }
 
   return validateAndInspectTranscriptFile(options);
