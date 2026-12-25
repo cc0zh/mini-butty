@@ -111,20 +111,15 @@ function parseStrictIsoTimestampMs(raw: string, context: string): number {
 function validateGoalTimestampsAndStatus(params: {
   readonly goalId: string;
   readonly status: SessionGoalStatus;
+  readonly revision: number;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly pausedAt?: string;
   readonly cancelledAt?: string;
 }): void {
-  const { goalId, status, createdAt, updatedAt, pausedAt, cancelledAt } = params;
+  const { goalId, status, revision, createdAt, updatedAt, pausedAt, cancelledAt } = params;
   const createdMs = parseStrictIsoTimestampMs(createdAt, `goal "${goalId}" createdAt`);
   const updatedMs = parseStrictIsoTimestampMs(updatedAt, `goal "${goalId}" updatedAt`);
-  if (updatedMs < createdMs) {
-    throw new RuntimeError(
-      'GOAL_STORE_CORRUPT',
-      `Goal "${goalId}" updatedAt "${updatedAt}" precedes createdAt "${createdAt}".`
-    );
-  }
 
   const pausedMs =
     pausedAt !== undefined
@@ -135,8 +130,42 @@ function validateGoalTimestampsAndStatus(params: {
       ? parseStrictIsoTimestampMs(cancelledAt, `goal "${goalId}" cancelledAt`)
       : undefined;
 
+  // Revision 1 can only come from createGoal (active with createdAt === updatedAt).
+  // At revision >= 2, legacy 897e209 records written under wall-clock rollback may exhibit
+  // updatedAt/pausedAt/cancelledAt earlier than createdAt (or pausedAt > updatedAt after
+  // pause + update). Because schemaVersion 1 records carry no writer-version or skew reason,
+  // only shapes legitimately producible by 897e209 / 3.3.1.1 are accepted at revision >= 2.
+  if (revision === 1) {
+    if (status !== 'active') {
+      throw new RuntimeError(
+        'GOAL_STORE_CORRUPT',
+        `Goal "${goalId}" at revision 1 must have status "active", got "${status}".`
+      );
+    }
+    if (pausedMs !== undefined || cancelledMs !== undefined) {
+      throw new RuntimeError(
+        'GOAL_STORE_CORRUPT',
+        `Goal "${goalId}" with status "active" must not carry pausedAt or cancelledAt.`
+      );
+    }
+    if (updatedMs !== createdMs) {
+      throw new RuntimeError(
+        'GOAL_STORE_CORRUPT',
+        `Goal "${goalId}" at revision 1 must have updatedAt equal to createdAt.`
+      );
+    }
+    return;
+  }
+
   switch (status) {
     case 'active':
+      if (pausedMs !== undefined || cancelledMs !== undefined) {
+        throw new RuntimeError(
+          'GOAL_STORE_CORRUPT',
+          `Goal "${goalId}" with status "active" must not carry pausedAt or cancelledAt.`
+        );
+      }
+      return;
     case 'completed':
     case 'blocked':
     case 'waiting':
@@ -144,6 +173,12 @@ function validateGoalTimestampsAndStatus(params: {
         throw new RuntimeError(
           'GOAL_STORE_CORRUPT',
           `Goal "${goalId}" with status "${status}" must not carry pausedAt or cancelledAt.`
+        );
+      }
+      if (updatedMs < createdMs) {
+        throw new RuntimeError(
+          'GOAL_STORE_CORRUPT',
+          `Goal "${goalId}" updatedAt "${updatedAt}" precedes createdAt "${createdAt}".`
         );
       }
       return;
@@ -154,10 +189,10 @@ function validateGoalTimestampsAndStatus(params: {
           `Goal "${goalId}" with status "paused" must carry pausedAt and must not carry cancelledAt.`
         );
       }
-      if (pausedMs < createdMs || pausedMs > updatedMs) {
+      if (revision === 2 && pausedMs !== updatedMs) {
         throw new RuntimeError(
           'GOAL_STORE_CORRUPT',
-          `Goal "${goalId}" pausedAt "${pausedAt}" is outside [createdAt, updatedAt].`
+          `Goal "${goalId}" paused at revision 2 must have pausedAt equal to updatedAt.`
         );
       }
       return;
@@ -168,10 +203,10 @@ function validateGoalTimestampsAndStatus(params: {
           `Goal "${goalId}" with status "cancelled" must carry cancelledAt and must not carry pausedAt.`
         );
       }
-      if (cancelledMs < createdMs || cancelledMs > updatedMs) {
+      if (cancelledMs !== updatedMs) {
         throw new RuntimeError(
           'GOAL_STORE_CORRUPT',
-          `Goal "${goalId}" cancelledAt "${cancelledAt}" is outside [createdAt, updatedAt].`
+          `Goal "${goalId}" with status "cancelled" must have cancelledAt equal to updatedAt.`
         );
       }
       return;
@@ -371,6 +406,7 @@ function validatePersistedGoalRecord(
   validateGoalTimestampsAndStatus({
     goalId,
     status,
+    revision: value.revision,
     createdAt: value.createdAt,
     updatedAt: value.updatedAt,
     ...(pausedAt !== undefined ? { pausedAt } : {}),
@@ -701,6 +737,7 @@ export function createGoalController(params: {
       }
 
       const next = params.apply(existing, resolveMonotonicGoalTimestamp(existing));
+      validateGoalTimestampsAndStatus(next);
       list[idx] = next;
       return cloneFrozenGoal(next);
     });

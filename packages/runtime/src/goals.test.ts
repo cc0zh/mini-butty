@@ -1520,7 +1520,7 @@ describe('[Runtime Contract] Stage 3.3.1 optional session goals lifecycle & pers
               workspace: project.workspace,
               text: 'offset +08:00 equals 10:01:00Z',
               status: 'paused',
-              revision: 2,
+              revision: 3,
               createdAt: '2026-12-25T17:59:00.000+08:00',
               updatedAt: '2026-12-25T18:01:00.000+08:00',
               pausedAt: '2026-12-25T18:00:00.000+08:00',
@@ -1789,6 +1789,39 @@ describe('[Runtime Contract] Stage 3.3.1 optional session goals lifecycle & pers
           ],
         },
       },
+      // Even at revision >= 2, paused at rev=2 cannot have pausedAt !== updatedAt, and cancelled cannot have cancelledAt !== updatedAt
+      {
+        schemaVersion: 1,
+        updatedAt: '2026-12-25T10:00:00.000Z',
+        sessions: {
+          's-bad-ts': [
+            {
+              ...baseGoal,
+              status: 'paused',
+              revision: 2,
+              createdAt: '2026-12-25T10:00:00.000Z',
+              pausedAt: '2026-12-25T10:01:00.000Z',
+              updatedAt: '2026-12-25T10:00:30.000Z',
+            },
+          ],
+        },
+      },
+      {
+        schemaVersion: 1,
+        updatedAt: '2026-12-25T10:00:00.000Z',
+        sessions: {
+          's-bad-ts': [
+            {
+              ...baseGoal,
+              status: 'cancelled',
+              revision: 2,
+              createdAt: '2026-12-25T10:02:00.000Z',
+              updatedAt: '2026-12-25T10:05:00.000Z',
+              cancelledAt: '2026-12-25T10:01:00.000Z',
+            },
+          ],
+        },
+      },
     ];
 
     for (const payload of corruptVariants) {
@@ -1807,5 +1840,228 @@ describe('[Runtime Contract] Stage 3.3.1 optional session goals lifecycle & pers
     expect(
       await rtRecovered.getGoal({ projectId: project.projectId, sessionId: 's-bad-ts' })
     ).toEqual(validGoal);
+  });
+
+  it('Stage 3.3.1.1 upgrade compat: loads legacy 897e209 clock-rollback records without silent rewrite, keeps ordinary sessions usable, sorts by stored timestamps, and survives subsequent mutations & secondary restarts', async () => {
+    const env = createIsolatedEnv('mini-butty-3311-legacy-rollback-');
+    cleanups.push(() => env.cleanup());
+
+    const server = await startMockMagpieServer(async (ctx) => {
+      await sendWireText(ctx, 'openai-completions', [
+        `ordinary:${getLastWireUserText(ctx, 'openai-completions')}`,
+      ]);
+    });
+    servers.push(server);
+
+    const project = { projectId: 'proj-legacy-up', workspace: '/virtual/legacy-up' };
+    const magpie = {
+      baseUrl: server.baseUrl,
+      api: 'openai-completions' as const,
+      modelId: 'mock-model',
+      apiKey: 'legacy-key',
+    };
+
+    const rtSeed = await createSessionRuntime({ dataDir: env.dataDir });
+    runtimes.push(rtSeed);
+    await rtSeed.createSession({ sessionId: 's-upd-inv', project, magpie });
+    await rtSeed.createSession({ sessionId: 's-pause-inv', project, magpie });
+    await rtSeed.createSession({ sessionId: 's-pause-upd-inv', project, magpie });
+    await rtSeed.createSession({ sessionId: 's-cancel-inv', project, magpie });
+    await rtSeed.createSession({ sessionId: 's-ordinary', project, magpie });
+    await rtSeed.close();
+
+    // Minimal fixed snapshot matching actual 897e209 public API output under wall-clock rollback
+    const legacyGoalsPayload = {
+      schemaVersion: 1,
+      updatedAt: '2026-12-25T09:59:40.000Z',
+      sessions: {
+        's-upd-inv': [
+          {
+            goalId: 'g-legacy-upd',
+            sessionId: 's-upd-inv',
+            projectId: project.projectId,
+            workspace: project.workspace,
+            text: 'updated after rollback',
+            status: 'active',
+            revision: 2,
+            createdAt: '2026-12-25T10:00:10.000Z',
+            updatedAt: '2026-12-25T09:59:50.000Z',
+          },
+        ],
+        's-pause-inv': [
+          {
+            goalId: 'g-legacy-pause',
+            sessionId: 's-pause-inv',
+            projectId: project.projectId,
+            workspace: project.workspace,
+            text: 'paused after rollback',
+            status: 'paused',
+            revision: 2,
+            createdAt: '2026-12-25T10:00:10.000Z',
+            updatedAt: '2026-12-25T09:59:50.000Z',
+            pausedAt: '2026-12-25T09:59:50.000Z',
+          },
+        ],
+        's-pause-upd-inv': [
+          {
+            goalId: 'g-legacy-pause-upd',
+            sessionId: 's-pause-upd-inv',
+            projectId: project.projectId,
+            workspace: project.workspace,
+            text: 'paused at 10:00:20, updated after rollback at 09:59:55',
+            status: 'paused',
+            revision: 3,
+            createdAt: '2026-12-25T10:00:10.000Z',
+            updatedAt: '2026-12-25T09:59:55.000Z',
+            pausedAt: '2026-12-25T10:00:20.000Z',
+          },
+        ],
+        's-cancel-inv': [
+          {
+            goalId: 'g-legacy-cancel',
+            sessionId: 's-cancel-inv',
+            projectId: project.projectId,
+            workspace: project.workspace,
+            text: 'cancelled after rollback',
+            status: 'cancelled',
+            revision: 2,
+            createdAt: '2026-12-25T10:00:10.000Z',
+            updatedAt: '2026-12-25T09:59:40.000Z',
+            cancelledAt: '2026-12-25T09:59:40.000Z',
+          },
+        ],
+      },
+    };
+    const goalsPath = join(env.dataDir, 'goals.json');
+    const legacyRaw = `${JSON.stringify(legacyGoalsPayload, null, 2)}\n`;
+    writeFileSync(goalsPath, legacyRaw, 'utf8');
+
+    // 1. Upgraded runtime opens cleanly, ordinary session works, queries preserve stored timestamps without rewriting file
+    const rtUp = await createSessionRuntime({ dataDir: env.dataDir });
+    runtimes.push(rtUp);
+
+    expect(
+      await rtUp.getGoal({ projectId: project.projectId, sessionId: 's-ordinary' })
+    ).toBeUndefined();
+    const ordSession = await rtUp.openSession({ sessionId: 's-ordinary', project, magpie });
+    const ordRes = await ordSession.send('ordinary session unaffected');
+    expect(ordRes.executed && ordRes.text).toBe('ordinary:ordinary session unaffected');
+    await ordSession.unload();
+
+    const gUpdRead = await rtUp.getGoal({ projectId: project.projectId, sessionId: 's-upd-inv' });
+    expect(gUpdRead?.updatedAt).toBe('2026-12-25T09:59:50.000Z');
+    expect(gUpdRead?.createdAt).toBe('2026-12-25T10:00:10.000Z');
+
+    // Sorting uses actual stored timestamps (updatedAt desc, createdAt desc, goalId asc)
+    const listedBeforeWrite = await rtUp.listGoals();
+    expect(listedBeforeWrite.map((g) => g.goalId)).toEqual([
+      'g-legacy-pause-upd', // updatedAt 09:59:55
+      'g-legacy-pause', // updatedAt 09:59:50, createdAt 10:00:10, goalId 'g-legacy-pause'
+      'g-legacy-upd', // updatedAt 09:59:50, createdAt 10:00:10, goalId 'g-legacy-upd'
+      'g-legacy-cancel', // updatedAt 09:59:40
+    ]);
+    await rtUp.close();
+    expect(readFileSync(goalsPath, 'utf8')).toBe(legacyRaw);
+
+    // 2. Mutate ONLY an unrelated session, then restart -> untouched legacy inverted records remain readable
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-12-25T10:05:00.000Z'));
+      const rtMutateOther = await createSessionRuntime({ dataDir: env.dataDir });
+      runtimes.push(rtMutateOther);
+
+      const ordGoal = await rtMutateOther.createGoal({
+        projectId: project.projectId,
+        sessionId: 's-ordinary',
+        goalId: 'g-unrelated-new',
+        text: 'unrelated session goal',
+      });
+      expect(ordGoal.revision).toBe(1);
+      await rtMutateOther.close();
+
+      const rtAfterUnrelated = await createSessionRuntime({ dataDir: env.dataDir });
+      runtimes.push(rtAfterUnrelated);
+      expect(
+        (await rtAfterUnrelated.getGoal({ projectId: project.projectId, sessionId: 's-pause-inv' }))
+          ?.pausedAt
+      ).toBe('2026-12-25T09:59:50.000Z');
+      expect(
+        (
+          await rtAfterUnrelated.getGoal({
+            projectId: project.projectId,
+            sessionId: 's-pause-upd-inv',
+          })
+        )?.pausedAt
+      ).toBe('2026-12-25T10:00:20.000Z');
+
+      // 3. Mutate legacy inverted records themselves (pausedAt < createdAt, pausedAt > updatedAt, cancel+recreate) and verify secondary restart
+      vi.setSystemTime(new Date('2026-12-25T10:06:00.000Z'));
+      const pauseInvUpdated = await rtAfterUnrelated.updateGoal({
+        projectId: project.projectId,
+        sessionId: 's-pause-inv',
+        goalId: 'g-legacy-pause',
+        expectedRevision: 2,
+        text: 'paused < createdAt then updated',
+      });
+      expect(pauseInvUpdated.status).toBe('paused');
+      expect(pauseInvUpdated.revision).toBe(3);
+
+      const pauseUpdAfter = await rtAfterUnrelated.updateGoal({
+        projectId: project.projectId,
+        sessionId: 's-pause-upd-inv',
+        goalId: 'g-legacy-pause-upd',
+        expectedRevision: 3,
+        text: 'paused > updatedAt then updated',
+      });
+      expect(pauseUpdAfter.updatedAt).toBe('2026-12-25T10:06:00.000Z');
+
+      const updCancelled = await rtAfterUnrelated.cancelGoal({
+        projectId: project.projectId,
+        sessionId: 's-upd-inv',
+        goalId: 'g-legacy-upd',
+        expectedRevision: 2,
+      });
+      const updRecreated = await rtAfterUnrelated.createGoal({
+        projectId: project.projectId,
+        sessionId: 's-upd-inv',
+        goalId: 'g-upd-recreated',
+        text: 'recreated after legacy cancel',
+      });
+      const cancelRecreated = await rtAfterUnrelated.createGoal({
+        projectId: project.projectId,
+        sessionId: 's-cancel-inv',
+        goalId: 'g-cancel-recreated',
+        text: 'recreated after legacy cancelled',
+      });
+      expect(updCancelled.status).toBe('cancelled');
+      expect(updRecreated.revision).toBe(1);
+      expect(cancelRecreated.revision).toBe(1);
+      await rtAfterUnrelated.close();
+
+      // Secondary restart after mutating legacy records must reload cleanly
+      const rtFinal = await createSessionRuntime({ dataDir: env.dataDir });
+      runtimes.push(rtFinal);
+      expect(
+        await rtFinal.getGoal({ projectId: project.projectId, sessionId: 's-pause-inv' })
+      ).toEqual(pauseInvUpdated);
+      expect(
+        await rtFinal.getGoal({ projectId: project.projectId, sessionId: 's-pause-upd-inv' })
+      ).toEqual(pauseUpdAfter);
+      expect(
+        await rtFinal.getGoal({ projectId: project.projectId, sessionId: 's-upd-inv' })
+      ).toEqual(updRecreated);
+      expect(
+        await rtFinal.getGoal({
+          projectId: project.projectId,
+          sessionId: 's-upd-inv',
+          goalId: 'g-legacy-upd',
+        })
+      ).toEqual(updCancelled);
+      expect(
+        await rtFinal.getGoal({ projectId: project.projectId, sessionId: 's-cancel-inv' })
+      ).toEqual(cancelRecreated);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
