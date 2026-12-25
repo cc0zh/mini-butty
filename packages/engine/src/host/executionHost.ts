@@ -643,9 +643,11 @@ export async function createExecutionHostSession(
           recordSensitiveValues(toolName, params);
           const execPromise = (async () => {
             try {
+              const boundExecutor =
+                inspection?.executeBound ?? entry.approvalInspector?.executeBound;
               const rawResult =
-                entry.approvalInspector?.executeBound && inspection
-                  ? await entry.approvalInspector.executeBound(
+                boundExecutor && inspection
+                  ? await boundExecutor(
                       toolCallId,
                       params,
                       combinedSignal,

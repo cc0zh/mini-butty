@@ -183,3 +183,67 @@ scope.revokeFile(fileA);
 
 - `CreateExecutionHostSessionOptions.approval` 提供可选、默认关闭的 Host 执行前审批门控（位于 `policy.authorize` 之后、`originalTool.execute` 之前）；未配置时保持原有行为，普通异步 `policy.authorize` 不会误触发人工审批。
 - 通过 `HostToolApprovalInspector`（`HostToolRegistration.approvalInspector` 或 `createReadTextFileTool` 内置注册）实现与核心调度解耦的目标预检、可信范围枚举（单个授权文件或已授权目录）、范围撤权通知、执行前绑定复核（`verifyBinding` / `executeBound`，拦截等待期目标漂移）以及工具撤销/隐藏时的立即等待中止信号。
+
+### 11. M3.3 受控文件工具套件（`list_files` / `find_files` / `grep_text` / `write_text_file` / `edit_text_file`）
+
+- **默认关闭与权限隔离**：五项工具均默认关闭，须由可信宿主显式构造并经 `policy.allowedTools` 装配；绝不隐式授予 `process.cwd()` 或逻辑 `workspace` 权限。
+  - **读侧复用 `ReadResourceScope`**：`createListFilesTool`（`list_files`）、`createFindFilesTool`（`find_files`）与 `createGrepTextTool`（`grep_text`）共用 `ReadResourceScope`，与 `read_text_file` 保持同源范围约束；单文件授权时仅枚举/检索该文件本身，不暴露相邻目录成员；读侧授权与读侧 `allow_always` 规则绝不授予写或编辑权限。
+  - **写侧（仅新建）`WriteResourceScope`**：`createWriteResourceScope` + `createWriteTextFileTool`（`write_text_file`）仅允许在显式授权目录或目标文件路径下**新建** UTF-8 文本文件（拒绝 NUL 字节与超限内容），默认且仅支持新建；冲突拒绝（`[FILE_ALREADY_EXISTS]`），最终通过 `O_WRONLY | O_CREAT | O_EXCL`（附加可用 `O_NOFOLLOW`）原子排他创建防止并发抢占，禁止静默覆盖。
+  - **编辑侧 `EditResourceScope`**：`createEditResourceScope` + `createEditTextFileTool`（`edit_text_file`）仅对另有明确授权的已有 UTF-8 文本文件做**唯一精准局部替换**；`WriteResourceScope` 授权新建并不自动获得编辑既有或新建文件的权限。未匹配（`[EDIT_NOT_FOUND]`）、歧义（`[EDIT_AMBIGUOUS]`）或审批期间目标/内容变化（`[TARGET_BINDING_CHANGED]`）均拒绝执行并保持原文件完整；尽量保留未编辑部分、原始换行（`\r\n` / `\n`）与 UTF-8 BOM。
+
+```ts
+import {
+  createEditResourceScope,
+  createEditTextFileTool,
+  createExecutionHostSession,
+  createFindFilesTool,
+  createGrepTextTool,
+  createListFilesTool,
+  createReadResourceScope,
+  createReadTextFileTool,
+  createWriteResourceScope,
+  createWriteTextFileTool,
+  EDIT_TEXT_FILE_TOOL_NAME,
+  FIND_FILES_TOOL_NAME,
+  GREP_TEXT_TOOL_NAME,
+  LIST_FILES_TOOL_NAME,
+  READ_TEXT_FILE_TOOL_NAME,
+  WRITE_TEXT_FILE_TOOL_NAME,
+} from '@mini-butty/engine';
+
+const readScope = createReadResourceScope({ directories: [docsDir] });
+const writeScope = createWriteResourceScope({ directories: [notesDir] });
+const editScope = createEditResourceScope({ files: [targetNote] });
+
+const host = await createExecutionHostSession({
+  magpie,
+  tools: [
+    createListFilesTool({ scope: readScope }),
+    createFindFilesTool({ scope: readScope }),
+    createGrepTextTool({ scope: readScope }),
+    createReadTextFileTool({ scope: readScope }),
+    createWriteTextFileTool({ scope: writeScope }),
+    createEditTextFileTool({ scope: editScope }),
+  ],
+  policy: {
+    allowedTools: [
+      LIST_FILES_TOOL_NAME,
+      FIND_FILES_TOOL_NAME,
+      GREP_TEXT_TOOL_NAME,
+      READ_TEXT_FILE_TOOL_NAME,
+      WRITE_TEXT_FILE_TOOL_NAME,
+      EDIT_TEXT_FILE_TOOL_NAME,
+    ],
+  },
+});
+```
+
+- **模式范围与遍历限额（纯 Node 标准库，无外部命令/Shell）**：
+  - `list_files`：受 `maxEntries`（默认 `200`）与 `limit` 限制；不随符号链接或 Windows junction 穿透到范围外。
+  - `find_files`：支持线性时间简单通配符 `*`、`?`、`**`（不含正则），受 `maxResults`（默认 `200`）、`maxDepth`（默认 `20`）与 `maxVisitedEntries`（默认 `10000`）限制，递归遍历不跟随目录符号链接/junction 以避免越界与循环。
+  - `grep_text`：**仅支持安全简明的字面量（literal substring）检索**（不求值正则表达式，零 ReDoS 风险），可选简单文件名过滤 `filePattern` 与 `caseSensitive`（默认 `true`）；受 `maxFileBytes`（默认 `1 MiB`）、`maxResults`（默认 `100`）、`maxDepth`、`maxVisitedEntries` 与单行有界预览 `maxLinePreviewChars`（默认 `240` 码点）约束，自动跳过二进制/非 UTF-8 与超限文件，返回可复查路径、1 起始行号/列号与有界片段。
+  - `write_text_file` 与 `edit_text_file` 均接入 M3.2 `HostToolApprovalInspector`（默认不把正文/`oldText`/`newText` 复制到预览事件；支持等待期目标/内容变更检测、撤权/隐藏/拒绝/中止拦截，无审批配置时同样独立强制作用域与目标校验）。
+- **真正提交边界与不可兑现的 OS 级并发保证**：
+  - **`write_text_file` 提交边界**：若授权目录下缺少中间子目录则逐段校验后创建，最终通过 `O_CREAT | O_EXCL` 在内核原子独占创建目标文件并写入 + `fsync`（写入未完成即关闭并尽最大努力删除该新建半成品，绝不删除既有冲突文件）。
+  - **`edit_text_file` 提交边界**：先校验读取原字节、SHA-256 摘要与 `lstat` 元数据快照；写入同目录随机临时文件并 `fsync` 关闭，在原子 `rename` 前最后一次复检 `AbortSignal`、作用域授权与目标 `lstat`（`ino`/`dev`/`size`/`mtimeNs`）未漂移后再 `rename` 替换，写失败或并发漂移时删除临时文件并完整保留既有原件。
+  - **不可兑现的 OS 级并发保证**：受限于通用文件系统（如 Windows / POSIX 缺乏针对常规文件“仅当 inode/内容未变时才原子替换”的条件 `rename` 系统调用及无全局目录句柄钉扎），无法消除最终预检与 `rename`/`open` 之间的极微秒级文件系统 TOCTOU 竞争窗口，也不宣称 OS 级强沙箱或跨进程分布式锁。

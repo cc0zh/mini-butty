@@ -93,6 +93,28 @@ export {
   DEFAULT_CATALOG_ENTRIES,
 } from './tools/catalogLookup.js';
 export {
+  type CreateEditTextFileToolOptions,
+  createEditResourceScope,
+  createEditTextFileTool,
+  DEFAULT_EDIT_TEXT_FILE_MAX_BYTES,
+  EDIT_TEXT_FILE_TOOL_NAME,
+  type EditResourceScope,
+  type EditResourceScopeOptions,
+  type EditResourceScopeSnapshot,
+  type EditTextFileDetails,
+  type EditTextFileParams,
+} from './tools/editTextFile.js';
+export {
+  type CreateFindFilesToolOptions,
+  createFindFilesTool,
+  DEFAULT_FIND_FILES_MAX_DEPTH,
+  DEFAULT_FIND_FILES_MAX_RESULTS,
+  DEFAULT_FIND_FILES_MAX_VISITED,
+  FIND_FILES_TOOL_NAME,
+  type FindFilesDetails,
+  type FindFilesParams,
+} from './tools/findFiles.js';
+export {
   createGlossaryLookupTool,
   DEFAULT_GLOSSARY_ENTRIES,
   GLOSSARY_LOOKUP_TOOL_NAME,
@@ -100,6 +122,18 @@ export {
   type GlossaryLookupDetails,
   type GlossaryLookupParams,
 } from './tools/glossaryLookup.js';
+export {
+  type CreateGrepTextToolOptions,
+  createGrepTextTool,
+  DEFAULT_GREP_TEXT_MAX_DEPTH,
+  DEFAULT_GREP_TEXT_MAX_LINE_PREVIEW_CHARS,
+  DEFAULT_GREP_TEXT_MAX_RESULTS,
+  DEFAULT_GREP_TEXT_MAX_VISITED,
+  GREP_TEXT_TOOL_NAME,
+  type GrepTextDetails,
+  type GrepTextMatch,
+  type GrepTextParams,
+} from './tools/grepText.js';
 export {
   type CreateIsolatedComputeToolOptions,
   createIsolatedComputeTool,
@@ -116,6 +150,15 @@ export {
   MAX_ISOLATED_COMPUTE_TIMEOUT_MS,
 } from './tools/isolatedCompute.js';
 export {
+  type CreateListFilesToolOptions,
+  createListFilesTool,
+  DEFAULT_LIST_FILES_MAX_ENTRIES,
+  LIST_FILES_TOOL_NAME,
+  type ListFilesDetails,
+  type ListFilesEntry,
+  type ListFilesParams,
+} from './tools/listFiles.js';
+export {
   type CreateReadTextFileToolOptions,
   createReadResourceScope,
   createReadTextFileTool,
@@ -127,6 +170,18 @@ export {
   type ReadTextFileDetails,
   type ReadTextFileParams,
 } from './tools/readTextFile.js';
+export {
+  type CreateWriteTextFileToolOptions,
+  createWriteResourceScope,
+  createWriteTextFileTool,
+  DEFAULT_WRITE_TEXT_FILE_MAX_BYTES,
+  WRITE_TEXT_FILE_TOOL_NAME,
+  type WriteResourceScope,
+  type WriteResourceScopeOptions,
+  type WriteResourceScopeSnapshot,
+  type WriteTextFileDetails,
+  type WriteTextFileParams,
+} from './tools/writeTextFile.js';
 export {
   INTERNAL_CONTINUATION_CUSTOM_TYPE,
   INTERNAL_CONTINUATION_SIGNAL,

@@ -60,6 +60,15 @@ export interface HostToolTargetInspection {
   readonly isScopeCurrentlyValid?: (scope: HostApprovalScopeOption) => boolean;
   /** Re-verifies target resolution and resource authorization (throws on mismatch or revocation). */
   readonly verifyBinding: (signal: AbortSignal) => Promise<void> | void;
+  /** Optional per-inspection bound execution (allows tools like edit_text_file to bind pre-approval content hash). */
+  readonly executeBound?: (
+    toolCallId: string,
+    params: unknown,
+    signal: AbortSignal | undefined,
+    onUpdate: unknown,
+    ctx: unknown,
+    expectedTargetKey: string
+  ) => ReturnType<HostToolDefinition['execute']>;
   /** Subscribes to resource-scope invalidations while awaiting approval. */
   readonly subscribeInvalidation?: (listener: () => void) => () => void;
 }
