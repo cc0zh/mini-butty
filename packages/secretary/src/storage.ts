@@ -580,6 +580,29 @@ function validateStageRecord(
   ) {
     throw new SecretaryError('STORE_CORRUPT', `Invalid continuesStageVersion in ${ctx}.`);
   }
+  if (raw.invalidatedReasonCode !== undefined && !isNonEmptySafeString(raw.invalidatedReasonCode)) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid invalidatedReasonCode in ${ctx}.`);
+  }
+  if (raw.invalidatedReason !== undefined && !isNonEmptySafeString(raw.invalidatedReason)) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid invalidatedReason in ${ctx}.`);
+  }
+  if (
+    raw.invalidatedByFollowUpId !== undefined &&
+    !isNonEmptySafeString(raw.invalidatedByFollowUpId)
+  ) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid invalidatedByFollowUpId in ${ctx}.`);
+  }
+  if (
+    raw.invalidatedByFollowUpVersion !== undefined &&
+    (typeof raw.invalidatedByFollowUpVersion !== 'number' ||
+      !Number.isSafeInteger(raw.invalidatedByFollowUpVersion) ||
+      raw.invalidatedByFollowUpVersion < 1)
+  ) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid invalidatedByFollowUpVersion in ${ctx}.`);
+  }
+  if (raw.invalidatedAt !== undefined && !isNonEmptySafeString(raw.invalidatedAt)) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid invalidatedAt in ${ctx}.`);
+  }
 
   return {
     stageVersion: raw.stageVersion,
@@ -635,6 +658,17 @@ function validateStageRecord(
     ...(typeof raw.externalWaitRequested === 'boolean'
       ? { externalWaitRequested: raw.externalWaitRequested }
       : {}),
+    ...(raw.invalidatedReasonCode !== undefined
+      ? { invalidatedReasonCode: raw.invalidatedReasonCode }
+      : {}),
+    ...(raw.invalidatedReason !== undefined ? { invalidatedReason: raw.invalidatedReason } : {}),
+    ...(raw.invalidatedByFollowUpId !== undefined
+      ? { invalidatedByFollowUpId: raw.invalidatedByFollowUpId }
+      : {}),
+    ...(raw.invalidatedByFollowUpVersion !== undefined
+      ? { invalidatedByFollowUpVersion: raw.invalidatedByFollowUpVersion }
+      : {}),
+    ...(raw.invalidatedAt !== undefined ? { invalidatedAt: raw.invalidatedAt } : {}),
     toolFailures,
     ...(typeof raw.settledAt === 'string' ? { settledAt: raw.settledAt } : {}),
   };
@@ -1191,6 +1225,13 @@ function validateUserDeliveryRecord(raw: unknown, index: number): PersistedUserD
     if (!isPlainObject(ref)) {
       throw new SecretaryError('STORE_CORRUPT', `Malformed sourceRefs[${refIdx}] in ${ctx}.`);
     }
+    const followUpOutcome =
+      ref.followUpOutcome === 'follow_up_completed' || ref.followUpOutcome === 'follow_up_blocked'
+        ? ref.followUpOutcome
+        : undefined;
+    if (ref.followUpOutcome !== undefined && followUpOutcome === undefined) {
+      throw new SecretaryError('STORE_CORRUPT', `Invalid followUpOutcome in ${ctx}.`);
+    }
     return {
       ...(isNonEmptySafeString(ref.feedbackId) ? { feedbackId: ref.feedbackId } : {}),
       ...(isNonEmptySafeString(ref.questionId) ? { questionId: ref.questionId } : {}),
@@ -1198,6 +1239,7 @@ function validateUserDeliveryRecord(raw: unknown, index: number): PersistedUserD
       ...(typeof ref.followUpVersion === 'number' && Number.isSafeInteger(ref.followUpVersion)
         ? { followUpVersion: ref.followUpVersion }
         : {}),
+      ...(followUpOutcome !== undefined ? { followUpOutcome } : {}),
       ...(isNonEmptySafeString(ref.sessionId) ? { sessionId: ref.sessionId } : {}),
       ...(typeof ref.assignmentSeq === 'number' && Number.isSafeInteger(ref.assignmentSeq)
         ? { assignmentSeq: ref.assignmentSeq }

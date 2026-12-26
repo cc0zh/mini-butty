@@ -28,6 +28,7 @@ import {
 import { SecretaryError } from './errors.js';
 import {
   buildBackgroundWakeupTransientContext,
+  buildDeliverySourceRefFromFeedback,
   buildQuestionFeedbackDedupeKey,
   buildReportFeedbackDedupeKey,
   buildUserDeliveryWithLiveVerification,
@@ -35,6 +36,7 @@ import {
   type ResolvedProactiveFeedbackConfig,
   reconcileFeedbackAndQuestionsOnOpen,
   resolveProactiveFeedbackConfig,
+  shouldSuppressOrdinaryReportFeedback,
   summarizeStageVerificationForFeedback,
   validateFeedbackForCurrentStore,
 } from './feedback.js';
@@ -92,6 +94,7 @@ import {
   getWorkerOriginalUserRequest,
   getWorkerRequirementHistory,
   getWorkerRequirementVersion,
+  getWorkerStageInvalidation,
   type TurnObservedWorkerSnapshot,
   toTurnObservedSnapshot,
 } from './requirements.js';
@@ -834,10 +837,7 @@ class SecretaryAppImpl implements SecretaryApp {
       if (!triggerOutcome || triggerOutcome === 'question') {
         return;
       }
-      if (
-        triggerOutcome === 'completed' &&
-        this.#followUpManager.isWorkerManagedByActiveFollowUp(worker.sessionId)
-      ) {
+      if (shouldSuppressOrdinaryReportFeedback(snap, worker, stage, triggerOutcome)) {
         return;
       }
 
@@ -877,6 +877,11 @@ class SecretaryAppImpl implements SecretaryApp {
           return false;
         }
         if (getWorkerRequirementVersion(latestWorker) !== reqVer) {
+          return false;
+        }
+        if (
+          shouldSuppressOrdinaryReportFeedback(draft, latestWorker, latestStage, triggerOutcome)
+        ) {
           return false;
         }
         if ((draft.pendingFeedbacks ?? []).some((f) => f.dedupeKey === dedupeKey)) {
@@ -1138,14 +1143,7 @@ class SecretaryAppImpl implements SecretaryApp {
           const sourceRefs: SecretaryUserDeliverySourceRef[] = [
             ...validReports,
             ...validEscalated,
-          ].map((fb) => ({
-            feedbackId: fb.feedbackId,
-            ...(fb.questionId !== undefined ? { questionId: fb.questionId } : {}),
-            sessionId: fb.sourceSessionId,
-            assignmentSeq: fb.assignmentSeq,
-            requirementVersion: fb.requirementVersion,
-            stageVersion: fb.stageVersion,
-          }));
+          ].map((fb) => buildDeliverySourceRefFromFeedback(fb, this.#secretarySessionId));
           for (const q of askedQs) {
             if (!sourceRefs.some((r) => r.questionId === q.questionId)) {
               sourceRefs.push({
@@ -1332,7 +1330,8 @@ class SecretaryAppImpl implements SecretaryApp {
           updated.executed === true &&
           updated.outcome === 'completed' &&
           updated.externalWaitRequested !== true &&
-          hasVerifiedDeliverable;
+          hasVerifiedDeliverable &&
+          getWorkerStageInvalidation(worker, updated, draft.followUps) === undefined;
 
         if (completedCurrentStage) {
           draft.lastCompletedSessionId = sessionId;
@@ -1347,6 +1346,7 @@ class SecretaryAppImpl implements SecretaryApp {
           draft.questions
         ) {
           const nowIso = new Date().toISOString();
+          const stageInvalidated = getWorkerStageInvalidation(worker, updated, draft.followUps);
           let settledQuestion: PersistedQuestionRecord | undefined;
           draft.questions = draft.questions.map((q) => {
             if (
@@ -1356,6 +1356,14 @@ class SecretaryAppImpl implements SecretaryApp {
               (q.deliveryId === updated.deliveryId ||
                 (updated.executionId !== undefined && q.executionId === updated.executionId))
             ) {
+              if (stageInvalidated) {
+                return {
+                  ...q,
+                  status: 'superseded' as const,
+                  invalidationReason: stageInvalidated.reasonCode,
+                  updatedAt: nowIso,
+                };
+              }
               const nextQ = { ...q, stageSettled: true, updatedAt: nowIso };
               settledQuestion = nextQ;
               return nextQ;
@@ -2163,11 +2171,13 @@ class SecretaryAppImpl implements SecretaryApp {
     options?: ReadWorkResultOptions
   ): Promise<SecretaryWorkResultView> {
     const unreconciledError = this.#unreconciledStageErrors.get(worker.sessionId);
+    const followUps = this.#store.getSnapshot().followUps;
     return resolveWorkResult({
       runtime: this.#runtime,
       projectId: this.#projectId,
       workspace: this.#workspace,
       worker,
+      ...(followUps !== undefined ? { followUps } : {}),
       ...(unreconciledError !== undefined ? { unreconciledError } : {}),
       ...(options !== undefined ? { options } : {}),
     });
@@ -5862,14 +5872,17 @@ export async function openSecretaryApp(options: OpenSecretaryAppOptions): Promis
             : {}),
           proactiveEnabled: base.proactiveConfig.enabled,
           followUpsConfig: base.followUpsConfig,
-          resolveWorkResult: (worker, opts) =>
-            resolveWorkResult({
+          resolveWorkResult: (worker, opts) => {
+            const followUps = activeStore.getSnapshot().followUps;
+            return resolveWorkResult({
               runtime: activeRuntime,
               projectId: base.projectId,
               workspace: base.workspace,
               worker,
+              ...(followUps !== undefined ? { followUps } : {}),
               ...(opts !== undefined ? { options: opts } : {}),
-            }),
+            });
+          },
         });
         await reconcileFeedbackAndQuestionsOnOpen({
           runtime: activeRuntime,

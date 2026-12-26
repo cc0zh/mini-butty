@@ -1,12 +1,115 @@
 import type { PersistedSessionSummary } from '@mini-butty/runtime';
 import { SecretaryError } from './errors.js';
 import type {
+  PersistedFollowUpRecord,
   PersistedManagedWorkerRecord,
   PersistedRequirementRevision,
   PersistedWorkerStageRecord,
   SecretaryVerificationStatus,
   SecretaryWorkLifecycleStatus,
 } from './types.js';
+
+const STALE_FOLLOW_UP_BLOCK_REASON_CODES = new Set<string>([
+  'dependency_revised',
+  'dependency_cancelled',
+  'dependency_stale',
+  'dependency_changed',
+  'dependency_changed_during_execution',
+  'follow_up_cancelled',
+  'follow_up_updated',
+]);
+
+export function doesFollowUpOwnWorkerStage(
+  fu: PersistedFollowUpRecord,
+  sessionId: string,
+  stage: PersistedWorkerStageRecord
+): boolean {
+  if (fu.targetSessionId !== sessionId) {
+    return false;
+  }
+  if (fu.action === 'review_work' && stage.stageKind !== 'rework') {
+    return false;
+  }
+  if (
+    fu.targetDeliveryId !== undefined &&
+    (stage.deliveryId === fu.targetDeliveryId || stage.latestDeliveryId === fu.targetDeliveryId)
+  ) {
+    return true;
+  }
+  if (
+    fu.pendingDispatch !== undefined &&
+    (fu.pendingDispatch.kind === 'worker' || fu.pendingDispatch.kind === 'rework') &&
+    fu.pendingDispatch.sessionId === sessionId &&
+    (stage.deliveryId === fu.pendingDispatch.deliveryId ||
+      stage.latestDeliveryId === fu.pendingDispatch.deliveryId)
+  ) {
+    return true;
+  }
+  if (
+    fu.targetExecutionId !== undefined &&
+    (stage.originExecutionId === fu.targetExecutionId || stage.executionId === fu.targetExecutionId)
+  ) {
+    return true;
+  }
+  if (
+    fu.targetStageVersion !== undefined &&
+    stage.stageVersion === fu.targetStageVersion &&
+    (stage.stageKind === 'follow_up' || stage.stageKind === 'rework')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function getWorkerStageInvalidation(
+  worker: PersistedManagedWorkerRecord,
+  stage: PersistedWorkerStageRecord,
+  followUps?: readonly PersistedFollowUpRecord[]
+): { readonly reasonCode: string; readonly reason: string } | undefined {
+  if (stage.invalidatedReasonCode !== undefined) {
+    return {
+      reasonCode: stage.invalidatedReasonCode,
+      reason:
+        stage.invalidatedReason ??
+        `Stage v${stage.stageVersion} of worker "${worker.sessionId}" was invalidated (${stage.invalidatedReasonCode}).`,
+    };
+  }
+  if (followUps === undefined) {
+    return undefined;
+  }
+  const owningFollowUps = followUps.filter((fu) =>
+    doesFollowUpOwnWorkerStage(fu, worker.sessionId, stage)
+  );
+  for (const fu of owningFollowUps) {
+    if (
+      fu.stale === true ||
+      fu.status === 'cancelled' ||
+      (fu.status === 'blocked' &&
+        fu.blockedReasonCode !== undefined &&
+        STALE_FOLLOW_UP_BLOCK_REASON_CODES.has(fu.blockedReasonCode))
+    ) {
+      return {
+        reasonCode:
+          fu.blockedReasonCode ??
+          (fu.status === 'cancelled' ? 'follow_up_cancelled' : 'dependency_stale'),
+        reason:
+          fu.blockedReason ??
+          fu.cancelReason ??
+          `Follow-up "${fu.followUpId}" invalidated stage v${stage.stageVersion}.`,
+      };
+    }
+  }
+  if (
+    owningFollowUps.length === 0 &&
+    (stage.stageKind === 'follow_up' || stage.stageKind === 'rework')
+  ) {
+    return {
+      reasonCode: 'follow_up_missing',
+      reason: `Managed follow-up stage v${stage.stageVersion} has no matching active or completed follow-up record (conservatively treated as stale).`,
+    };
+  }
+  return undefined;
+}
 
 export const MAX_RETAINED_REQUIREMENT_HISTORY = 24;
 
@@ -235,7 +338,8 @@ export function deriveVerificationStatus(
   worker: PersistedManagedWorkerRecord,
   stage: PersistedWorkerStageRecord | undefined,
   runtimeStatus: PersistedSessionSummary,
-  hasUnreconciledError = false
+  hasUnreconciledError = false,
+  stageInvalidated = false
 ): SecretaryVerificationStatus {
   if (hasUnreconciledError) {
     return 'unsettled_unknown';
@@ -271,7 +375,7 @@ export function deriveVerificationStatus(
     return 'cancelled_pre_exec';
   }
   const currentReqVer = getWorkerRequirementVersion(worker);
-  if (getStageRequirementVersion(stage) !== currentReqVer) {
+  if (getStageRequirementVersion(stage) !== currentReqVer || stageInvalidated) {
     return 'stale_requirement';
   }
   if (stage.executed !== true) {

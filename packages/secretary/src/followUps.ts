@@ -16,9 +16,12 @@ import { SecretaryError } from './errors.js';
 import { scrubTextWithSecrets } from './questions.js';
 import { getCurrentStage } from './reconcile.js';
 import {
+  doesFollowUpOwnWorkerStage,
+  getStageRequirementVersion,
   getWorkerEffectiveRequirement,
   getWorkerLifecycleStatus,
   getWorkerRequirementVersion,
+  getWorkerStageInvalidation,
 } from './requirements.js';
 import {
   appendBoundedFeedback,
@@ -42,6 +45,7 @@ import type {
   PersistedFollowUpReviewState,
   PersistedFollowUpSourceSnapshot,
   PersistedManagedWorkerRecord,
+  PersistedQuestionRecord,
   ReadWorkResultOptions,
   SecretaryFollowUpAction,
   SecretaryFollowUpConfig,
@@ -349,6 +353,23 @@ export async function evaluateFollowUpDependency(params: {
     }
 
     const stage = getCurrentStage(worker);
+    const stageInvalidation = stage
+      ? getWorkerStageInvalidation(worker, stage, store.followUps)
+      : undefined;
+    if (stageInvalidation !== undefined) {
+      return {
+        status: {
+          kind: 'work',
+          sourceId: sessionId,
+          satisfied: false,
+          terminalFailure: true,
+          reasonCode: 'dependency_revised',
+          reason: stageInvalidation.reason,
+          requirementVersion: reqVer,
+          stageVersion: stageVer,
+        },
+      };
+    }
     if (!stage || stage.settlement === 'pending') {
       return {
         status: {
@@ -2052,15 +2073,25 @@ export class FollowUpManager {
     const worker = followUp.targetSessionId
       ? this.#host.store.getSnapshot().workers[followUp.targetSessionId]
       : undefined;
+    const targetStage =
+      worker && followUp.targetStageVersion !== undefined
+        ? worker.stages.find((s) => s.stageVersion === followUp.targetStageVersion)
+        : undefined;
+    const targetRequirementVersion =
+      followUp.completedCandidate?.requirementVersion ??
+      (targetStage ? getStageRequirementVersion(targetStage) : undefined) ??
+      (worker ? getWorkerRequirementVersion(worker) : 0);
+    const targetStageVersion =
+      followUp.completedCandidate?.stageVersion ?? followUp.targetStageVersion ?? 0;
     return {
       feedbackId: `fb-fu-${randomUUID()}`,
-      dedupeKey: `followup:${followUp.followUpId}:v${followUp.version}:${outcome}:${followUp.targetStageVersion ?? 0}:${followUp.reviewState?.currentRound ?? 0}`,
+      dedupeKey: `followup:${followUp.followUpId}:v${followUp.version}:${outcome}:${targetStageVersion}:${followUp.reviewState?.currentRound ?? 0}`,
       kind: 'follow_up',
       sourceSessionId,
       assignmentSeq: worker?.assignmentSeq ?? followUp.seq,
       title: followUp.title,
-      requirementVersion: followUp.version,
-      stageVersion: followUp.targetStageVersion ?? 0,
+      requirementVersion: targetRequirementVersion,
+      stageVersion: targetStageVersion,
       deliveryId: followUp.targetDeliveryId ?? followUp.followUpId,
       ...(followUp.targetExecutionId !== undefined
         ? { executionId: followUp.targetExecutionId }
@@ -2817,6 +2848,13 @@ export class FollowUpManager {
             updatedAt: now,
           };
           draft.followUps = appendBoundedFollowUp(draft.followUps, blockedFu);
+          this.#invalidateFollowUpOwnedStageInDraft(
+            draft,
+            blockedFu,
+            'dependency_changed_during_execution',
+            blockedFu.blockedReason ?? 'Dependency changed during execution.',
+            now
+          );
           if (this.#host.proactiveEnabled) {
             const fb = this.#buildFollowUpFeedbackItem({
               followUp: blockedFu,
@@ -3887,6 +3925,110 @@ export class FollowUpManager {
     });
   }
 
+  #invalidateFollowUpOwnedStageInDraft(
+    draft: {
+      pendingFeedbacks?: PersistedFeedbackItem[];
+      questions?: PersistedQuestionRecord[];
+      workers: Record<string, PersistedManagedWorkerRecord>;
+    },
+    fu: PersistedFollowUpRecord,
+    reasonCode: string,
+    reason: string,
+    now: string
+  ): void {
+    const targetSessionId = fu.targetSessionId ?? fu.pendingDispatch?.sessionId;
+    if (!targetSessionId) {
+      return;
+    }
+    const worker = draft.workers[targetSessionId];
+    if (!worker) {
+      return;
+    }
+    const invalidatedStages = new Set<number>();
+    let changed = false;
+    const nextStages = worker.stages.map((s) => {
+      if (!doesFollowUpOwnWorkerStage(fu, worker.sessionId, s)) {
+        return s;
+      }
+      invalidatedStages.add(s.stageVersion);
+      if (s.invalidatedReasonCode !== undefined) {
+        return s;
+      }
+      changed = true;
+      return {
+        ...s,
+        invalidatedReasonCode: reasonCode,
+        invalidatedReason: reason,
+        invalidatedByFollowUpId: fu.followUpId,
+        invalidatedByFollowUpVersion: fu.version,
+        invalidatedAt: now,
+      };
+    });
+    if (changed) {
+      draft.workers[targetSessionId] = {
+        ...worker,
+        stages: nextStages,
+        updatedAt: now,
+      };
+    }
+    if (invalidatedStages.size === 0) {
+      return;
+    }
+    if (draft.pendingFeedbacks) {
+      draft.pendingFeedbacks = draft.pendingFeedbacks.map((fb) =>
+        fb.kind !== 'follow_up' &&
+        fb.sourceSessionId === targetSessionId &&
+        invalidatedStages.has(fb.stageVersion) &&
+        fb.status === 'pending'
+          ? {
+              ...fb,
+              status: 'superseded' as const,
+              invalidationReason: reasonCode,
+              updatedAt: now,
+              resolvedAt: now,
+            }
+          : fb
+      );
+    }
+    if (draft.questions) {
+      const invalidatedWorkerQIds = new Set<string>();
+      draft.questions = draft.questions.map((q) => {
+        if (
+          q.askerRole === 'worker' &&
+          q.sourceSessionId === targetSessionId &&
+          q.stageVersion !== undefined &&
+          invalidatedStages.has(q.stageVersion) &&
+          (q.status === 'pending_secretary' ||
+            q.status === 'escalated_to_user' ||
+            q.status === 'pending_user')
+        ) {
+          invalidatedWorkerQIds.add(q.questionId);
+          return {
+            ...q,
+            status: 'superseded' as const,
+            invalidationReason: reasonCode,
+            updatedAt: now,
+          };
+        }
+        return q;
+      });
+      if (invalidatedWorkerQIds.size > 0) {
+        draft.questions = draft.questions.map((q) =>
+          q.linkedWorkerQuestionId &&
+          invalidatedWorkerQIds.has(q.linkedWorkerQuestionId) &&
+          q.status === 'pending_user'
+            ? {
+                ...q,
+                status: 'superseded' as const,
+                invalidationReason: reasonCode,
+                updatedAt: now,
+              }
+            : q
+        );
+      }
+    }
+  }
+
   // ---------- Synchronous store propagation fix ----------
   // Note: #evaluatePass above had an `async #propagateStaleOrBlockedDownstream` call inside store.mutate;
   // let's make sure the synchronous propagation helper is extracted cleanly and used properly.
@@ -3894,6 +4036,7 @@ export class FollowUpManager {
     draft: {
       followUps?: PersistedFollowUpRecord[];
       pendingFeedbacks?: PersistedFeedbackItem[];
+      questions?: PersistedQuestionRecord[];
       workers: Record<string, PersistedManagedWorkerRecord>;
     },
     now: string
@@ -3918,6 +4061,9 @@ export class FollowUpManager {
         blockedReason: reason,
         updatedAt: now,
       };
+      if (markStale) {
+        this.#invalidateFollowUpOwnedStageInDraft(draft, nextFu, reasonCode, reason, now);
+      }
       if (this.#host.proactiveEnabled) {
         const fb = this.#buildFollowUpFeedbackItem({
           followUp: nextFu,
@@ -4586,6 +4732,13 @@ export class FollowUpManager {
             status: 'waiting',
             updatedAt: now,
           };
+          this.#invalidateFollowUpOwnedStageInDraft(
+            draft,
+            cur,
+            'follow_up_updated',
+            `Follow-up "${cur.followUpId}" updated in-place to v${cur.version + 1}.`,
+            now
+          );
           delete (copy as { blockedReasonCode?: string }).blockedReasonCode;
           delete (copy as { blockedReason?: string }).blockedReason;
           delete (copy as { stale?: boolean }).stale;
@@ -4731,6 +4884,13 @@ export class FollowUpManager {
       };
       delete (next as { pendingDispatch?: unknown }).pendingDispatch;
       draft.followUps = appendBoundedFollowUp(draft.followUps, next);
+      this.#invalidateFollowUpOwnedStageInDraft(
+        draft,
+        cur,
+        'follow_up_cancelled',
+        options.reason ?? `Follow-up "${cur.followUpId}" cancelled.`,
+        now
+      );
 
       if (draft.pendingFeedbacks) {
         draft.pendingFeedbacks = draft.pendingFeedbacks.map((fb) =>

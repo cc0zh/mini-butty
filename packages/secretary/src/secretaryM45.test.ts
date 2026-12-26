@@ -141,6 +141,7 @@ describe('[Contract / M4.5] Autonomous follow-ups, multi-source convergence, ind
       let capturedPlanBrief = '';
       let backgroundWakeupCount = 0;
       const shFinished = createDeferred<void>();
+      const followUpsRegistered = createDeferred<void>();
       const hzRelease = createDeferred<void>();
       const finalDelivered = createDeferred<SecretaryUserDelivery>();
 
@@ -177,17 +178,21 @@ describe('[Contract / M4.5] Autonomous follow-ups, multi-source convergence, ind
               items?: Array<{ followUpId: string; status: string; targetSessionId?: string }>;
             };
             const planItem = lastList.items?.find((i) => i.followUpId === planFollowUpId);
-            if (toolOutputs.length === 1 && planItem?.targetSessionId) {
-              await sendWireToolCall(ctx, api, {
-                id: 'bg_read_plan',
-                name: 'read_work_result',
-                args: { sessionId: planItem.targetSessionId },
-              });
+            if (planItem?.status === 'completed' && planItem.targetSessionId) {
+              if (toolOutputs.length === 1) {
+                await sendWireToolCall(ctx, api, {
+                  id: 'bg_read_plan',
+                  name: 'read_work_result',
+                  args: { sessionId: planItem.targetSessionId },
+                });
+                return;
+              }
+              await sendWireText(ctx, api, [
+                '已完成杭州与上海 AI 岗位调研、简历差距分析及三个月学习计划：第1月补齐RAG评估与Agent编排，第2月攻坚流式网关与长程压缩，第3月完成端到端评测项目并投递。',
+              ]);
               return;
             }
-            await sendWireText(ctx, api, [
-              '已完成杭州与上海 AI 岗位调研、简历差距分析及三个月学习计划：第1月补齐RAG评估与Agent编排，第2月攻坚流式网关与长程压缩，第3月完成端到端评测项目并投递。',
-            ]);
+            await sendWireText(ctx, api, ['阶段进展：部分上游调研已完成，最终计划尚未就绪。']);
             return;
           }
 
@@ -265,6 +270,7 @@ describe('[Contract / M4.5] Autonomous follow-ups, multi-source convergence, ind
             }
             planFollowUpId = (JSON.parse(toolOutputs[3] ?? '{}') as { followUpId: string })
               .followUpId;
+            followUpsRegistered.resolve();
             await sendWireText(ctx, api, [
               '已并行派发杭州与上海 AI 岗位调研，并登记了后续“结合简历分析差距”与“三个月学习计划”安排，完成后我会主动向您汇报。',
             ]);
@@ -315,6 +321,7 @@ describe('[Contract / M4.5] Autonomous follow-ups, multi-source convergence, ind
         }
 
         if (userText.includes('sh_ai_jobs.md')) {
+          await withTimeout(followUpsRegistered.promise, 10_000, 'followUpsRegistered');
           if (toolOutputs.length === 0) {
             await sendWireToolCall(ctx, api, {
               id: 'sh_goal_done',
@@ -431,7 +438,14 @@ describe('[Contract / M4.5] Autonomous follow-ups, multi-source convergence, ind
         questionRouting: true,
         followUps: true,
         onUserDelivery: (delivery) => {
-          if (delivery.text.includes('三个月学习计划')) {
+          if (
+            delivery.sourceRefs.some(
+              (r) =>
+                r.followUpId === planFollowUpId &&
+                r.followUpOutcome === 'follow_up_completed' &&
+                r.sessionId !== undefined
+            )
+          ) {
             finalDelivered.resolve(delivery);
           }
         },
@@ -484,6 +498,14 @@ describe('[Contract / M4.5] Autonomous follow-ups, multi-source convergence, ind
       const finalPlan = await app.getFollowUp(planFollowUpId);
       expect(finalGap?.status).toBe('completed');
       expect(finalPlan?.status).toBe('completed');
+      expect(
+        delivery.sourceRefs.some(
+          (r) =>
+            r.followUpId === planFollowUpId &&
+            r.sessionId === finalPlan?.targetSessionId &&
+            r.followUpOutcome === 'follow_up_completed'
+        )
+      ).toBe(true);
     });
 
     it(`(${api}) enforces independent review & bounded rework: blocks downstream until review passes, handles revise->pass, no_progress, budget exhaustion across ask_user/pause/reopen, stale late verdicts & reviewer permission denial`, async () => {

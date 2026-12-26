@@ -2,7 +2,12 @@ import type { TransientContextItem } from '@mini-butty/engine';
 import type { SessionRuntime } from '@mini-butty/runtime';
 import { SecretaryError } from './errors.js';
 import { getCurrentStage, mergeToolFailures } from './reconcile.js';
-import { getWorkerLifecycleStatus, getWorkerRequirementVersion } from './requirements.js';
+import {
+  doesFollowUpOwnWorkerStage,
+  getWorkerLifecycleStatus,
+  getWorkerRequirementVersion,
+  getWorkerStageInvalidation,
+} from './requirements.js';
 import {
   appendBoundedFeedback,
   appendBoundedUserDelivery,
@@ -14,6 +19,7 @@ import type {
   PersistedManagedWorkerRecord,
   PersistedQuestionRecord,
   PersistedUserDeliveryRecord,
+  PersistedWorkerStageRecord,
   SecretaryFeedbackTriggerOutcome,
   SecretaryProactiveFeedbackConfig,
   SecretaryStoreFile,
@@ -153,6 +159,14 @@ export function validateFeedbackForCurrentStore(
   if (worker.currentStageVersion !== feedback.stageVersion) {
     return { valid: false, reason: 'stale_stage' };
   }
+  const stage = getCurrentStage(worker);
+  if (!stage) {
+    return { valid: false, reason: 'stage_missing' };
+  }
+  const stageInvalidation = getWorkerStageInvalidation(worker, stage, store.followUps);
+  if (stageInvalidation) {
+    return { valid: false, reason: stageInvalidation.reasonCode };
+  }
   if (feedback.kind === 'question') {
     const question = (store.questions ?? []).find((q) => q.questionId === feedback.questionId);
     if (!question) {
@@ -165,10 +179,6 @@ export function validateFeedbackForCurrentStore(
       return { valid: false, reason: 'question_stage_not_settled' };
     }
     return { valid: true };
-  }
-  const stage = getCurrentStage(worker);
-  if (!stage) {
-    return { valid: false, reason: 'stage_missing' };
   }
   if (stage.externalWaitRequested === true && feedback.triggerOutcome === 'completed') {
     return { valid: false, reason: 'waiting_answer' };
@@ -234,6 +244,77 @@ export function buildBackgroundWakeupTransientContext(params: {
   };
 }
 
+export function buildDeliverySourceRefFromFeedback(
+  fb: PersistedFeedbackItem,
+  secretarySessionId: string
+): SecretaryUserDeliverySourceRef {
+  const isFollowUp = fb.kind === 'follow_up';
+  const hasTargetWorker = fb.sourceSessionId !== secretarySessionId;
+  const includeTargetWorkerVersion = !isFollowUp || hasTargetWorker;
+  return {
+    feedbackId: fb.feedbackId,
+    ...(fb.questionId !== undefined ? { questionId: fb.questionId } : {}),
+    ...(fb.followUpId !== undefined ? { followUpId: fb.followUpId } : {}),
+    ...(fb.followUpVersion !== undefined ? { followUpVersion: fb.followUpVersion } : {}),
+    ...(fb.followUpId !== undefined &&
+    (fb.triggerOutcome === 'follow_up_completed' || fb.triggerOutcome === 'follow_up_blocked')
+      ? { followUpOutcome: fb.triggerOutcome }
+      : {}),
+    ...(includeTargetWorkerVersion ? { sessionId: fb.sourceSessionId } : {}),
+    assignmentSeq: fb.assignmentSeq,
+    ...(includeTargetWorkerVersion ? { requirementVersion: fb.requirementVersion } : {}),
+    ...(!isFollowUp || fb.stageVersion > 0 ? { stageVersion: fb.stageVersion } : {}),
+  };
+}
+
+export function shouldSuppressOrdinaryReportFeedback(
+  store: Pick<SecretaryStoreFile, 'followUps'>,
+  worker: PersistedManagedWorkerRecord,
+  stage: PersistedWorkerStageRecord,
+  triggerOutcome: SecretaryFeedbackTriggerOutcome
+): boolean {
+  if (getWorkerStageInvalidation(worker, stage, store.followUps) !== undefined) {
+    return true;
+  }
+  if (stage.stageKind === 'follow_up' || stage.stageKind === 'rework') {
+    return true;
+  }
+  const followUps = store.followUps ?? [];
+  for (const fu of followUps) {
+    if (doesFollowUpOwnWorkerStage(fu, worker.sessionId, stage)) {
+      return true;
+    }
+  }
+  if (triggerOutcome === 'completed') {
+    const reqVer = getWorkerRequirementVersion(worker);
+    for (const fu of followUps) {
+      if (fu.status === 'cancelled' || fu.status === 'blocked' || fu.stale === true) {
+        continue;
+      }
+      if (fu.status !== 'completed') {
+        if (
+          fu.targetSessionId === worker.sessionId ||
+          fu.dependsOn.some((d) => d.kind === 'work' && d.sessionId === worker.sessionId)
+        ) {
+          return true;
+        }
+      } else if (
+        fu.targetSessionId === worker.sessionId ||
+        (fu.sourceSnapshots ?? []).some(
+          (s) =>
+            s.kind === 'work' &&
+            s.sourceId === worker.sessionId &&
+            s.requirementVersion === reqVer &&
+            s.stageVersion === stage.stageVersion
+        )
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function buildUserDeliveryWithLiveVerification(
   record: PersistedUserDeliveryRecord,
   store: SecretaryStoreFile
@@ -246,17 +327,19 @@ export function buildUserDeliveryWithLiveVerification(
   for (const ref of record.sourceRefs) {
     if (ref.followUpId) {
       const fu = followUpsById.get(ref.followUpId);
-      if (
-        !fu ||
-        fu.status === 'cancelled' ||
-        fu.stale === true ||
-        (ref.followUpVersion !== undefined && fu.version !== ref.followUpVersion)
-      ) {
-        if (ref.sessionId) {
-          staleSessionIds.add(ref.sessionId);
-        } else {
-          staleSessionIds.add(ref.followUpId);
-        }
+      const isBlockedNotice = ref.followUpOutcome === 'follow_up_blocked';
+      const invalidFollowUp = isBlockedNotice
+        ? fu?.status !== 'blocked' ||
+          (ref.followUpVersion !== undefined && fu.version !== ref.followUpVersion)
+        : !fu ||
+          fu.status === 'cancelled' ||
+          fu.stale === true ||
+          (ref.followUpOutcome === 'follow_up_completed'
+            ? fu.status !== 'completed'
+            : fu.status !== 'completed' && fu.status !== 'blocked') ||
+          (ref.followUpVersion !== undefined && fu.version !== ref.followUpVersion);
+      if (invalidFollowUp) {
+        staleSessionIds.add(ref.sessionId ?? ref.followUpId);
       }
     }
     if (ref.sessionId && ref.sessionId !== store.secretarySessionId) {
@@ -279,6 +362,16 @@ export function buildUserDeliveryWithLiveVerification(
       if (ref.stageVersion !== undefined && worker.currentStageVersion !== ref.stageVersion) {
         staleSessionIds.add(ref.sessionId);
         continue;
+      }
+      if (ref.followUpOutcome !== 'follow_up_blocked') {
+        const refStage =
+          ref.stageVersion !== undefined
+            ? worker.stages.find((s) => s.stageVersion === ref.stageVersion)
+            : getCurrentStage(worker);
+        if (refStage && getWorkerStageInvalidation(worker, refStage, store.followUps)) {
+          staleSessionIds.add(ref.sessionId);
+          continue;
+        }
       }
     }
     if (ref.questionId) {
@@ -552,14 +645,9 @@ export async function reconcileFeedbackAndQuestionsOnOpen(params: {
         }
         if (text) {
           const userDeliveryId = `del-${execId}`;
-          const sourceRefs: SecretaryUserDeliverySourceRef[] = batch.map((fb) => ({
-            feedbackId: fb.feedbackId,
-            ...(fb.questionId !== undefined ? { questionId: fb.questionId } : {}),
-            sessionId: fb.sourceSessionId,
-            assignmentSeq: fb.assignmentSeq,
-            requirementVersion: fb.requirementVersion,
-            stageVersion: fb.stageVersion,
-          }));
+          const sourceRefs: SecretaryUserDeliverySourceRef[] = batch.map((fb) =>
+            buildDeliverySourceRefFromFeedback(fb, draft.secretarySessionId)
+          );
           const questionIds = questions
             .filter(
               (q) =>
@@ -680,23 +768,7 @@ export async function reconcileFeedbackAndQuestionsOnOpen(params: {
         ) {
           continue;
         }
-        if (
-          triggerOutcome === 'completed' &&
-          (draft.followUps ?? []).some((fu) => {
-            if (
-              fu.status === 'cancelled' ||
-              fu.status === 'completed' ||
-              fu.status === 'blocked' ||
-              fu.stale === true
-            ) {
-              return false;
-            }
-            return (
-              fu.targetSessionId === worker.sessionId ||
-              fu.dependsOn.some((d) => d.kind === 'work' && d.sessionId === worker.sessionId)
-            );
-          })
-        ) {
+        if (shouldSuppressOrdinaryReportFeedback(draft, worker, stage, triggerOutcome)) {
           continue;
         }
         const dedupeKey = buildReportFeedbackDedupeKey({

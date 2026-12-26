@@ -12,9 +12,11 @@ import {
   getStageRequirementVersion,
   getWorkerLifecycleStatus,
   getWorkerRequirementVersion,
+  getWorkerStageInvalidation,
 } from './requirements.js';
 import type { SerializedSecretaryStore } from './storage.js';
 import type {
+  PersistedFollowUpRecord,
   PersistedManagedWorkerRecord,
   PersistedWorkerStageRecord,
   ReadWorkResultOptions,
@@ -249,6 +251,19 @@ export function mergeStageWithBuffer(
     ...(goalSettlementStatus !== undefined ? { goalSettlementStatus } : {}),
     ...(goalSettlementReason !== undefined ? { goalSettlementReason } : {}),
     ...(externalWaitRequested === true ? { externalWaitRequested: true } : {}),
+    ...(existing.invalidatedReasonCode !== undefined
+      ? { invalidatedReasonCode: existing.invalidatedReasonCode }
+      : {}),
+    ...(existing.invalidatedReason !== undefined
+      ? { invalidatedReason: existing.invalidatedReason }
+      : {}),
+    ...(existing.invalidatedByFollowUpId !== undefined
+      ? { invalidatedByFollowUpId: existing.invalidatedByFollowUpId }
+      : {}),
+    ...(existing.invalidatedByFollowUpVersion !== undefined
+      ? { invalidatedByFollowUpVersion: existing.invalidatedByFollowUpVersion }
+      : {}),
+    ...(existing.invalidatedAt !== undefined ? { invalidatedAt: existing.invalidatedAt } : {}),
     toolFailures,
     ...(settledAt !== undefined ? { settledAt } : {}),
   };
@@ -259,6 +274,7 @@ export async function resolveWorkResult(params: {
   readonly projectId: string;
   readonly workspace: string;
   readonly worker: PersistedManagedWorkerRecord;
+  readonly followUps?: readonly PersistedFollowUpRecord[];
   readonly unreconciledError?: {
     readonly deliveryId: string;
     readonly stageVersion: number;
@@ -266,7 +282,7 @@ export async function resolveWorkResult(params: {
   };
   readonly options?: ReadWorkResultOptions;
 }): Promise<SecretaryWorkResultView> {
-  const { runtime, projectId, workspace, worker, unreconciledError, options } = params;
+  const { runtime, projectId, workspace, worker, followUps, unreconciledError, options } = params;
   const runtimeStatus = await runtime.getSession({
     projectId,
     sessionId: worker.sessionId,
@@ -302,11 +318,15 @@ export async function resolveWorkResult(params: {
     );
   }
 
+  const stageInvalidation = currentStage
+    ? getWorkerStageInvalidation(worker, currentStage, followUps)
+    : undefined;
   const verificationStatus = deriveVerificationStatus(
     worker,
     currentStage,
     runtimeStatus,
-    unreconciledError !== undefined
+    unreconciledError !== undefined,
+    stageInvalidation !== undefined
   );
 
   if (unreconciledError !== undefined) {
@@ -477,7 +497,7 @@ export async function resolveWorkResult(params: {
   }
 
   const stageReqVer = getStageRequirementVersion(currentStage);
-  if (stageReqVer !== requirementVersion) {
+  if (stageReqVer !== requirementVersion || stageInvalidation !== undefined) {
     return Object.freeze({
       sessionId: worker.sessionId,
       stageVersion: currentStage.stageVersion,
@@ -485,7 +505,9 @@ export async function resolveWorkResult(params: {
       lifecycleStatus,
       available: false,
       verificationStatus: 'stale_requirement',
-      reason: `Latest settled stage v${currentStage.stageVersion} only reflects requirementVersion v${stageReqVer}, whereas current effective requirement is v${requirementVersion}.`,
+      reason:
+        stageInvalidation?.reason ??
+        `Latest settled stage v${currentStage.stageVersion} only reflects requirementVersion v${stageReqVer}, whereas current effective requirement is v${requirementVersion}.`,
       ...(currentStage.executionId !== undefined ? { executionId: currentStage.executionId } : {}),
       deliveryId: currentStage.deliveryId,
       ...(currentStage.outcome !== undefined ? { outcome: currentStage.outcome } : {}),

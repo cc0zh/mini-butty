@@ -141,6 +141,11 @@ export interface PersistedWorkerStageRecord {
   readonly goalSettlementStatus?: GoalSettlementStatus;
   readonly goalSettlementReason?: GoalSettlementRejectionReason;
   readonly externalWaitRequested?: boolean;
+  readonly invalidatedReasonCode?: string;
+  readonly invalidatedReason?: string;
+  readonly invalidatedByFollowUpId?: string;
+  readonly invalidatedByFollowUpVersion?: number;
+  readonly invalidatedAt?: string;
   readonly toolFailures: readonly SecretaryToolFailureSummary[];
   readonly settledAt?: string;
 }
@@ -274,6 +279,7 @@ export interface SecretaryUserDeliverySourceRef {
   readonly questionId?: string;
   readonly followUpId?: string;
   readonly followUpVersion?: number;
+  readonly followUpOutcome?: 'follow_up_completed' | 'follow_up_blocked';
   readonly sessionId?: string;
   readonly assignmentSeq?: number;
   readonly requirementVersion?: number;
