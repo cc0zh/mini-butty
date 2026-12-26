@@ -189,3 +189,63 @@ M5.3 connects M5.2's bounded resident profile/dynamic catalog and on-demand BM25
   - **Authority Separation & Host Approval Seam**: By default (`authorizeUserWrite` omitted), model writes run as `'observed'` authority only and cannot create, promote, edit, deprecate, reactivate, or forget `'user_explicit'` records (`MEMORY_AUTHORITY_FORBIDDEN`). When configured, `authorizeUserWrite(request, signal)` binds the exact `deliveryId`, `runId`, `executionId`, trusted `originalUserRequest`, action, target ID/revision/storeVersion, and proposed payload, enforces abort/close/turn-change cancellation and post-approval CAS without blocking `close()`, and denies `host_user` elevation (`MEMORY_AUTHORITY_FORBIDDEN` without invoking `authorizeUserWrite`) once the current foreground execution has visibly received Worker/Reviewer-authored payloads via tools—specifically `read_work_result` returning `messages`/`goalResult`, `list_questions` returning `askerRole='worker'` entries, or `follow_up_list` / `follow_up_create` / `follow_up_update` returning Reviewer verdict `summary`/`issues`/`blockedReason` or downstream `review_blocked`/`review_exhausted` dependency reasons (`sawUntrustedWorkerContentInTurn`). Empty tool results, ordinary `list_works` / `get_work_status` metadata, non-review follow-ups, and fresh subsequent foreground executions do not taint; auto-injected `[secretary-work-index]` / `[secretary-follow-ups]` contain status/metadata cues only, and `[secretary-pending-questions]` is a bounded dequeue summary cue separate from explicit full-payload tool reads.
   - **History & Forget Boundary**: `memory_write(action="forget")` permanently removes the note from `memory.json` (preventing resurrection of that `memoryId`), while normal tool-call arguments/results and prior conversation turns already recorded in Pi JSONL remain in session history and are not retroactively erased; deletion protection does not prevent learning a new note with a new `memoryId` if discussed again.
   - **Out of Scope in M5.3**: M5.4 offline joint acceptance, Worker/Reviewer memory, background reflection, UI, and real-LLM behavioral evaluation.
+
+## Generic Foreground Skills (v1)
+
+`@mini-butty/secretary` supports an explicit opt-in, host-supplied read-only Markdown skill mechanism (`skills` option on `createSecretaryApp` / `openSecretaryApp`) for trusted foreground user turns on the primary Secretary session. It is independent of M5 memory (`memory` may be omitted, `false`, `true`, or `foregroundModel`), never scans `~/.agents/skills`, `~/.pi`, or `PI_CODING_AGENT_DIR`, and does not execute scripts, register tools, or alter permissions.
+
+- **Configuration & Immutability Contract**:
+  - Default-off (`skills` omitted or `false` or `{ enabled: false }`): toolset, prompts, transient context, and storage remain unchanged (`app.listSkills()` returns `[]`).
+  - Opt-in accepts either `skills: readonly SecretarySkillDefinition[]` or `skills: { enabled?: boolean, items: readonly SecretarySkillDefinition[], catalogBudget?: { maxItems?, maxChars? } }`.
+  - Each `SecretarySkillDefinition` requires `{ name, description, content }` ONLY (unknown fields such as `path` or scripts are rejected with `INVALID_CONFIG`):
+    - `name`: canonical ASCII identifier matching `^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9])?$` (`1..64` chars; no whitespace, dots, slashes, or control chars). Exact and case-insensitive duplicates are rejected (`INVALID_CONFIG`).
+    - `description`: non-empty single-purpose summary (`<= 240` Unicode code points).
+    - `content`: non-empty Markdown body (`<= 16,000` Unicode code points and `<= 16,384` UTF-8 bytes).
+    - Maximum `32` registered skills (`MAX_REGISTERED_SKILLS`). Configured credentials/secrets from `magpie`, `workerMagpie`, or `workerProfiles` are rejected if embedded in skill fields.
+  - Definitions are validated and deep-frozen per app instance on `createSecretaryApp` / `openSecretaryApp` (never persisted to `secretary.json`). Post-startup caller mutations do not affect the running app, concurrent instances remain isolated, and `openSecretaryApp` replaces the active set cleanly.
+
+- **Foreground Catalog, `skill_read` & Two-Step Usage Timing**:
+  - On trusted foreground user turns (`origin === 'user'`) when at least one skill is active, `resolveMainTransientContext` appends `[secretary-skills-catalog]` (bounded by `catalogBudget.maxItems` default `32` and `catalogBudget.maxChars` default `4,000`, wrapped in `<DATA_BEGIN>..<DATA_END>` with escaped special characters) after M4/M5 contexts without reducing M4 work-index or M5 memory budgets.
+  - The catalog exposes only canonical `name`, single-line sanitized `description`, byte size, and concise matching rules—never full Markdown bodies, and never persisted to Pi JSONL or compaction summaries.
+  - `skill_read({ name, offset?, limit? })` looks up an exact canonical `name` in the active registry (rejecting path-like inputs/whitespace with `SKILL_INVALID_INPUT` and unknown or differently cased names with `SKILL_NOT_FOUND`). It fits JSON output safely under `min(24 KiB, adaptiveHostWindowCap)` on Unicode code-point boundaries with optional `offset`/`limit` pagination (`segment.hasMore`, `segment.nextOffset`) so Host 32 KiB truncation never corrupts output.
+  - **Next-Request Consumption Boundary**: Calling `skill_read` returns the Markdown guide as a tool result; the model only sees and can follow that body on the **subsequent** model request. Tool calls emitted in the same assistant batch before `skill_read` returns cannot have observed the body.
+  - **Role & History Boundaries**: `host_background` turns, Workers, and Reviewers never see `[secretary-skills-catalog]` or `skill_read` (`SECRETARY_ALL_TOOL_NAMES` / `FORBIDDEN_WORKER_PROFILE_TOOL_SET`, `BACKGROUND_FORBIDDEN_TOOLS`, `resolveMainTurnToolVisibility`, `authorizeMainTool`, and runtime `activeRun.origin` checks). Skills are read-only guides and never grant approvals or override M4/M5 state; previously read `skill_read` tool outputs remain in Pi conversation history like ordinary tool results.
+
+- **Original Usage Examples (Two Distinct Scenarios, Zero Core Changes)**:
+
+  ```ts
+  import { createSecretaryApp, type SecretarySkillDefinition } from '@mini-butty/secretary';
+
+  // Scenario 1: M4 multi-work coordination
+  const taskOrchestrationSkill: SecretarySkillDefinition = {
+    name: 'task-orchestration',
+    description: 'Decompose multi-step delegated work, link follow-ups, and verify worker outputs.',
+    content: [
+      '# Task Orchestration',
+      '1. Check [secretary-work-index] and call list_works if existing work may overlap.',
+      '2. Delegate independent tasks in user assignment order via delegate_work.',
+      '3. When followUps is enabled and downstream synthesis is needed, register follow_up_create.',
+      '4. Call read_work_result before summarizing deliverables to the user.',
+    ].join('\n'),
+  };
+
+  // Scenario 2: Structured offline study/research plan synthesis (added purely via config)
+  const studyPlanSkill: SecretarySkillDefinition = {
+    name: 'study-plan-synthesis',
+    description: 'Structure a staged study or research synthesis plan with verification checkpoints.',
+    content: [
+      '# Study Plan Synthesis',
+      '1. If scope, timeframe, or depth is ambiguous, clarify via ask_user first.',
+      '2. Organize milestones into Prerequisites, Core Practice, and Self-Check Deliverables.',
+      '3. Keep recommendations grounded in tools actually available in the session.',
+    ].join('\n'),
+  };
+
+  const app = await createSecretaryApp({
+    dataDir,
+    project: { projectId: 'proj-1', workspace },
+    magpie,
+    workerProfiles,
+    skills: [taskOrchestrationSkill, studyPlanSkill],
+  });
+  ```

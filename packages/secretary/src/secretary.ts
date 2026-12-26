@@ -6,6 +6,7 @@ import type {
   EngineEvent,
   HostToolInput,
   HostToolRegistration,
+  MagpieConfig,
   ToolExecutionPolicyContext,
   ToolPolicyDecision,
   TransientContextItem,
@@ -82,6 +83,7 @@ import {
   buildWorkerRuntimeHostOptions,
   SECRETARY_M45_TOOL_NAMES,
   SECRETARY_MEMORY_TOOL_NAMES,
+  SECRETARY_SKILL_TOOL_NAMES,
   SECRETARY_TOOL_NAMES,
 } from './prompts.js';
 import {
@@ -124,6 +126,15 @@ import {
   type TurnObservedWorkerSnapshot,
   toTurnObservedSnapshot,
 } from './requirements.js';
+import {
+  buildBoundedSkillsCatalogContext,
+  createSecretarySkillTools,
+  type ResolvedSkillsConfig,
+  readSkillSegment,
+  resolveSkillsConfig,
+  type SkillReadToolParams,
+  type SkillToolCoordinator,
+} from './skills.js';
 import {
   acquireSecretaryLock,
   appendBoundedFeedback,
@@ -183,6 +194,8 @@ import type {
   SecretaryFeedbackOverview,
   SecretaryFollowUpSummary,
   SecretaryQuestionSummary,
+  SecretarySkillReadResult,
+  SecretarySkillSummary,
   SecretaryToolFailureSummary,
   SecretaryUserDelivery,
   SecretaryUserDeliveryListener,
@@ -214,9 +227,11 @@ const BACKGROUND_FORBIDDEN_TOOLS = new Set<string>([
   'follow_up_update',
   'follow_up_cancel',
   ...SECRETARY_MEMORY_TOOL_NAMES,
+  ...SECRETARY_SKILL_TOOL_NAMES,
 ]);
 
 const SECRETARY_MEMORY_TOOL_SET = new Set<string>(SECRETARY_MEMORY_TOOL_NAMES);
+const SECRETARY_SKILL_TOOL_SET = new Set<string>(SECRETARY_SKILL_TOOL_NAMES);
 
 interface ActiveBackgroundTurn {
   readonly executionId?: string;
@@ -276,6 +291,50 @@ function validateWorkerProfiles(raw: unknown): WorkerProfileRegistry {
   return Object.freeze(validated);
 }
 
+function collectConfiguredSecrets(params: {
+  readonly magpie: MagpieConfig;
+  readonly workerMagpie?: MagpieConfig;
+  readonly workerProfiles: WorkerProfileRegistry;
+  readonly projectId: string;
+  readonly workspace: string;
+}): string[] {
+  const secrets = new Set<string>();
+  const addSecret = (val: string | undefined) => {
+    if (typeof val === 'string' && val.length >= 5) {
+      secrets.add(val);
+    }
+  };
+  addSecret(params.magpie.apiKey);
+  addSecret(params.workerMagpie?.apiKey);
+  for (const profile of Object.values(params.workerProfiles)) {
+    try {
+      const caps = profile.buildSessionCapabilities({
+        projectId: params.projectId,
+        workspace: params.workspace,
+        sessionId: 'secret-inspect',
+        mode: 'open',
+      });
+      if (caps.credentials) {
+        for (const val of caps.credentials.getSecretValues()) {
+          addSecret(val);
+        }
+      }
+      if (caps.redaction?.secretValues) {
+        const vals =
+          typeof caps.redaction.secretValues === 'function'
+            ? caps.redaction.secretValues()
+            : caps.redaction.secretValues;
+        for (const val of vals) {
+          addSecret(val);
+        }
+      }
+    } catch {
+      // Ignore profile inspection errors here; worker authorization enforces profile validity separately.
+    }
+  }
+  return [...secrets];
+}
+
 function validateBaseOptions(options: SecretaryAppOptionsBase): {
   readonly dataDir: string;
   readonly projectId: string;
@@ -286,6 +345,7 @@ function validateBaseOptions(options: SecretaryAppOptionsBase): {
   readonly questionConfig: ResolvedQuestionRoutingConfig;
   readonly followUpsConfig: ResolvedFollowUpConfig;
   readonly memoryConfig: ResolvedMemoryConfig;
+  readonly skillsConfig: ResolvedSkillsConfig;
 } {
   if (!isPlainObject(options)) {
     throw new SecretaryError('INVALID_CONFIG', 'Secretary app options object is required.');
@@ -320,6 +380,14 @@ function validateBaseOptions(options: SecretaryAppOptionsBase): {
   const questionConfig = resolveQuestionRoutingConfig(options.questionRouting);
   const followUpsConfig = resolveFollowUpConfig(options.followUps);
   const memoryConfig = resolveMemoryConfig(options.memory);
+  const secrets = collectConfiguredSecrets({
+    magpie: options.magpie,
+    ...(options.workerMagpie !== undefined ? { workerMagpie: options.workerMagpie } : {}),
+    workerProfiles,
+    projectId,
+    workspace,
+  });
+  const skillsConfig = resolveSkillsConfig(options.skills, secrets);
   return {
     dataDir,
     projectId,
@@ -329,6 +397,7 @@ function validateBaseOptions(options: SecretaryAppOptionsBase): {
     questionConfig,
     followUpsConfig,
     memoryConfig,
+    skillsConfig,
     ...(defaultWorkerProfileRef !== undefined ? { defaultWorkerProfileRef } : {}),
   };
 }
@@ -409,6 +478,7 @@ class SecretaryAppImpl implements SecretaryApp {
   readonly #memoryConfig: ResolvedMemoryConfig;
   readonly #memoryStore: MemoryStore;
   readonly #memoryHandle: SecretaryMemoryHandle;
+  readonly #skillsConfig: ResolvedSkillsConfig;
   readonly #pendingMemoryApprovals = new Set<AbortController>();
 
   #mainSession: RuntimeSession;
@@ -465,6 +535,7 @@ class SecretaryAppImpl implements SecretaryApp {
     readonly followUpsConfig: ResolvedFollowUpConfig;
     readonly memoryConfig: ResolvedMemoryConfig;
     readonly memoryStore: MemoryStore;
+    readonly skillsConfig: ResolvedSkillsConfig;
     readonly subscribeFirst: (handler: (event: RuntimeEvent) => void) => () => void;
   }) {
     this.#dataDir = params.dataDir;
@@ -493,6 +564,7 @@ class SecretaryAppImpl implements SecretaryApp {
     this.#memoryConfig = params.memoryConfig;
     this.#memoryStore = params.memoryStore;
     this.#memoryHandle = params.memoryStore.createHostHandle();
+    this.#skillsConfig = params.skillsConfig;
     this.#unsubscribe = params.subscribeFirst((event) => this.#onRuntimeEvent(event));
   }
 
@@ -679,6 +751,11 @@ class SecretaryAppImpl implements SecretaryApp {
 
   get memory(): SecretaryMemoryHandle {
     return this.#memoryHandle;
+  }
+
+  listSkills(): readonly SecretarySkillSummary[] {
+    this.#assertOpen();
+    return this.#skillsConfig.summaries;
   }
 
   #assertOpen(): void {
@@ -5046,41 +5123,15 @@ class SecretaryAppImpl implements SecretaryApp {
   }
 
   #getMemorySecretValues(): string[] {
-    const secrets = new Set<string>();
-    const addSecret = (val: string | undefined) => {
-      if (typeof val === 'string' && val.length >= 5) {
-        secrets.add(val);
-      }
-    };
-    addSecret(this.#options.magpie.apiKey);
-    addSecret(this.#options.workerMagpie?.apiKey);
-    for (const profile of Object.values(this.#workerProfiles)) {
-      try {
-        const caps = profile.buildSessionCapabilities({
-          projectId: this.#projectId,
-          workspace: this.#workspace,
-          sessionId: 'memory-secret-inspect',
-          mode: 'open',
-        });
-        if (caps.credentials) {
-          for (const val of caps.credentials.getSecretValues()) {
-            addSecret(val);
-          }
-        }
-        if (caps.redaction?.secretValues) {
-          const vals =
-            typeof caps.redaction.secretValues === 'function'
-              ? caps.redaction.secretValues()
-              : caps.redaction.secretValues;
-          for (const val of vals) {
-            addSecret(val);
-          }
-        }
-      } catch {
-        // Ignore profile inspection errors here; worker authorization enforces profile validity separately.
-      }
-    }
-    return [...secrets];
+    return collectConfiguredSecrets({
+      magpie: this.#options.magpie,
+      ...(this.#options.workerMagpie !== undefined
+        ? { workerMagpie: this.#options.workerMagpie }
+        : {}),
+      workerProfiles: this.#workerProfiles,
+      projectId: this.#projectId,
+      workspace: this.#workspace,
+    });
   }
 
   #assertNoConfiguredSecrets(fields: readonly (string | undefined)[]): void {
@@ -5593,6 +5644,51 @@ class SecretaryAppImpl implements SecretaryApp {
     };
   }
 
+  #isForegroundSkillsActiveForOrigin(origin: RuntimeRunOrigin | undefined): boolean {
+    return origin === 'user' && this.#skillsConfig.active;
+  }
+
+  createSkillToolCoordinator(): SkillToolCoordinator {
+    return {
+      readSkill: async (params: SkillReadToolParams): Promise<SecretarySkillReadResult> => {
+        this.#assertOpen();
+        if (
+          this.#activeMainOrigin === 'host_background' ||
+          params.activeRun?.origin === 'host_background'
+        ) {
+          throw new SecretaryError(
+            'BACKGROUND_FORBIDDEN',
+            'Background processing turns cannot access skill_read.'
+          );
+        }
+        if (!this.#skillsConfig.active) {
+          throw new SecretaryError('SKILL_DISABLED', 'Foreground skills are not enabled.');
+        }
+        const turn = this.#activeMainTurn;
+        if (
+          params.activeRun?.origin !== 'user' ||
+          this.#activeMainOrigin !== 'user' ||
+          !turn ||
+          params.activeRun.deliveryId !== turn.deliveryId ||
+          params.activeRun.runId !== turn.runId
+        ) {
+          throw new SecretaryError(
+            'SKILL_AUTHORITY_FORBIDDEN',
+            'skill_read requires an active trusted foreground user turn.'
+          );
+        }
+        const record = this.#skillsConfig.byName.get(params.name);
+        if (!record) {
+          throw new SecretaryError('SKILL_NOT_FOUND', `Skill "${params.name}" is not registered.`);
+        }
+        return readSkillSegment(record, {
+          ...(params.offset !== undefined ? { offset: params.offset } : {}),
+          ...(params.limit !== undefined ? { limit: params.limit } : {}),
+        });
+      },
+    };
+  }
+
   resolveMainTurnToolVisibility(
     ctx: RuntimeTransientContextResolveContext
   ): { readonly hiddenTools?: readonly string[] } | undefined {
@@ -5606,6 +5702,9 @@ class SecretaryAppImpl implements SecretaryApp {
     }
     if (!this.#isForegroundMemoryActiveForOrigin(ctx.origin)) {
       hiddenTools.push(...SECRETARY_MEMORY_TOOL_NAMES);
+    }
+    if (!this.#isForegroundSkillsActiveForOrigin(ctx.origin)) {
+      hiddenTools.push(...SECRETARY_SKILL_TOOL_NAMES);
     }
     return hiddenTools.length > 0 ? { hiddenTools } : undefined;
   }
@@ -5629,6 +5728,14 @@ class SecretaryAppImpl implements SecretaryApp {
       }
       if (!this.#memoryStore.isAvailable()) {
         return { allowed: false, code: 'MEMORY_UNAVAILABLE' };
+      }
+    }
+    if (SECRETARY_SKILL_TOOL_SET.has(ctx.toolName)) {
+      if (this.#activeMainOrigin !== 'user' || !this.#activeMainTurn) {
+        return { allowed: false, code: 'SKILL_AUTHORITY_FORBIDDEN' };
+      }
+      if (!this.#skillsConfig.active) {
+        return { allowed: false, code: 'SKILL_DISABLED' };
       }
     }
     return { allowed: true };
@@ -5778,6 +5885,10 @@ class SecretaryAppImpl implements SecretaryApp {
       } catch {
         // Isolate memory build/store faults: omit memory context only without disturbing M4 or foreground turns.
       }
+    }
+
+    if (this.#isForegroundSkillsActiveForOrigin(ctx.origin)) {
+      items.push(buildBoundedSkillsCatalogContext(this.#skillsConfig));
     }
 
     return items;
@@ -6444,10 +6555,22 @@ async function initializeSecretarySessionAndApp(params: {
     writeMemory: (p, signal) => getMemoryCoordinator().writeMemory(p, signal),
   };
 
+  const getSkillCoordinator = (): SkillToolCoordinator => {
+    if (!appRef) {
+      throw new SecretaryError('SECRETARY_CLOSED', 'Secretary not initialized.');
+    }
+    return appRef.createSkillToolCoordinator();
+  };
+
+  const skillCoordinatorProxy: SkillToolCoordinator = {
+    readSkill: (p) => getSkillCoordinator().readSkill(p),
+  };
+
   const enableForegroundMemory =
     base.memoryConfig.enabled &&
     base.memoryConfig.foregroundModel?.enabled === true &&
     memoryStore.isAvailable();
+  const enableForegroundSkills = base.skillsConfig.active;
 
   const secretaryTools = createSecretaryTools(coordinatorProxy);
   const followUpTools = base.followUpsConfig.enabled
@@ -6465,6 +6588,9 @@ async function initializeSecretarySessionAndApp(params: {
   }
   if (enableForegroundMemory) {
     allowedMainTools.push(...SECRETARY_MEMORY_TOOL_NAMES);
+  }
+  if (enableForegroundSkills) {
+    allowedMainTools.push(...SECRETARY_SKILL_TOOL_NAMES);
   }
 
   const buildMainTools = (toolContext: RuntimeToolContext): readonly HostToolInput[] => {
@@ -6501,6 +6627,17 @@ async function initializeSecretarySessionAndApp(params: {
         ...createSecretaryMemoryTools({
           toolContext,
           coordinator: memoryCoordinatorProxy,
+        })
+      );
+    }
+    if (enableForegroundSkills) {
+      tools.push(
+        ...createSecretarySkillTools({
+          toolContext,
+          coordinator: skillCoordinatorProxy,
+          ...(options.magpie.contextWindow !== undefined
+            ? { contextWindow: options.magpie.contextWindow }
+            : {}),
         })
       );
     }
@@ -6569,6 +6706,7 @@ async function initializeSecretarySessionAndApp(params: {
     followUpsConfig: base.followUpsConfig,
     memoryConfig: base.memoryConfig,
     memoryStore,
+    skillsConfig: base.skillsConfig,
     ...(base.defaultWorkerProfileRef !== undefined
       ? { defaultWorkerProfileRef: base.defaultWorkerProfileRef }
       : {}),

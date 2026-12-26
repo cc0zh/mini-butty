@@ -61,10 +61,16 @@ export type SecretaryM45ToolName =
 
 export type SecretaryMemoryToolName = 'memory_search' | 'memory_read' | 'memory_write';
 
+export type SecretarySkillToolName = 'skill_read';
+
 export type ReviewerInternalToolName = 'submit_review_verdict';
 
 export type SecretaryAllToolName =
-  SecretaryToolName | SecretaryM44ToolName | SecretaryM45ToolName | SecretaryMemoryToolName;
+  | SecretaryToolName
+  | SecretaryM44ToolName
+  | SecretaryM45ToolName
+  | SecretaryMemoryToolName
+  | SecretarySkillToolName;
 
 export type SecretaryStageSettlementStatus =
   'pending' | 'settled' | 'cancelled_pre_exec' | 'interrupted' | 'unsettled_unknown';
@@ -551,6 +557,48 @@ export interface SecretaryFollowUpConfig {
   readonly maxActiveFollowUps?: number;
 }
 
+export interface SecretarySkillDefinition {
+  readonly name: string;
+  readonly description: string;
+  readonly content: string;
+}
+
+export interface SecretarySkillCatalogBudget {
+  readonly maxItems?: number;
+  readonly maxChars?: number;
+}
+
+export interface SecretarySkillsConfig {
+  readonly enabled?: boolean;
+  readonly items?: readonly SecretarySkillDefinition[];
+  readonly catalogBudget?: SecretarySkillCatalogBudget;
+}
+
+export interface SecretarySkillSummary {
+  readonly name: string;
+  readonly description: string;
+  readonly contentCodePoints: number;
+  readonly contentBytes: number;
+}
+
+export interface SecretarySkillReadSegment {
+  readonly offset: number;
+  readonly limit: number;
+  readonly totalCodePoints: number;
+  readonly returnedCodePoints: number;
+  readonly hasMore: boolean;
+  readonly nextOffset?: number;
+}
+
+export interface SecretarySkillReadResult {
+  readonly name: string;
+  readonly description: string;
+  readonly content: string;
+  readonly contentCodePoints: number;
+  readonly contentBytes: number;
+  readonly segment: SecretarySkillReadSegment;
+}
+
 export interface SecretaryUserDelivery extends PersistedUserDeliveryRecord {
   readonly staleSourceSessionIds: readonly string[];
   readonly hasStaleSources: boolean;
@@ -581,6 +629,8 @@ export interface SecretaryAppOptionsBase {
   readonly followUps?: boolean | SecretaryFollowUpConfig;
   /** Optional opt-in for M5.1 host-managed personal long-term memory (`<dataDir>/memory.json`). */
   readonly memory?: boolean | SecretaryMemoryConfig;
+  /** Optional explicit opt-in providing trusted read-only Markdown skills for foreground Secretary turns. */
+  readonly skills?: false | readonly SecretarySkillDefinition[] | SecretarySkillsConfig;
   /** Optional initial live host listener for user-visible proactive deliveries. */
   readonly onUserDelivery?: SecretaryUserDeliveryListener;
 }
@@ -898,6 +948,7 @@ export interface SecretaryApp {
   readonly isClosed: boolean;
   readonly memory: SecretaryMemoryHandle;
 
+  listSkills(): readonly SecretarySkillSummary[];
   send(input: string, options?: RuntimeSendOptions): Promise<RuntimeSendResult>;
   deliver(input: string, options?: RuntimeSendOptions): Promise<RuntimeDeliveryReceipt>;
   getMainSessionSummary(): Promise<PersistedSessionSummary>;

@@ -41,7 +41,11 @@ export type SecretaryErrorCode =
   | 'MEMORY_INVALID_INPUT'
   | 'MEMORY_NOT_FOUND'
   | 'MEMORY_CONFLICT'
-  | 'MEMORY_AUTHORITY_FORBIDDEN';
+  | 'MEMORY_AUTHORITY_FORBIDDEN'
+  | 'SKILL_DISABLED'
+  | 'SKILL_INVALID_INPUT'
+  | 'SKILL_NOT_FOUND'
+  | 'SKILL_AUTHORITY_FORBIDDEN';
 
 export class SecretaryError extends Error {
   readonly code: SecretaryErrorCode;

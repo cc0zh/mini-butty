@@ -7,6 +7,7 @@ import type {
   SecretaryM44ToolName,
   SecretaryM45ToolName,
   SecretaryMemoryToolName,
+  SecretarySkillToolName,
   SecretaryToolName,
   SharedAskUserToolName,
   WorkerCapabilityProfile,
@@ -51,6 +52,10 @@ export const SECRETARY_MEMORY_TOOL_NAMES: readonly SecretaryMemoryToolName[] = [
   'memory_write',
 ] as const;
 
+export const SECRETARY_SKILL_TOOL_NAMES: readonly SecretarySkillToolName[] = [
+  'skill_read',
+] as const;
+
 export const REVIEWER_INTERNAL_TOOL_NAMES: readonly ReviewerInternalToolName[] = [
   'submit_review_verdict',
 ] as const;
@@ -60,6 +65,7 @@ export const SECRETARY_ALL_TOOL_NAMES: readonly SecretaryAllToolName[] = [
   ...SECRETARY_M44_TOOL_NAMES,
   ...SECRETARY_M45_TOOL_NAMES,
   ...SECRETARY_MEMORY_TOOL_NAMES,
+  ...SECRETARY_SKILL_TOOL_NAMES,
 ] as const;
 
 const SECRETARY_TOOL_NAME_SET: ReadonlySet<string> = new Set(SECRETARY_TOOL_NAMES);
