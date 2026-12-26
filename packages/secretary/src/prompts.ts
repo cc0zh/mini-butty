@@ -120,6 +120,7 @@ export function buildSecretaryHostPrompt(options?: {
   readonly enableQuestionRouting?: boolean;
   readonly enableFollowUps?: boolean;
   readonly enableForegroundMemory?: boolean;
+  readonly extraPromptRules?: readonly string[];
 }): {
   readonly prompt: HostPromptConfig;
   readonly appendSystemPrompt?: readonly string[];
@@ -133,6 +134,13 @@ export function buildSecretaryHostPrompt(options?: {
   }
   if (options?.enableForegroundMemory) {
     parts.push(SECRETARY_M53_MEMORY_PROMPT_RULES);
+  }
+  if (options?.extraPromptRules) {
+    for (const rule of options.extraPromptRules) {
+      if (rule.trim().length > 0 && !parts.includes(rule)) {
+        parts.push(rule);
+      }
+    }
   }
   const baseline = parts.join('\n');
   const customBaseline =
