@@ -35,7 +35,13 @@ export type SecretaryErrorCode =
   | 'FOLLOW_UP_CONFLICT'
   | 'FOLLOW_UP_CANCELLED'
   | 'FOLLOW_UP_CYCLE'
-  | 'REVIEW_CONFLICT';
+  | 'REVIEW_CONFLICT'
+  | 'MEMORY_DISABLED'
+  | 'MEMORY_UNAVAILABLE'
+  | 'MEMORY_INVALID_INPUT'
+  | 'MEMORY_NOT_FOUND'
+  | 'MEMORY_CONFLICT'
+  | 'MEMORY_AUTHORITY_FORBIDDEN';
 
 export class SecretaryError extends Error {
   readonly code: SecretaryErrorCode;

@@ -34,6 +34,7 @@ import type {
   SessionGoal,
   SessionQueueConfig,
 } from '@mini-butty/runtime';
+import type { SecretaryMemoryConfig, SecretaryMemoryHandle } from './memory/types.js';
 
 export type SecretaryToolName =
   | 'delegate_work'
@@ -575,6 +576,8 @@ export interface SecretaryAppOptionsBase {
   readonly questionRouting?: boolean | SecretaryQuestionRoutingConfig;
   /** Optional opt-in for M4.5 authorized follow-ups, convergence, and bounded independent review. */
   readonly followUps?: boolean | SecretaryFollowUpConfig;
+  /** Optional opt-in for M5.1 host-managed personal long-term memory (`<dataDir>/memory.json`). */
+  readonly memory?: boolean | SecretaryMemoryConfig;
   /** Optional initial live host listener for user-visible proactive deliveries. */
   readonly onUserDelivery?: SecretaryUserDeliveryListener;
 }
@@ -890,6 +893,7 @@ export interface SecretaryApp {
   readonly projectId: string;
   readonly workspace: string;
   readonly isClosed: boolean;
+  readonly memory: SecretaryMemoryHandle;
 
   send(input: string, options?: RuntimeSendOptions): Promise<RuntimeSendResult>;
   deliver(input: string, options?: RuntimeSendOptions): Promise<RuntimeDeliveryReceipt>;

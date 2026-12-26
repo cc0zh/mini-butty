@@ -1,4 +1,4 @@
-# @mini-butty/secretary (Stage M4.5)
+# @mini-butty/secretary (Stage M4.5 + M5.1)
 
 `@mini-butty/secretary` sits above `@mini-butty/runtime` and `@mini-butty/engine` public entrypoints to provide a minimal, recoverable Secretary-to-Worker coordination layer without duplicating Runtime's agent loop, memory FIFO queue, context projection, or introducing an independent Work state machine or message bus.
 
@@ -114,4 +114,29 @@ M4.5 is **opt-in** via `followUps: true` (or `{ enabled, defaultMaxReworkRounds,
   - Rework forwards exact reviewer issues back to the producer; identical deliverable fingerprints trigger immediate `review_no_progress`, exceeding `maxReworkRounds` stops at `review_exhausted`, and missing verdicts or permission errors stop as `review_missing_verdict` / `review_permission_denied` / `review_blocked`. Rework counters persist across `ask_user` / `session_answer`, `pause_work` / `resume_work`, and restarts, and late verdicts for superseded candidates are rejected (`STALE_REFERENCE`).
 - **Crash Recovery & Scope**:
   - `openSecretaryApp()` reconciles `pendingDispatch` conservatively against Runtime `traces.json` (promoting already-accepted dispatches without replaying, reverting never-dispatched `ready` commitments for clean single dispatch, and failing closed on interrupted sessions) and processes pre-crash settled worker/reviewer runs idempotently without promising cross-file `exactly-once`.
-  - **Out of Scope**: M4.6 end-to-end acceptance, general DAG/Workflow engines, independent Work/Reviewer platforms, BTW, long-term Memory, scheduled timers/todos, UI/TUI, and real-LLM behavioral benchmarks.
+  - **Out of Scope**: M4.6 end-to-end acceptance, general DAG/Workflow engines, independent Work/Reviewer platforms, BTW, scheduled timers/todos, UI/TUI, and real-LLM behavioral benchmarks.
+
+## M5.1 Personal Long-Term Memory (Host-Only Opt-In)
+
+M5.1 introduces an opt-in, host-managed personal long-term memory store (`<dataDir>/memory.json`), independent of M4 transient work/goal/delivery state and without any Business Project or Worker participation.
+
+- **Enablement & Default-Off Compatibility**:
+  - Pass `memory: true` (or `{ enabled: true }`) to `createSecretaryApp` / `openSecretaryApp`. Default is `false`.
+  - When disabled (`memory` omitted or `false`), `memory.json` is never read, written, or created; Secretary prompts, tools, and M4 workflows are unchanged; `app.memory.status()` reports `{ enabled: false, available: false, unavailableReasonCode: 'MEMORY_DISABLED' }` while `query`, `read`, `create`, `update`, and `forget` reject with `MEMORY_DISABLED`.
+  - Opening an existing M4 `dataDir` without `memory.json` while `memory: true` initializes an empty memory state cleanly and writes `memory.json` on the first committed mutation.
+- **Host API (`app.memory`)**:
+  - `status()`: Reports enablement, availability, `storeFormatVersion` (`1`), `storeVersion`, and active/deprecated note counts.
+  - `query(options?)`: Stable deterministic browsing and pagination (`limit` 1..100, `offset`) with structured filters (`category`, `scopeKind`, `topic`, `status` defaulting to `'active'`, `source`). No full-text search, embeddings, or auto-assembly.
+  - `read(memoryId, options?)`: Exact lookup by `memoryId` returning `undefined` when missing. Supports version-pinned (`expectedRevision`) Unicode code-point segmentation (`offset`, `limit`) so astral-plane characters/surrogate pairs are never split and cross-revision reads fail with `MEMORY_CONFLICT`.
+  - `create(input, options?)`: Creates a new note with host-generated `memoryId`, `revision: 1`, `status: 'active'`, and timestamps. Forged identity/version/timestamp fields are rejected (`MEMORY_INVALID_INPUT`). Supports optional `expectedStoreVersion` for stale-create protection across concurrent writes and `forget`.
+  - `update(input, options?)`: Discriminated variants (`kind: 'edit' | 'deprecate' | 'reactivate'`) requiring `expectedRevision` and preserving unspecified fields. Partial forgetting is performed via `kind: 'edit'` updating `content`, `summary`, and optional metadata (`applicability: null`, `aliases: null`, `evidence: null`).
+  - `forget(input, options?)`: Hard-deletes the note (`title`, `summary`, `content`, `aliases`, `applicability`, `evidence`) from memory and `memory.json` (`expectedRevision` required). Forgotten notes cannot be resurrected via `update`, `reactivate`, or late requests (`MEMORY_NOT_FOUND`).
+  - All returned snapshots are deeply cloned and frozen (`Object.freeze`); caller input mutations after async call dispatch do not affect queued writes.
+- **Source & Authority Rules**:
+  - Notes distinguish `source: 'user_explicit'` vs `'observed'` and may carry bounded controlled `evidence` refs.
+  - Write authority (`'host_user' | 'observed'`) is bound by the caller boundary (`MemoryWriteOptions.authority`, defaulting to `'host_user'` on trusted `app.memory`) and is never inferred from `input.source`. Low-authority (`'observed'`) operations are rejected (`MEMORY_AUTHORITY_FORBIDDEN`) if they attempt to create/promote `user_explicit` or modify, downgrade, deprecate, reactivate, or forget a `user_explicit` note.
+- **Reliability, Fault Isolation & Non-Promises**:
+  - Writes serialize independently of `secretary.json` under the shared `secretary.lock` using `writeJsonAtomically`, publishing in-memory snapshots only after disk persistence succeeds (`WRITE_FAILED` leaves old state and disk intact).
+  - `app.close()` immediately rejects new `app.memory` requests (`SECRETARY_CLOSED`), drains already-accepted writes before releasing `secretary.lock`, and blocks subsequent writes on closed instances; failed app initialization rolls back cleanly.
+  - If `memory.json` is corrupt, unreadable, or has an unsupported `formatVersion`, `openSecretaryApp` leaves the file untouched, marks memory unavailable (`MEMORY_UNAVAILABLE` on operations, inspectable via `status()`), and never blocks M4 workflows.
+  - **Out of Scope in M5.1**: Model memory tools, prompt auto-assembly, full-text/vector search, proactive extraction, Worker/Reviewer memory, UI, and erasing historical Pi transcripts.

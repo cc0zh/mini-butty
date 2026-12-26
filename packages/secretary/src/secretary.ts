@@ -52,6 +52,8 @@ import {
   type TurnObservedFollowUpSnapshot,
   toTurnObservedFollowUpSnapshot,
 } from './followUps.js';
+import { MemoryStore, type ResolvedMemoryConfig, resolveMemoryConfig } from './memory/store.js';
+import type { SecretaryMemoryHandle } from './memory/types.js';
 import {
   buildSecretaryHostPrompt,
   buildWorkerRuntimeHostOptions,
@@ -250,6 +252,7 @@ function validateBaseOptions(options: SecretaryAppOptionsBase): {
   readonly proactiveConfig: ResolvedProactiveFeedbackConfig;
   readonly questionConfig: ResolvedQuestionRoutingConfig;
   readonly followUpsConfig: ResolvedFollowUpConfig;
+  readonly memoryConfig: ResolvedMemoryConfig;
 } {
   if (!isPlainObject(options)) {
     throw new SecretaryError('INVALID_CONFIG', 'Secretary app options object is required.');
@@ -283,6 +286,7 @@ function validateBaseOptions(options: SecretaryAppOptionsBase): {
   const proactiveConfig = resolveProactiveFeedbackConfig(options.proactiveFeedback);
   const questionConfig = resolveQuestionRoutingConfig(options.questionRouting);
   const followUpsConfig = resolveFollowUpConfig(options.followUps);
+  const memoryConfig = resolveMemoryConfig(options.memory);
   return {
     dataDir,
     projectId,
@@ -291,6 +295,7 @@ function validateBaseOptions(options: SecretaryAppOptionsBase): {
     proactiveConfig,
     questionConfig,
     followUpsConfig,
+    memoryConfig,
     ...(defaultWorkerProfileRef !== undefined ? { defaultWorkerProfileRef } : {}),
   };
 }
@@ -325,6 +330,8 @@ class SecretaryAppImpl implements SecretaryApp {
   readonly #questionConfig: ResolvedQuestionRoutingConfig;
   readonly #followUpsConfig: ResolvedFollowUpConfig;
   readonly #followUpManager: FollowUpManager;
+  readonly #memoryStore: MemoryStore;
+  readonly #memoryHandle: SecretaryMemoryHandle;
 
   #mainSession: RuntimeSession;
   readonly #openWorkers = new Map<string, RuntimeSession>();
@@ -378,6 +385,7 @@ class SecretaryAppImpl implements SecretaryApp {
     readonly proactiveConfig: ResolvedProactiveFeedbackConfig;
     readonly questionConfig: ResolvedQuestionRoutingConfig;
     readonly followUpsConfig: ResolvedFollowUpConfig;
+    readonly memoryStore: MemoryStore;
     readonly subscribeFirst: (handler: (event: RuntimeEvent) => void) => () => void;
   }) {
     this.#dataDir = params.dataDir;
@@ -403,6 +411,8 @@ class SecretaryAppImpl implements SecretaryApp {
       this.#createFollowUpHostAdapter(),
       this.#followUpsConfig
     );
+    this.#memoryStore = params.memoryStore;
+    this.#memoryHandle = params.memoryStore.createHostHandle();
     this.#unsubscribe = params.subscribeFirst((event) => this.#onRuntimeEvent(event));
   }
 
@@ -567,6 +577,10 @@ class SecretaryAppImpl implements SecretaryApp {
 
   get isClosed(): boolean {
     return this.#closed;
+  }
+
+  get memory(): SecretaryMemoryHandle {
+    return this.#memoryHandle;
   }
 
   #assertOpen(): void {
@@ -5536,6 +5550,7 @@ class SecretaryAppImpl implements SecretaryApp {
       return this.#closePromise;
     }
     this.#closed = true;
+    this.#memoryStore.beginClose();
     if (this.#wakeupTimer !== undefined) {
       clearImmediate(this.#wakeupTimer);
       this.#wakeupTimer = undefined;
@@ -5548,6 +5563,7 @@ class SecretaryAppImpl implements SecretaryApp {
         if (this.#pendingResultPromises.size > 0) {
           await Promise.allSettled([...this.#pendingResultPromises]);
         }
+        await this.#memoryStore.close();
         await this.#store.flush();
         this.#store.close();
         this.#unsubscribe();
@@ -5577,10 +5593,20 @@ async function initializeSecretarySessionAndApp(params: {
   readonly lock: SecretaryLockHandle;
   readonly store: SerializedSecretaryStore;
   readonly runtime: SessionRuntime;
+  readonly memoryStore: MemoryStore;
   readonly beforeOpenSession?: () => Promise<void>;
 }): Promise<SecretaryApp> {
-  const { mode, secretarySessionId, base, options, lock, store, runtime, beforeOpenSession } =
-    params;
+  const {
+    mode,
+    secretarySessionId,
+    base,
+    options,
+    lock,
+    store,
+    runtime,
+    memoryStore,
+    beforeOpenSession,
+  } = params;
 
   // Subscribe BEFORE startup reconciliation / pull.
   let appRef: SecretaryAppImpl | undefined;
@@ -5760,6 +5786,7 @@ async function initializeSecretarySessionAndApp(params: {
     proactiveConfig: base.proactiveConfig,
     questionConfig: base.questionConfig,
     followUpsConfig: base.followUpsConfig,
+    memoryStore,
     ...(base.defaultWorkerProfileRef !== undefined
       ? { defaultWorkerProfileRef: base.defaultWorkerProfileRef }
       : {}),
@@ -5788,6 +5815,7 @@ export async function createSecretaryApp(
   const lock = acquireSecretaryLock(base.dataDir);
   let store: SerializedSecretaryStore | undefined;
   let runtime: SessionRuntime | undefined;
+  let memoryStore: MemoryStore | undefined;
 
   try {
     store = SerializedSecretaryStore.createNew(base.dataDir, {
@@ -5798,6 +5826,7 @@ export async function createSecretaryApp(
     runtime = await createSessionRuntime({
       dataDir: join(base.dataDir, SECRETARY_RUNTIME_SUBDIR),
     });
+    memoryStore = MemoryStore.openOrCreate(base.dataDir, base.memoryConfig);
 
     return await initializeSecretarySessionAndApp({
       mode: 'create',
@@ -5807,8 +5836,12 @@ export async function createSecretaryApp(
       lock,
       store,
       runtime,
+      memoryStore,
     });
   } catch (error) {
+    if (memoryStore) {
+      await memoryStore.close().catch(() => undefined);
+    }
     if (runtime && !runtime.isClosed) {
       await runtime.close().catch(() => undefined);
     }
@@ -5823,6 +5856,7 @@ export async function openSecretaryApp(options: OpenSecretaryAppOptions): Promis
   const lock = acquireSecretaryLock(base.dataDir);
   let store: SerializedSecretaryStore | undefined;
   let runtime: SessionRuntime | undefined;
+  let memoryStore: MemoryStore | undefined;
 
   try {
     store = SerializedSecretaryStore.openExisting(base.dataDir);
@@ -5843,6 +5877,7 @@ export async function openSecretaryApp(options: OpenSecretaryAppOptions): Promis
     runtime = await createSessionRuntime({
       dataDir: join(base.dataDir, SECRETARY_RUNTIME_SUBDIR),
     });
+    memoryStore = MemoryStore.openOrCreate(base.dataDir, base.memoryConfig);
     const activeRuntime = runtime;
     const activeStore = store;
 
@@ -5854,6 +5889,7 @@ export async function openSecretaryApp(options: OpenSecretaryAppOptions): Promis
       lock,
       store: activeStore,
       runtime: activeRuntime,
+      memoryStore,
       beforeOpenSession: async () => {
         await reconcilePendingStagesOnOpen({
           runtime: activeRuntime,
@@ -5894,6 +5930,9 @@ export async function openSecretaryApp(options: OpenSecretaryAppOptions): Promis
       },
     });
   } catch (error) {
+    if (memoryStore) {
+      await memoryStore.close().catch(() => undefined);
+    }
     if (runtime && !runtime.isClosed) {
       await runtime.close().catch(() => undefined);
     }
