@@ -348,6 +348,49 @@ function collectWorkerKnownDeliveryIds(worker: PersistedManagedWorkerRecord): st
   return [...ids];
 }
 
+function hasUntrustedWorkerResultPayload(result: SecretaryWorkResultView): boolean {
+  return result.messages.length > 0 || result.goalResult !== undefined;
+}
+
+function hasUntrustedQuestionPayload(items: readonly SecretaryQuestionSummary[]): boolean {
+  return items.some(
+    (q) =>
+      q.askerRole === 'worker' &&
+      (q.question.trim().length > 0 ||
+        (q.context !== undefined && q.context.trim().length > 0) ||
+        (q.options !== undefined && q.options.length > 0))
+  );
+}
+
+function hasUntrustedFollowUpPayload(items: readonly SecretaryFollowUpSummary[]): boolean {
+  return items.some((fu) => {
+    if (fu.reviewState?.pendingVerdict !== undefined) {
+      return true;
+    }
+    if (
+      fu.reviewState?.attempts.some(
+        (a) =>
+          a.verdict !== undefined &&
+          ((a.summary?.trim().length ?? 0) > 0 || (a.issues?.length ?? 0) > 0)
+      )
+    ) {
+      return true;
+    }
+    if (
+      (fu.blockedReasonCode === 'review_blocked' || fu.blockedReasonCode === 'review_exhausted') &&
+      (fu.blockedReason?.trim().length ?? 0) > 0
+    ) {
+      return true;
+    }
+    return fu.dependencyStatuses.some(
+      (dep) =>
+        dep.kind === 'follow_up' &&
+        (dep.reasonCode === 'review_blocked' || dep.reasonCode === 'review_exhausted') &&
+        dep.reason.trim().length > 0
+    );
+  });
+}
+
 class SecretaryAppImpl implements SecretaryApp {
   readonly #dataDir: string;
   readonly #projectId: string;
@@ -593,7 +636,25 @@ class SecretaryAppImpl implements SecretaryApp {
   }
 
   createFollowUpCoordinator(): FollowUpToolCoordinator {
-    return this.#followUpManager.createToolCoordinator();
+    const base = this.#followUpManager.createToolCoordinator();
+    return {
+      createFollowUp: async (params) => {
+        const res = await base.createFollowUp(params);
+        this.#markUntrustedExternalContentIfForeground(hasUntrustedFollowUpPayload([res]));
+        return res;
+      },
+      updateFollowUp: async (params) => {
+        const res = await base.updateFollowUp(params);
+        this.#markUntrustedExternalContentIfForeground(hasUntrustedFollowUpPayload([res]));
+        return res;
+      },
+      cancelFollowUp: (options) => base.cancelFollowUp(options),
+      listFollowUps: async (options) => {
+        const res = await base.listFollowUps(options);
+        this.#markUntrustedExternalContentIfForeground(hasUntrustedFollowUpPayload(res.items));
+        return res;
+      },
+    };
   }
 
   get dataDir(): string {
@@ -3413,13 +3474,7 @@ class SecretaryAppImpl implements SecretaryApp {
         const worker = await this.#requireOwnedWorker(sessionId);
         this.#recordObservedWorkers([worker]);
         const result = await this.#resolveWorkResult(worker, options);
-        if (
-          this.#activeMainTurn &&
-          this.#activeMainOrigin === 'user' &&
-          (result.messages.length > 0 || result.goalResult !== undefined)
-        ) {
-          this.#activeMainTurn.sawUntrustedWorkerContent = true;
-        }
+        this.#markUntrustedExternalContentIfForeground(hasUntrustedWorkerResultPayload(result));
         return result;
       },
 
@@ -4455,6 +4510,7 @@ class SecretaryAppImpl implements SecretaryApp {
           })
           .filter((w): w is PersistedManagedWorkerRecord => w !== undefined);
         this.#recordObservedWorkers(workersToRecord);
+        this.#markUntrustedExternalContentIfForeground(hasUntrustedQuestionPayload(items));
         return {
           total: filtered.length,
           items,
@@ -4945,6 +5001,12 @@ class SecretaryAppImpl implements SecretaryApp {
         answeredAt: now,
       });
     });
+  }
+
+  #markUntrustedExternalContentIfForeground(hasUntrustedPayload: boolean): void {
+    if (hasUntrustedPayload && this.#activeMainTurn && this.#activeMainOrigin === 'user') {
+      this.#activeMainTurn.sawUntrustedWorkerContent = true;
+    }
   }
 
   #isForegroundMemoryActiveForOrigin(origin: RuntimeRunOrigin | undefined): boolean {
