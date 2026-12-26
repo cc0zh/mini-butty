@@ -179,7 +179,7 @@ pnpm verify:live
 
 ## 范围与已知限制
 
-- 当前覆盖阶段 1.0 执行内核、阶段 2.x Execution Host 与阶段 3.x `@mini-butty/runtime`（含持久化会话、受控文件/计算/联网工具、审批与 M3.4 轻量 Trace）；**不包含** Gateway、秘书业务、持久消息队列、自动工具重放、SQLite/数据库、UI/TUI 或多 Agent 编排。
+- 当前覆盖阶段 1.0 执行内核、阶段 2.x Execution Host、阶段 3.x `@mini-butty/runtime`（含持久化会话、受控文件/计算/联网工具、审批与 M3.4 轻量 Trace）以及阶段 M4.1/M4.2/M4.3（精确执行停止、原子组合撤回、`@mini-butty/secretary` 多任务定位、动态要求、暂停/恢复/取消与压缩/重开恢复，详见 [packages/secretary/README.md](packages/secretary/README.md)）；**不包含** Gateway、主动反馈/Follow-up 编排（M4.4/M4.5）、持久消息队列、自动工具重放、SQLite/数据库、UI/TUI 或多 Agent 编排。
 - 默认禁用全部 Pi 内置裸工具（无 shell、无读/写盘能力）；仅暴露调用方显式传入的 `customTools`。
 - 同一 `EngineSession` 实例不支持并行重入 `prompt()`（会显式报错），多请求并发应使用独立 `EngineSession` 实例。
 - 每次 `createEngineSession` 创建独立 `ModelRuntime` 与 `InMemoryCredentialStore` 以保证完全隔离；若未来需高并发低开销复用，可在后续阶段引入只读 `ModelRuntime` 共享策略。

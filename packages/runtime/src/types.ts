@@ -657,6 +657,35 @@ export interface RuntimeStopExecutionResult {
   readonly stage?: RuntimeRunStage;
 }
 
+export interface RuntimeStopExecutionAndWithdrawOptions {
+  /** Optional exact active executionId to stop (same guard semantics as `stopExecution`). */
+  readonly expectedExecutionId?: string;
+  /** Optional specific queued deliveryIds to withdraw atomically alongside the stop check. */
+  readonly withdrawDeliveryIds?: readonly string[];
+  /**
+   * When true, if any delivery in `withdrawDeliveryIds` has just transitioned from queued to
+   * active (e.g. in `pre_host` before `run_started`), atomically stop that active execution too.
+   * Unrelated active deliveries are never stopped.
+   */
+  readonly stopMatchingActiveDeliveries?: boolean;
+  /**
+   * Optional Goal ID: if the currently active execution is an `internal_continuation` for this
+   * exact Goal ID, stop it atomically without affecting unrelated user deliveries.
+   */
+  readonly stopActiveInternalContinuationForGoalId?: string;
+  /**
+   * When true, synchronously cancels any armed pending Goal auto-continuation timer on this
+   * session so it cannot start after pause/cancel/revision.
+   */
+  readonly cancelPendingAutoContinuation?: boolean;
+}
+
+export interface RuntimeStopExecutionAndWithdrawResult {
+  readonly withdrawnResults: readonly RuntimeWithdrawResult[];
+  readonly cancelledPendingAutoContinuation: boolean;
+  readonly stopResult?: RuntimeStopExecutionResult;
+}
+
 export type InterruptionResolutionStrategy =
   'acknowledge' | 'close-unpaired-tool-calls' | 'discard-unsettled-turn';
 
@@ -711,6 +740,9 @@ export interface RuntimeSession {
   compact(options?: EngineCompactOptions): Promise<EngineCompactResult>;
   abort(): Promise<RuntimeAbortResult>;
   stopExecution(expectedExecutionId: string): Promise<RuntimeStopExecutionResult>;
+  stopExecutionAndWithdraw(
+    options: RuntimeStopExecutionAndWithdrawOptions
+  ): Promise<RuntimeStopExecutionAndWithdrawResult>;
 
   getPendingApprovals(): readonly RuntimePendingApproval[];
   resolveApproval(options: ResolveToolApprovalOptions): Promise<RuntimeResolveApprovalResult>;

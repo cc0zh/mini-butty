@@ -101,6 +101,8 @@ export type {
   RuntimeSessionPhase,
   RuntimeSessionSummary,
   RuntimeStatusEventType,
+  RuntimeStopExecutionAndWithdrawOptions,
+  RuntimeStopExecutionAndWithdrawResult,
   RuntimeStopExecutionReason,
   RuntimeStopExecutionResult,
   RuntimeSubscribeOptions,

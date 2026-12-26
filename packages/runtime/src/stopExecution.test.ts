@@ -1071,4 +1071,283 @@ describe('[Runtime Contract] M4.1 RuntimeSession.stopExecution(expectedExecution
     expect(existsSync(indexPath)).toBe(true);
     expect(session.status).toBe('idle');
   });
+
+  for (const api of PROTOCOLS) {
+    it(`(${api}) stopExecutionAndWithdraw atomically withdraws targeted queued deliveries, stops matching active/pre_host or goal continuation, and preserves unrelated deliveries`, async () => {
+      const env = createIsolatedTestEnv(`mini-butty-m43-stopwithdraw-${api}-`);
+      cleanups.push(() => env.cleanup());
+
+      const e1Arrived = createDeferred<void>();
+      const e1Release = createDeferred<void>();
+      const seenPrompts: string[] = [];
+
+      const server = await startMockMagpieServer(async (ctx) => {
+        const txt = getLastWireUserText(ctx, api);
+        seenPrompts.push(txt);
+        if (txt === 'E1_HOLD') {
+          e1Arrived.resolve();
+          await e1Release.promise;
+        }
+        await sendWireText(ctx, api, [`ok:${txt}`]);
+      });
+      servers.push(server);
+
+      const rt = await createSessionRuntime({ dataDir: env.dataDir });
+      runtimes.push(rt);
+      const project = { projectId: 'proj-sw', workspace: '/virtual/proj-sw' };
+      const magpie = { baseUrl: server.baseUrl, api, modelId: 'mock-model', apiKey: 'mock-key-sw' };
+
+      const s = await rt.createSession({
+        sessionId: 'sess-sw',
+        project,
+        magpie,
+        goalDeclarationTools: true,
+        goalAutoContinuation: { enabled: true },
+      });
+
+      // Invalid inputs fail loudly
+      await expect(s.stopExecutionAndWithdraw(null as never)).rejects.toMatchObject({
+        code: 'INVALID_CONFIG',
+      });
+      await expect(
+        s.stopExecutionAndWithdraw({ expectedExecutionId: '   ' })
+      ).rejects.toMatchObject({ code: 'INVALID_CONFIG' });
+      await expect(s.stopExecutionAndWithdraw({ withdrawDeliveryIds: [''] })).rejects.toMatchObject(
+        { code: 'INVALID_CONFIG' }
+      );
+
+      // 1. E1 active + [D_OLD_1, D_UNRELATED, D_OLD_2] queued
+      const r1 = await s.deliver('E1_HOLD', { deliveryId: 'd-e1' });
+      const e1ExecId = requireExecutionId(r1.executionId, 'r1');
+      await withTimeout(e1Arrived.promise, 5000, 'e1 arrived');
+
+      const rOld1 = await s.deliver('OLD_1', { deliveryId: 'd-old-1' });
+      const rUnrel = await s.deliver('UNRELATED', { deliveryId: 'd-unrel' });
+      const rOld2 = await s.deliver('OLD_2', { deliveryId: 'd-old-2' });
+
+      // Atomically withdraw d-old-1 and d-old-2 and stop E1 (while preserving d-unrel!)
+      const swRes = await s.stopExecutionAndWithdraw({
+        expectedExecutionId: e1ExecId,
+        withdrawDeliveryIds: ['d-old-1', 'd-old-2', 'd-old-1'],
+        stopMatchingActiveDeliveries: true,
+        cancelPendingAutoContinuation: true,
+      });
+
+      expect(swRes.stopResult).toMatchObject({
+        executionId: e1ExecId,
+        stopRequested: true,
+        reason: 'stop_requested',
+      });
+      expect(swRes.withdrawnResults).toHaveLength(2);
+      expect(swRes.withdrawnResults[0]).toMatchObject({
+        deliveryId: 'd-old-1',
+        withdrawn: true,
+        status: 'withdrawn',
+      });
+      expect(swRes.withdrawnResults[1]).toMatchObject({
+        deliveryId: 'd-old-2',
+        withdrawn: true,
+        status: 'withdrawn',
+      });
+      expect(s.getQueueSnapshot().map((q) => q.deliveryId)).toEqual(['d-unrel']);
+
+      e1Release.resolve();
+      const [res1, resOld1, resOld2, resUnrel] = await Promise.all([
+        r1.result,
+        rOld1.result,
+        rOld2.result,
+        rUnrel.result,
+      ]);
+      expect(res1.outcome).toBe('aborted');
+      expect(resOld1.executed).toBe(false);
+      expect(resOld2.executed).toBe(false);
+      expect(resUnrel.executed).toBe(true);
+      expect(resUnrel.text).toBe('ok:UNRELATED');
+      // OLD_1 and OLD_2 NEVER hit the model/wire!
+      expect(seenPrompts).not.toContain('OLD_1');
+      expect(seenPrompts).not.toContain('OLD_2');
+
+      // 2. Race guard: if E_unrel is active (already running) and caller withdraws d-old-X with stale E1 id, E_unrel is NOT stopped!
+      const holdUnrelArrived = createDeferred<void>();
+      const holdUnrelRelease = createDeferred<void>();
+      const s2 = await rt.createSession({
+        sessionId: 'sess-sw-2',
+        project,
+        magpie: {
+          ...magpie,
+          baseUrl: (
+            await (async () => {
+              const srv = await startMockMagpieServer(async (ctx) => {
+                const txt = getLastWireUserText(ctx, api);
+                if (txt === 'UNREL_ACTIVE') {
+                  holdUnrelArrived.resolve();
+                  await holdUnrelRelease.promise;
+                }
+                await sendWireText(ctx, api, [`s2:${txt}`]);
+              });
+              servers.push(srv);
+              return srv;
+            })()
+          ).baseUrl,
+        },
+      });
+      const rUnrelActive = await s2.deliver('UNREL_ACTIVE', { deliveryId: 'd-unrel-active' });
+      await withTimeout(holdUnrelArrived.promise, 5000, 'unrel active arrived');
+
+      const mismatchRes = await s2.stopExecutionAndWithdraw({
+        expectedExecutionId: e1ExecId,
+        withdrawDeliveryIds: ['d-old-1'],
+        stopMatchingActiveDeliveries: true,
+      });
+      expect(mismatchRes.stopResult).toMatchObject({
+        executionId: e1ExecId,
+        stopRequested: false,
+        reason: 'execution_mismatch',
+      });
+      holdUnrelRelease.resolve();
+      const unrelActiveRes = await rUnrelActive.result;
+      expect(unrelActiveRes.executed && unrelActiveRes.outcome === 'completed').toBe(true);
+      expect(unrelActiveRes.text).toBe('s2:UNREL_ACTIVE');
+
+      // 3. Unloaded session returns session_unloaded cleanly
+      await s2.unload();
+      const unloadedRes = await s2.stopExecutionAndWithdraw({
+        expectedExecutionId: e1ExecId,
+        withdrawDeliveryIds: ['d-x'],
+      });
+      expect(unloadedRes.stopResult).toMatchObject({
+        executionId: e1ExecId,
+        stopRequested: false,
+        reason: 'session_unloaded',
+      });
+      expect(unloadedRes.withdrawnResults[0]).toMatchObject({
+        deliveryId: 'd-x',
+        withdrawn: false,
+        reason: 'session_unloaded',
+      });
+    });
+  }
+
+  it('stopExecutionAndWithdraw cancels armed Goal auto-continuation, stops active internal_continuation for that goal, and stops matching delivery in pre_host window', async () => {
+    const env = createIsolatedTestEnv('mini-butty-m43-sw-goal-');
+    cleanups.push(() => env.cleanup());
+
+    let turn = 0;
+    const contEntered = createDeferred<void>();
+    const contRelease = createDeferred<void>();
+    const server = await startMockMagpieServer(async (ctx) => {
+      turn += 1;
+      const txt = getLastWireUserText(ctx, 'openai-completions');
+      if (txt === 'start-goal-work' || txt === 'trigger-cont-2') {
+        await sendWireText(ctx, 'openai-completions', [`step:${txt}`]);
+        return;
+      }
+      if (txt === 'UNREL_AFTER_CONT') {
+        await sendWireText(ctx, 'openai-completions', ['step2-cont']);
+        return;
+      }
+      contEntered.resolve();
+      await contRelease.promise;
+      await sendWireText(ctx, 'openai-completions', ['cont-aborted']);
+    });
+    servers.push(server);
+
+    const rt = await createSessionRuntime({ dataDir: env.dataDir });
+    runtimes.push(rt);
+    const project = { projectId: 'proj-sw-goal', workspace: '/virtual/proj-sw-goal' };
+    const magpie = {
+      baseUrl: server.baseUrl,
+      api: 'openai-completions' as const,
+      modelId: 'mock-model',
+      apiKey: 'mock-key-swg',
+    };
+
+    const s = await rt.createSession({
+      sessionId: 'sess-swg',
+      project,
+      magpie,
+      goalDeclarationTools: true,
+      goalAutoContinuation: { enabled: true },
+    });
+    const goal = await rt.createGoal({
+      ...project,
+      sessionId: 'sess-swg',
+      text: 'finish work',
+    });
+
+    // 1. Cancel armed auto-continuation synchronously inside run_settled listener before setImmediate fires
+    let cancelledArmed = false;
+    const unsubArmed = rt.subscribe({ sessionId: 'sess-swg' }, (ev) => {
+      if (ev.type === 'run_settled' && ev.autoContinuation?.status === 'scheduled') {
+        void s
+          .stopExecutionAndWithdraw({
+            cancelPendingAutoContinuation: true,
+          })
+          .then((res) => {
+            cancelledArmed = res.cancelledPendingAutoContinuation;
+          });
+      }
+    });
+    const r1 = await s.send('start-goal-work');
+    expect(r1.outcome).toBe('completed');
+    await flushAsyncQueues();
+    unsubArmed();
+    expect(cancelledArmed).toBe(true);
+    expect(turn).toBe(1);
+
+    // 2. Stop active internal_continuation by goalId while preserving unrelated queued delivery
+    const contStarted = createDeferred<void>();
+    const unsubCont = rt.subscribe({ sessionId: 'sess-swg' }, (ev) => {
+      if (ev.type === 'run_started' && ev.origin === 'internal_continuation') {
+        contStarted.resolve();
+      }
+    });
+    const r2 = await s.send('trigger-cont-2');
+    expect(r2.outcome).toBe('completed');
+    await withTimeout(contStarted.promise, 5000, 'internal_continuation started');
+    await withTimeout(contEntered.promise, 5000, 'internal_continuation entered host');
+
+    const rUnrel = await s.deliver('UNREL_AFTER_CONT', { deliveryId: 'd-unrel-cont' });
+    const stopContRes = await s.stopExecutionAndWithdraw({
+      stopActiveInternalContinuationForGoalId: goal.goalId,
+      cancelPendingAutoContinuation: true,
+    });
+    expect(stopContRes.stopResult).toMatchObject({
+      stopRequested: true,
+      reason: 'stop_requested',
+    });
+    contRelease.resolve();
+    const unrelRes = await rUnrel.result;
+    expect(unrelRes.executed).toBe(true);
+    expect(unrelRes.text).toBe('step2-cont');
+    unsubCont();
+
+    // 3. Pre-host window: stopMatchingActiveDeliveries catches a delivery that just popped into pre_host
+    let preHostStopped = false;
+    const preHostHold = createDeferred<void>();
+    const s3 = await rt.createSession({
+      sessionId: 'sess-swg-prehost',
+      project,
+      magpie,
+      resolveTransientContext: async () => {
+        await preHostHold.promise;
+        return undefined;
+      },
+    });
+    const rPre = await s3.deliver('NEVER_ENTERS_HOST', { deliveryId: 'd-prehost-target' });
+    expect(rPre.initialStatus).toBe('running');
+    const preRes = await s3.stopExecutionAndWithdraw({
+      expectedExecutionId: 'stale-exec-id',
+      withdrawDeliveryIds: ['d-prehost-target'],
+      stopMatchingActiveDeliveries: true,
+    });
+    preHostHold.resolve();
+    if (preRes.stopResult?.stopRequested) {
+      preHostStopped = true;
+    }
+    const rPreSettled = await rPre.result;
+    expect(preHostStopped).toBe(true);
+    expect(rPreSettled.executed).toBe(false);
+    expect(rPreSettled.outcome).toBe('aborted');
+  });
 });

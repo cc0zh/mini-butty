@@ -3192,6 +3192,24 @@ export class RuntimeSessionImpl implements RuntimeSession {
     return buildQueueSnapshot(this.#queue);
   }
 
+  #withdrawQueuedOrLedger(normalizedId: string): RuntimeWithdrawResult {
+    const idx = this.#queue.findIndex((item) => item.deliveryId === normalizedId);
+    if (idx >= 0) {
+      const [item] = this.#queue.splice(idx, 1);
+      if (item) {
+        this.#settleCancelledQueueItem(item, 'delivery_withdrawn');
+      }
+      return Object.freeze({
+        deliveryId: normalizedId,
+        withdrawn: true,
+        status: 'withdrawn',
+        reason: 'withdrawn',
+      });
+    }
+
+    return Object.freeze(this.#deliveryLedger.resolveNonQueuedWithdraw(normalizedId));
+  }
+
   withdrawDelivery(deliveryId: string): RuntimeWithdrawResult {
     const normalizedId = requireDeliveryId(deliveryId);
     const phase = this.#phase();
@@ -3204,21 +3222,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
       };
     }
 
-    const idx = this.#queue.findIndex((item) => item.deliveryId === normalizedId);
-    if (idx >= 0) {
-      const [item] = this.#queue.splice(idx, 1);
-      if (item) {
-        this.#settleCancelledQueueItem(item, 'delivery_withdrawn');
-      }
-      return {
-        deliveryId: normalizedId,
-        withdrawn: true,
-        status: 'withdrawn',
-        reason: 'withdrawn',
-      };
-    }
-
-    return this.#deliveryLedger.resolveNonQueuedWithdraw(normalizedId);
+    return this.#withdrawQueuedOrLedger(normalizedId);
   }
 
   async compact(options?: EngineCompactOptions): Promise<EngineCompactResult> {
@@ -3324,6 +3328,62 @@ export class RuntimeSessionImpl implements RuntimeSession {
     return { clearedQueueCount, abortedActiveRun: true };
   }
 
+  #applyTargetedStopOnActive(
+    phase: 'running' | 'aborting',
+    active: ActiveRunHandle,
+    executionId: string
+  ): RuntimeStopExecutionResult {
+    const stage = active.executionStage;
+    if (
+      stage === 'host_finished' &&
+      phase === 'running' &&
+      !active.abortController.signal.aborted
+    ) {
+      return Object.freeze({
+        executionId,
+        stopRequested: false,
+        alreadyStopping: false,
+        reason: 'already_finished',
+        kind: active.kind,
+        stage,
+      });
+    }
+
+    if (phase === 'aborting' || active.abortController.signal.aborted) {
+      return Object.freeze({
+        executionId,
+        stopRequested: false,
+        alreadyStopping: true,
+        reason: 'already_stopping',
+        kind: active.kind,
+        stage,
+      });
+    }
+
+    // Atomic identity match + transition + cancel dispatch before any await:
+    // preserves queued FIFO deliveries, DeliveryLedger, #abortEpoch, #pendingAutoContinuation, and Goal state.
+    this.#state = { phase: 'aborting', active };
+    active.executionStopped = true;
+    this.#approvalCoordinator?.cancelAllPending('execution_stopped');
+    active.abortController.abort();
+    if (
+      active.executionStage === 'in_host' &&
+      !active.hostInstance.isDisposed &&
+      this.#phase() === 'aborting'
+    ) {
+      void this.#hostSession.abort().catch(() => undefined);
+    }
+
+    return Object.freeze({
+      executionId,
+      stopRequested: true,
+      alreadyStopping: false,
+      reason: 'stop_requested',
+      kind: active.kind,
+      stage,
+    });
+  }
+
   async stopExecution(expectedExecutionId: string): Promise<RuntimeStopExecutionResult> {
     if (
       typeof expectedExecutionId !== 'string' ||
@@ -3366,54 +3426,161 @@ export class RuntimeSessionImpl implements RuntimeSession {
       });
     }
 
-    const stage = active.executionStage;
+    return this.#applyTargetedStopOnActive(state.phase, active, executionId);
+  }
+
+  async stopExecutionAndWithdraw(
+    options: import('./types.js').RuntimeStopExecutionAndWithdrawOptions
+  ): Promise<import('./types.js').RuntimeStopExecutionAndWithdrawResult> {
+    if (!isPlainObject(options)) {
+      throw new RuntimeError(
+        'INVALID_CONFIG',
+        'stopExecutionAndWithdraw options object is required.'
+      );
+    }
+
+    let expectedExecutionId: string | undefined;
+    if (options.expectedExecutionId !== undefined) {
+      if (
+        typeof options.expectedExecutionId !== 'string' ||
+        options.expectedExecutionId.includes('\0') ||
+        options.expectedExecutionId.trim().length === 0
+      ) {
+        throw new RuntimeError(
+          'INVALID_CONFIG',
+          'expectedExecutionId must be a non-empty string without NUL bytes.'
+        );
+      }
+      expectedExecutionId = options.expectedExecutionId.trim();
+    }
+
+    const withdrawIds: string[] = [];
+    if (options.withdrawDeliveryIds !== undefined) {
+      if (!Array.isArray(options.withdrawDeliveryIds)) {
+        throw new RuntimeError(
+          'INVALID_CONFIG',
+          'withdrawDeliveryIds must be an array of valid deliveryId strings.'
+        );
+      }
+      const seen = new Set<string>();
+      const rawList: readonly unknown[] = options.withdrawDeliveryIds;
+      for (const rawId of rawList) {
+        const normalized = requireDeliveryId(rawId as string);
+        if (!seen.has(normalized)) {
+          seen.add(normalized);
+          withdrawIds.push(normalized);
+        }
+      }
+    }
+
     if (
-      stage === 'host_finished' &&
-      state.phase === 'running' &&
-      !active.abortController.signal.aborted
+      options.stopMatchingActiveDeliveries !== undefined &&
+      typeof options.stopMatchingActiveDeliveries !== 'boolean'
     ) {
+      throw new RuntimeError('INVALID_CONFIG', 'stopMatchingActiveDeliveries must be a boolean.');
+    }
+    if (
+      options.cancelPendingAutoContinuation !== undefined &&
+      typeof options.cancelPendingAutoContinuation !== 'boolean'
+    ) {
+      throw new RuntimeError('INVALID_CONFIG', 'cancelPendingAutoContinuation must be a boolean.');
+    }
+
+    const stopGoalId =
+      options.stopActiveInternalContinuationForGoalId !== undefined
+        ? validateIdentifier('goalId', options.stopActiveInternalContinuationForGoalId as string)
+        : undefined;
+
+    const state = this.#state;
+    if (this.#isRuntimeClosed() || state.phase === 'unloading' || state.phase === 'unloaded') {
       return Object.freeze({
-        executionId,
+        withdrawnResults: Object.freeze(
+          withdrawIds.map((deliveryId) =>
+            Object.freeze({
+              deliveryId,
+              withdrawn: false,
+              status: 'not_found' as const,
+              reason: 'session_unloaded' as const,
+            })
+          )
+        ),
+        cancelledPendingAutoContinuation: false,
+        ...(expectedExecutionId !== undefined
+          ? {
+              stopResult: Object.freeze({
+                executionId: expectedExecutionId,
+                stopRequested: false,
+                alreadyStopping: false,
+                reason: 'session_unloaded' as const,
+              }),
+            }
+          : {}),
+      });
+    }
+
+    // 1. Synchronously withdraw specified queued deliveries BEFORE stopping active execution
+    //    so withdrawn deliveries can never dequeue (no race), preserving unrelated deliveries.
+    const withdrawnResults = Object.freeze(
+      withdrawIds.map((deliveryId) => this.#withdrawQueuedOrLedger(deliveryId))
+    );
+
+    // 2. Synchronously cancel pending Goal auto-continuation timer if requested.
+    let cancelledPendingAutoContinuation = false;
+    if (options.cancelPendingAutoContinuation === true && this.#pendingAutoContinuation) {
+      const pending = this.#pendingAutoContinuation;
+      const latestGoal = this.#getActiveGoal() ?? this.#getGoalById(pending.target.goalId);
+      const effectiveReason =
+        latestGoal !== undefined &&
+        latestGoal.status === 'active' &&
+        latestGoal.revision === pending.target.revision
+          ? 'run_aborted'
+          : mapGoalMismatchToStopReason(pending.target, latestGoal);
+      this.#cancelPendingAutoContinuation(effectiveReason, true);
+      cancelledPendingAutoContinuation = true;
+    }
+
+    // 3. Synchronously stop matching active execution in the same turn.
+    let stopResult: RuntimeStopExecutionResult | undefined;
+    const withdrawSet = new Set(withdrawIds);
+    const active =
+      state.phase === 'running' || state.phase === 'aborting' ? state.active : undefined;
+
+    const matchesExpectedExec =
+      expectedExecutionId !== undefined && active?.executionId === expectedExecutionId;
+    const matchesActiveDelivery =
+      options.stopMatchingActiveDeliveries === true &&
+      active?.kind === 'prompt' &&
+      active.deliveryId !== undefined &&
+      withdrawSet.has(active.deliveryId);
+    const matchesActiveContinuation =
+      stopGoalId !== undefined &&
+      active?.kind === 'prompt' &&
+      active.origin === 'internal_continuation' &&
+      active.continuationTarget?.goalId === stopGoalId;
+
+    if (
+      active &&
+      (state.phase === 'running' || state.phase === 'aborting') &&
+      (matchesExpectedExec || matchesActiveDelivery || matchesActiveContinuation)
+    ) {
+      stopResult = this.#applyTargetedStopOnActive(
+        state.phase,
+        active,
+        active.executionId ?? expectedExecutionId ?? ''
+      );
+    } else if (expectedExecutionId !== undefined) {
+      stopResult = Object.freeze({
+        executionId: expectedExecutionId,
         stopRequested: false,
         alreadyStopping: false,
-        reason: 'already_finished',
-        kind: active.kind,
-        stage,
+        reason: active ? ('execution_mismatch' as const) : ('not_active' as const),
       });
-    }
-
-    if (state.phase === 'aborting' || active.abortController.signal.aborted) {
-      return Object.freeze({
-        executionId,
-        stopRequested: false,
-        alreadyStopping: true,
-        reason: 'already_stopping',
-        kind: active.kind,
-        stage,
-      });
-    }
-
-    // Atomic identity match + transition + cancel dispatch before any await:
-    // preserves queued FIFO deliveries, DeliveryLedger, #abortEpoch, #pendingAutoContinuation, and Goal state.
-    this.#state = { phase: 'aborting', active };
-    active.executionStopped = true;
-    this.#approvalCoordinator?.cancelAllPending('execution_stopped');
-    active.abortController.abort();
-    if (
-      active.executionStage === 'in_host' &&
-      !active.hostInstance.isDisposed &&
-      this.#phase() === 'aborting'
-    ) {
-      void this.#hostSession.abort().catch(() => undefined);
     }
 
     return Object.freeze({
-      executionId,
-      stopRequested: true,
-      alreadyStopping: false,
-      reason: 'stop_requested',
-      kind: active.kind,
-      stage,
+      withdrawnResults,
+      cancelledPendingAutoContinuation,
+      ...(stopResult !== undefined ? { stopResult } : {}),
     });
   }
 

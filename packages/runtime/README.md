@@ -307,3 +307,8 @@ if (sendRes.executed && sendRes.executionId) {
 - **队列与边界保证**：
   - 仅停止命中的当前执行：保留内存 FIFO 队列中其他已受理投递与 `DeliveryLedger` 去重/撤回状态，待当前执行安全收敛后按原顺序继续出队；不改变 `session.abort()` 的中止+清队+禁止随后续跑契约。
   - 命中并取消的当次执行不会自动复活或继续触发自动续跑；无匹配或在两轮之间无活动执行时调用不会抑制 pending continuation，也不会改写 Goal 正文或状态；当前所有具 `executionId` 的活动执行类型（`prompt` 用户消息、`internal_continuation` 与手动 `compact()`）均支持定向停止。
+
+20. **M4.3 原子组合停止与指定排队撤回原语（`session.stopExecutionAndWithdraw(options)`）**
+
+- **动机与最小边界**：若仅先调用 `stopExecution` 再循环 `withdrawDelivery`，在活动运行恰好进入结算收尾与出队间隙时，旧队列中的后续项或已武装的 `goalAutoContinuation` 可能抢跑启动；而使用 `abort()` 又会误清队列中无关的新增投递。为此仅新增通用原子控制方法 `stopExecutionAndWithdraw({ expectedExecutionId?, withdrawDeliveryIds?, stopMatchingActiveDeliveries?, stopActiveInternalContinuationForGoalId?, cancelPendingAutoContinuation? })`。
+- **同步原子语义**：在同一同步调度边界内先按 `withdrawDeliveryIds` 逐条从内存 FIFO 队列或 `DeliveryLedger` 撤回指定投递（保留未列入的无关排队项），按需同步取消已武装的 `pendingAutoContinuation` 定时器，再按 `expectedExecutionId`（或开启 `stopMatchingActiveDeliveries` 时刚切入 `pre_host` 的目标 `deliveryId`、或指定 `goalId` 的在途 `internal_continuation`）停止活动执行，绝不误停无关投递或调用全局 `abort()`。

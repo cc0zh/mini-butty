@@ -18,10 +18,14 @@ import { isAbsolute, join, resolve, sep, win32 } from 'node:path';
 import { SecretaryError } from './errors.js';
 import type {
   PersistedManagedWorkerRecord,
+  PersistedRequirementRevision,
   PersistedWorkerStageRecord,
+  SecretaryRequirementRevisionMode,
+  SecretaryStageKind,
   SecretaryStageSettlementStatus,
   SecretaryStoreFile,
   SecretaryToolFailureSummary,
+  SecretaryWorkLifecycleStatus,
 } from './types.js';
 
 export const SECRETARY_STORE_FILENAME = 'secretary.json';
@@ -38,6 +42,26 @@ const VALID_SETTLEMENTS = new Set<SecretaryStageSettlementStatus>([
   'cancelled_pre_exec',
   'interrupted',
   'unsettled_unknown',
+]);
+
+const VALID_LIFECYCLE_STATUSES = new Set<SecretaryWorkLifecycleStatus>([
+  'active',
+  'paused',
+  'cancelled',
+]);
+
+const VALID_REVISION_MODES = new Set<SecretaryRequirementRevisionMode>([
+  'initial',
+  'append',
+  'replace',
+]);
+
+const VALID_STAGE_KINDS = new Set<SecretaryStageKind>([
+  'delegate',
+  'revise',
+  'retry',
+  'continue',
+  'resume',
 ]);
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -334,6 +358,43 @@ function validateToolFailureSummary(raw: unknown, context: string): SecretaryToo
   };
 }
 
+function validateRequirementRevision(
+  raw: unknown,
+  sessionId: string,
+  index: number
+): PersistedRequirementRevision {
+  const ctx = `worker "${sessionId}" requirementHistory[${index}]`;
+  if (!isPlainObject(raw)) {
+    throw new SecretaryError('STORE_CORRUPT', `Corrupt ${ctx}.`);
+  }
+  if (
+    typeof raw.requirementVersion !== 'number' ||
+    !Number.isSafeInteger(raw.requirementVersion) ||
+    raw.requirementVersion < 1 ||
+    typeof raw.mode !== 'string' ||
+    !VALID_REVISION_MODES.has(raw.mode as SecretaryRequirementRevisionMode) ||
+    !isNonEmptySafeString(raw.changeSummary) ||
+    !isNonEmptySafeString(raw.effectiveRequirement) ||
+    typeof raw.sourceUserRequest !== 'string' ||
+    raw.sourceUserRequest.includes('\0') ||
+    !isNonEmptySafeString(raw.recordedAt)
+  ) {
+    throw new SecretaryError('STORE_CORRUPT', `Malformed fields in ${ctx}.`);
+  }
+  if (raw.sourceDeliveryId !== undefined && !isNonEmptySafeString(raw.sourceDeliveryId)) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid sourceDeliveryId in ${ctx}.`);
+  }
+  return {
+    requirementVersion: raw.requirementVersion,
+    mode: raw.mode as SecretaryRequirementRevisionMode,
+    changeSummary: raw.changeSummary,
+    effectiveRequirement: raw.effectiveRequirement,
+    sourceUserRequest: raw.sourceUserRequest,
+    ...(raw.sourceDeliveryId !== undefined ? { sourceDeliveryId: raw.sourceDeliveryId } : {}),
+    recordedAt: raw.recordedAt,
+  };
+}
+
 function validateStageRecord(
   raw: unknown,
   sessionId: string,
@@ -385,9 +446,37 @@ function validateStageRecord(
   if (raw.goalId !== undefined && !isNonEmptySafeString(raw.goalId)) {
     throw new SecretaryError('STORE_CORRUPT', `Invalid goalId in ${ctx}.`);
   }
+  if (
+    raw.requirementVersion !== undefined &&
+    (typeof raw.requirementVersion !== 'number' ||
+      !Number.isSafeInteger(raw.requirementVersion) ||
+      raw.requirementVersion < 1)
+  ) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid requirementVersion in ${ctx}.`);
+  }
+  if (
+    raw.stageKind !== undefined &&
+    (typeof raw.stageKind !== 'string' ||
+      !VALID_STAGE_KINDS.has(raw.stageKind as SecretaryStageKind))
+  ) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid stageKind in ${ctx}.`);
+  }
+  if (
+    raw.continuesStageVersion !== undefined &&
+    (typeof raw.continuesStageVersion !== 'number' ||
+      !Number.isSafeInteger(raw.continuesStageVersion) ||
+      raw.continuesStageVersion < 1)
+  ) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid continuesStageVersion in ${ctx}.`);
+  }
 
   return {
     stageVersion: raw.stageVersion,
+    ...(raw.requirementVersion !== undefined ? { requirementVersion: raw.requirementVersion } : {}),
+    ...(raw.stageKind !== undefined ? { stageKind: raw.stageKind as SecretaryStageKind } : {}),
+    ...(raw.continuesStageVersion !== undefined
+      ? { continuesStageVersion: raw.continuesStageVersion }
+      : {}),
     deliveryId: raw.deliveryId,
     ...(raw.latestDeliveryId !== undefined ? { latestDeliveryId: raw.latestDeliveryId } : {}),
     ...(raw.originExecutionId !== undefined ? { originExecutionId: raw.originExecutionId } : {}),
@@ -478,6 +567,90 @@ function validateWorkerRecord(
   if (raw.goalId !== undefined && !isNonEmptySafeString(raw.goalId)) {
     throw new SecretaryError('STORE_CORRUPT', `Invalid goalId on worker "${sessionIdKey}".`);
   }
+  if (
+    raw.lifecycleStatus !== undefined &&
+    (typeof raw.lifecycleStatus !== 'string' ||
+      !VALID_LIFECYCLE_STATUSES.has(raw.lifecycleStatus as SecretaryWorkLifecycleStatus))
+  ) {
+    throw new SecretaryError(
+      'STORE_CORRUPT',
+      `Invalid lifecycleStatus on worker "${sessionIdKey}".`
+    );
+  }
+  if (raw.pausedAt !== undefined && !isNonEmptySafeString(raw.pausedAt)) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid pausedAt on worker "${sessionIdKey}".`);
+  }
+  if (
+    raw.pauseReason !== undefined &&
+    (typeof raw.pauseReason !== 'string' || raw.pauseReason.includes('\0'))
+  ) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid pauseReason on worker "${sessionIdKey}".`);
+  }
+  if (raw.cancelledAt !== undefined && !isNonEmptySafeString(raw.cancelledAt)) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid cancelledAt on worker "${sessionIdKey}".`);
+  }
+  if (
+    raw.cancelReason !== undefined &&
+    (typeof raw.cancelReason !== 'string' || raw.cancelReason.includes('\0'))
+  ) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid cancelReason on worker "${sessionIdKey}".`);
+  }
+  if (
+    raw.requirementVersion !== undefined &&
+    (typeof raw.requirementVersion !== 'number' ||
+      !Number.isSafeInteger(raw.requirementVersion) ||
+      raw.requirementVersion < 0)
+  ) {
+    throw new SecretaryError(
+      'STORE_CORRUPT',
+      `Invalid requirementVersion on worker "${sessionIdKey}".`
+    );
+  }
+  if (
+    raw.originalRequirement !== undefined &&
+    (typeof raw.originalRequirement !== 'string' || raw.originalRequirement.includes('\0'))
+  ) {
+    throw new SecretaryError(
+      'STORE_CORRUPT',
+      `Invalid originalRequirement on worker "${sessionIdKey}".`
+    );
+  }
+  if (
+    raw.originalUserRequest !== undefined &&
+    (typeof raw.originalUserRequest !== 'string' || raw.originalUserRequest.includes('\0'))
+  ) {
+    throw new SecretaryError(
+      'STORE_CORRUPT',
+      `Invalid originalUserRequest on worker "${sessionIdKey}".`
+    );
+  }
+  if (
+    raw.effectiveRequirement !== undefined &&
+    (typeof raw.effectiveRequirement !== 'string' || raw.effectiveRequirement.includes('\0'))
+  ) {
+    throw new SecretaryError(
+      'STORE_CORRUPT',
+      `Invalid effectiveRequirement on worker "${sessionIdKey}".`
+    );
+  }
+  if (raw.deferredExecution !== undefined && typeof raw.deferredExecution !== 'boolean') {
+    throw new SecretaryError(
+      'STORE_CORRUPT',
+      `Invalid deferredExecution on worker "${sessionIdKey}".`
+    );
+  }
+  let requirementHistory: PersistedRequirementRevision[] | undefined;
+  if (raw.requirementHistory !== undefined) {
+    if (!Array.isArray(raw.requirementHistory)) {
+      throw new SecretaryError(
+        'STORE_CORRUPT',
+        `Invalid requirementHistory on worker "${sessionIdKey}".`
+      );
+    }
+    requirementHistory = raw.requirementHistory.map((item, idx) =>
+      validateRequirementRevision(item, sessionId, idx)
+    );
+  }
 
   const stages = raw.stages.map((item, idx) => validateStageRecord(item, sessionId, idx));
   if (raw.currentStageVersion > 0) {
@@ -497,6 +670,25 @@ function validateWorkerRecord(
     capabilityProfileRef,
     goalMode: raw.goalMode,
     ...(raw.goalId !== undefined ? { goalId: raw.goalId } : {}),
+    ...(raw.lifecycleStatus !== undefined
+      ? { lifecycleStatus: raw.lifecycleStatus as SecretaryWorkLifecycleStatus }
+      : {}),
+    ...(raw.pausedAt !== undefined ? { pausedAt: raw.pausedAt } : {}),
+    ...(raw.pauseReason !== undefined ? { pauseReason: raw.pauseReason } : {}),
+    ...(raw.cancelledAt !== undefined ? { cancelledAt: raw.cancelledAt } : {}),
+    ...(raw.cancelReason !== undefined ? { cancelReason: raw.cancelReason } : {}),
+    ...(raw.requirementVersion !== undefined ? { requirementVersion: raw.requirementVersion } : {}),
+    ...(raw.originalRequirement !== undefined
+      ? { originalRequirement: raw.originalRequirement }
+      : {}),
+    ...(raw.originalUserRequest !== undefined
+      ? { originalUserRequest: raw.originalUserRequest }
+      : {}),
+    ...(raw.effectiveRequirement !== undefined
+      ? { effectiveRequirement: raw.effectiveRequirement }
+      : {}),
+    ...(raw.deferredExecution !== undefined ? { deferredExecution: raw.deferredExecution } : {}),
+    ...(requirementHistory !== undefined ? { requirementHistory } : {}),
     createdAt: raw.createdAt,
     updatedAt: raw.updatedAt,
     currentStageVersion: raw.currentStageVersion,
@@ -537,12 +729,48 @@ export function validateSecretaryStoreFile(raw: unknown): SecretaryStoreFile {
     );
   }
 
+  let focusedSessionId: string | undefined;
+  if (raw.focusedSessionId !== undefined) {
+    focusedSessionId = validateSafeId('sessionId', raw.focusedSessionId);
+    const focusedWorker = workers[focusedSessionId];
+    if (!focusedWorker) {
+      throw new SecretaryError(
+        'STORE_CORRUPT',
+        `secretary.json focusedSessionId "${focusedSessionId}" does not match any worker.`
+      );
+    }
+    if (focusedWorker.lifecycleStatus === 'cancelled') {
+      throw new SecretaryError(
+        'STORE_CORRUPT',
+        `secretary.json focusedSessionId "${focusedSessionId}" points to a cancelled worker.`
+      );
+    }
+  }
+
+  let lastCompletedSessionId: string | undefined;
+  if (raw.lastCompletedSessionId !== undefined) {
+    lastCompletedSessionId = validateSafeId('sessionId', raw.lastCompletedSessionId);
+    if (!workers[lastCompletedSessionId]) {
+      throw new SecretaryError(
+        'STORE_CORRUPT',
+        `secretary.json lastCompletedSessionId "${lastCompletedSessionId}" does not match any worker.`
+      );
+    }
+  }
+
+  if (raw.lastCompletedAt !== undefined && !isNonEmptySafeString(raw.lastCompletedAt)) {
+    throw new SecretaryError('STORE_CORRUPT', 'Malformed secretary.json lastCompletedAt field.');
+  }
+
   return {
     schemaVersion: 1,
     secretarySessionId,
     projectId,
     workspace,
     nextAssignmentSeq: raw.nextAssignmentSeq,
+    ...(focusedSessionId !== undefined ? { focusedSessionId } : {}),
+    ...(lastCompletedSessionId !== undefined ? { lastCompletedSessionId } : {}),
+    ...(typeof raw.lastCompletedAt === 'string' ? { lastCompletedAt: raw.lastCompletedAt } : {}),
     createdAt: raw.createdAt,
     updatedAt: raw.updatedAt,
     workers,
@@ -648,6 +876,9 @@ export class SerializedSecretaryStore {
       projectId: string;
       workspace: string;
       nextAssignmentSeq: number;
+      focusedSessionId?: string;
+      lastCompletedSessionId?: string;
+      lastCompletedAt?: string;
       createdAt: string;
       updatedAt: string;
       workers: Record<string, PersistedManagedWorkerRecord>;
@@ -666,6 +897,9 @@ export class SerializedSecretaryStore {
         projectId: string;
         workspace: string;
         nextAssignmentSeq: number;
+        focusedSessionId?: string;
+        lastCompletedSessionId?: string;
+        lastCompletedAt?: string;
         createdAt: string;
         updatedAt: string;
         workers: Record<string, PersistedManagedWorkerRecord>;

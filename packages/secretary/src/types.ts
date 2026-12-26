@@ -1,5 +1,7 @@
 import type {
   EngineCompactionConfig,
+  EngineCompactOptions,
+  EngineCompactResult,
   EngineRunOutcome,
   HostPromptConfig,
   HostRedactionOptions,
@@ -28,6 +30,7 @@ import type {
   RuntimeSessionMessagesPage,
   RuntimeStopExecutionResult,
   RuntimeToolsInput,
+  RuntimeWithdrawResult,
   SessionGoal,
   SessionQueueConfig,
 } from '@mini-butty/runtime';
@@ -38,10 +41,26 @@ export type SecretaryToolName =
   | 'get_work_status'
   | 'read_work_result'
   | 'continue_work'
-  | 'stop_worker_execution';
+  | 'revise_work'
+  | 'retry_work'
+  | 'pause_work'
+  | 'resume_work'
+  | 'cancel_work'
+  | 'withdraw_work_delivery'
+  | 'stop_worker_execution'
+  | 'set_work_focus';
 
 export type SecretaryStageSettlementStatus =
   'pending' | 'settled' | 'cancelled_pre_exec' | 'interrupted' | 'unsettled_unknown';
+
+export type SecretaryWorkLifecycleStatus = 'active' | 'paused' | 'cancelled';
+
+export type SecretaryRequirementRevisionMode = 'initial' | 'append' | 'replace';
+
+export type SecretaryStageKind = 'delegate' | 'revise' | 'retry' | 'continue' | 'resume';
+
+export type SecretaryWorkListSortOrder =
+  'priority' | 'assignment_asc' | 'assignment_desc' | 'recent_completed';
 
 export type SecretaryVerificationStatus =
   | 'available_goal_result'
@@ -52,6 +71,9 @@ export type SecretaryVerificationStatus =
   | 'interrupted'
   | 'unsettled_unknown'
   | 'cancelled_pre_exec'
+  | 'stale_requirement'
+  | 'paused'
+  | 'cancelled'
   | 'unverified_no_result'
   | 'not_dispatched';
 
@@ -61,8 +83,21 @@ export interface SecretaryToolFailureSummary {
   readonly reasonCode?: string;
 }
 
+export interface PersistedRequirementRevision {
+  readonly requirementVersion: number;
+  readonly mode: SecretaryRequirementRevisionMode;
+  readonly changeSummary: string;
+  readonly effectiveRequirement: string;
+  readonly sourceUserRequest: string;
+  readonly sourceDeliveryId?: string;
+  readonly recordedAt: string;
+}
+
 export interface PersistedWorkerStageRecord {
   readonly stageVersion: number;
+  readonly requirementVersion?: number;
+  readonly stageKind?: SecretaryStageKind;
+  readonly continuesStageVersion?: number;
   readonly deliveryId: string;
   readonly latestDeliveryId?: string;
   readonly originExecutionId?: string;
@@ -95,6 +130,17 @@ export interface PersistedManagedWorkerRecord {
   readonly capabilityProfileRef: string;
   readonly goalMode: 'none' | 'goal';
   readonly goalId?: string;
+  readonly lifecycleStatus?: SecretaryWorkLifecycleStatus;
+  readonly pausedAt?: string;
+  readonly pauseReason?: string;
+  readonly cancelledAt?: string;
+  readonly cancelReason?: string;
+  readonly requirementVersion?: number;
+  readonly originalRequirement?: string;
+  readonly originalUserRequest?: string;
+  readonly effectiveRequirement?: string;
+  readonly deferredExecution?: boolean;
+  readonly requirementHistory?: readonly PersistedRequirementRevision[];
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly currentStageVersion: number;
@@ -107,6 +153,9 @@ export interface SecretaryStoreFile {
   readonly projectId: string;
   readonly workspace: string;
   readonly nextAssignmentSeq: number;
+  readonly focusedSessionId?: string;
+  readonly lastCompletedSessionId?: string;
+  readonly lastCompletedAt?: string;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly workers: Record<string, PersistedManagedWorkerRecord>;
@@ -173,6 +222,13 @@ export interface SecretaryWorkerSummary {
   readonly title: string;
   readonly capabilityProfileRef: string;
   readonly profileAuthorized: boolean;
+  readonly lifecycleStatus: SecretaryWorkLifecycleStatus;
+  readonly isFocused: boolean;
+  readonly isLastCompleted: boolean;
+  readonly requirementVersion: number;
+  readonly originalRequirement: string;
+  readonly effectiveRequirement: string;
+  readonly deferredExecution: boolean;
   readonly stageVersion: number;
   readonly originalUserRequest: string;
   readonly taskBrief: string;
@@ -183,6 +239,8 @@ export interface SecretaryWorkerSummary {
   readonly activeDeliveryId?: string;
   readonly activeExecutionId?: string;
   readonly settledExecutionId?: string;
+  readonly queuedCount: number;
+  readonly queuedDeliveryIds: readonly string[];
   readonly settlement: SecretaryStageSettlementStatus | 'not_dispatched';
   readonly outcome?: EngineRunOutcome | 'unknown';
   readonly stopReason?: string;
@@ -194,6 +252,11 @@ export interface SecretaryWorkerSummary {
   readonly resultId?: string;
   readonly assistantEntryIds: readonly string[];
   readonly runtimeStatus: PersistedSessionSummary;
+  readonly pausedAt?: string;
+  readonly pauseReason?: string;
+  readonly cancelledAt?: string;
+  readonly cancelReason?: string;
+  readonly lastSettledAt?: string;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -204,12 +267,17 @@ export interface SecretaryWorkOverview {
   readonly workspace: string;
   readonly mainSession: PersistedSessionSummary;
   readonly availableProfileRefs: readonly string[];
+  readonly focusedSessionId?: string;
+  readonly lastCompletedSessionId?: string;
+  readonly lastCompletedAt?: string;
   readonly workers: readonly SecretaryWorkerSummary[];
 }
 
 export interface SecretaryWorkResultView {
   readonly sessionId: string;
   readonly stageVersion: number;
+  readonly requirementVersion: number;
+  readonly lifecycleStatus: SecretaryWorkLifecycleStatus;
   readonly available: boolean;
   readonly verificationStatus: SecretaryVerificationStatus;
   readonly reason: string;
@@ -230,6 +298,7 @@ export interface SecretaryWorkDetail {
   readonly summary: SecretaryWorkerSummary;
   readonly result: SecretaryWorkResultView;
   readonly goal?: SessionGoal;
+  readonly requirementHistory: readonly PersistedRequirementRevision[];
   readonly stages: readonly PersistedWorkerStageRecord[];
 }
 
@@ -259,8 +328,94 @@ export interface ReadWorkProcessOptions {
 
 export interface ReadWorkResultOptions {
   readonly expectedStageVersion?: number;
+  readonly expectedRequirementVersion?: number;
   readonly previewMaxChars?: number;
   readonly pageMaxChars?: number;
+}
+
+export interface PauseWorkOptions {
+  readonly sessionId: string;
+  readonly reason?: string;
+  readonly expectedRequirementVersion?: number;
+  readonly expectedStageVersion?: number;
+}
+
+export interface PauseWorkResult {
+  readonly sessionId: string;
+  readonly assignmentSeq: number;
+  readonly title: string;
+  readonly lifecycleStatus: 'paused';
+  readonly alreadyPaused: boolean;
+  readonly requirementVersion: number;
+  readonly stageVersion: number;
+  readonly stoppedExecution: boolean;
+  readonly stoppedExecutionId?: string;
+  readonly stopResult?: RuntimeStopExecutionResult;
+  readonly alreadyEnteredHostPossible: boolean;
+  readonly withdrawnDeliveryIds: readonly string[];
+  readonly goalStatus?: SessionGoal['status'];
+  readonly pausedAt: string;
+}
+
+export interface ResumeWorkOptions {
+  readonly sessionId: string;
+  readonly instruction?: string;
+  readonly expectedRequirementVersion?: number;
+  readonly expectedStageVersion?: number;
+}
+
+export interface ResumeWorkResult {
+  readonly sessionId: string;
+  readonly assignmentSeq: number;
+  readonly title: string;
+  readonly lifecycleStatus: 'active';
+  readonly requirementVersion: number;
+  readonly stageVersion: number;
+  readonly dispatched: boolean;
+  readonly deliveryId?: string;
+  readonly executionId?: string;
+  readonly initialStatus?: string;
+  readonly goalStatus?: SessionGoal['status'];
+  readonly resumedAt: string;
+}
+
+export interface CancelWorkOptions {
+  readonly sessionId: string;
+  readonly reason?: string;
+  readonly expectedRequirementVersion?: number;
+  readonly expectedStageVersion?: number;
+}
+
+export interface CancelWorkResult {
+  readonly sessionId: string;
+  readonly assignmentSeq: number;
+  readonly title: string;
+  readonly lifecycleStatus: 'cancelled';
+  readonly alreadyCancelled: boolean;
+  readonly requirementVersion: number;
+  readonly stageVersion: number;
+  readonly stoppedExecution: boolean;
+  readonly stoppedExecutionId?: string;
+  readonly stopResult?: RuntimeStopExecutionResult;
+  readonly alreadyEnteredHostPossible: boolean;
+  readonly priorCompletedStageVersion?: number;
+  readonly withdrawnDeliveryIds: readonly string[];
+  readonly goalStatus?: SessionGoal['status'];
+  readonly goalAlreadyTerminal?: boolean;
+  readonly cancelledAt: string;
+}
+
+export interface WithdrawWorkDeliveryResult {
+  readonly sessionId: string;
+  readonly deliveryId: string;
+  readonly withdrawResult: RuntimeWithdrawResult;
+  readonly stageVersion?: number;
+}
+
+export interface SetWorkFocusResult {
+  readonly focusedSessionId: string | null;
+  readonly assignmentSeq?: number;
+  readonly title?: string;
 }
 
 export interface SecretaryApp {
@@ -273,6 +428,7 @@ export interface SecretaryApp {
   send(input: string, options?: RuntimeSendOptions): Promise<RuntimeSendResult>;
   deliver(input: string, options?: RuntimeSendOptions): Promise<RuntimeDeliveryReceipt>;
   getMainSessionSummary(): Promise<PersistedSessionSummary>;
+  compactMainSession(options?: EngineCompactOptions): Promise<EngineCompactResult>;
   resolveMainInterruption(options: {
     readonly strategy: InterruptionResolutionStrategy;
   }): Promise<PersistedSessionSummary>;
@@ -290,5 +446,10 @@ export interface SecretaryApp {
     sessionId: string,
     expectedExecutionId: string
   ): Promise<RuntimeStopExecutionResult>;
+  pauseWork(options: PauseWorkOptions): Promise<PauseWorkResult>;
+  resumeWork(options: ResumeWorkOptions): Promise<ResumeWorkResult>;
+  cancelWork(options: CancelWorkOptions): Promise<CancelWorkResult>;
+  withdrawWorkDelivery(sessionId: string, deliveryId: string): Promise<WithdrawWorkDeliveryResult>;
+  setWorkFocus(sessionId: string | null): Promise<SetWorkFocusResult>;
   close(): Promise<SecretaryCloseResult>;
 }
