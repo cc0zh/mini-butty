@@ -1,5 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import type { HostToolRegistration, TransientContextItem } from '@mini-butty/engine';
+import type {
+  HostToolRegistration,
+  ObservedToolCall,
+  ToolExecutionStage,
+  TransientContextItem,
+} from '@mini-butty/engine';
 import { RuntimeError } from './errors.js';
 import { sanitizeRuntimeErrorCode } from './events.js';
 import { validateIdentifier, validateWorkspace, workspacesEqual } from './storage.js';
@@ -9,6 +14,7 @@ import type {
   MessageOffsetUnit,
   RuntimeEntryAssociationStatus,
   RuntimeEvent,
+  RuntimeExecutionToolTrace,
   RuntimeSendResult,
   RuntimeSession,
   SessionRuntime,
@@ -31,7 +37,27 @@ export const MAX_SECRETARY_TASK_CHARS = 8000;
 export const MAX_SECRETARY_TITLE_CHARS = 200;
 export const DEFAULT_SECRETARY_RESULT_MAX_CHARS = 8000;
 export const MAX_SECRETARY_RESULT_MAX_CHARS = 30000;
+export const MAX_SECRETARY_TOOL_FAILURES = 16;
 const MAX_PENDING_NOTIFICATIONS_PER_OWNER = 128;
+
+export type SecretaryWorkVerificationStatus = 'unverified';
+
+export interface SecretaryWorkToolFailure {
+  readonly toolName: string;
+  readonly enteredExecution: boolean;
+  readonly stage: ToolExecutionStage;
+  readonly reasonCode: string;
+}
+
+export interface SecretaryWorkToolSummary {
+  readonly totalCalls: number;
+  readonly succeededCalls: number;
+  readonly failedCalls: number;
+  readonly rejectedBeforeExecutionCalls: number;
+  readonly hadToolFailures: boolean;
+  readonly failures: readonly SecretaryWorkToolFailure[];
+  readonly failuresTruncated?: boolean;
+}
 
 export type SecretaryWorkStatus =
   | 'starting'
@@ -92,6 +118,8 @@ export interface SecretaryWorkSnapshot {
   readonly entryIds: readonly string[];
   readonly entryAssociation?: RuntimeEntryAssociationStatus;
   readonly hasResult: boolean;
+  readonly verificationStatus?: SecretaryWorkVerificationStatus;
+  readonly toolSummary?: SecretaryWorkToolSummary;
   readonly pendingApprovalCount: number;
   readonly waitingReason?: 'approval_required';
   readonly stopReason?: string;
@@ -115,6 +143,8 @@ export interface SecretaryWorkNotification {
   readonly executionId?: string;
   readonly entryIds: readonly string[];
   readonly hasResult: boolean;
+  readonly verificationStatus?: SecretaryWorkVerificationStatus;
+  readonly toolSummary?: SecretaryWorkToolSummary;
   readonly waitingReason?: 'approval_required';
   readonly errorCode?: string;
   readonly timestamp: string;
@@ -146,6 +176,8 @@ export interface SecretaryReadWorkResult {
   readonly available: boolean;
   readonly workId: string;
   readonly status?: SecretaryWorkStatus;
+  readonly verificationStatus?: SecretaryWorkVerificationStatus;
+  readonly toolSummary?: SecretaryWorkToolSummary;
   readonly reason?: string;
   readonly deliveryId?: string;
   readonly runId?: string;
@@ -211,6 +243,15 @@ interface ValidatedOwner {
   readonly key: string;
 }
 
+interface InternalObservedToolRecord {
+  readonly toolCallId: string;
+  readonly toolName: string;
+  readonly isError: boolean;
+  readonly enteredExecution: boolean;
+  readonly stage: ToolExecutionStage;
+  readonly reasonCode: string;
+}
+
 interface InternalWorkRecord {
   readonly workId: string;
   readonly ownerProjectId: string;
@@ -228,6 +269,9 @@ interface InternalWorkRecord {
   entryAssociation?: RuntimeEntryAssociationStatus | undefined;
   traceRecorded?: boolean | undefined;
   hasResult: boolean;
+  verificationStatus?: SecretaryWorkVerificationStatus | undefined;
+  toolSummary?: SecretaryWorkToolSummary | undefined;
+  readonly toolCallsById: Map<string, InternalObservedToolRecord>;
   readonly pendingApprovalIds: Set<string>;
   waitingReason?: 'approval_required' | undefined;
   stopReason?: string | undefined;
@@ -353,7 +397,102 @@ function ownsWork(work: InternalWorkRecord, owner: ValidatedOwner): boolean {
   );
 }
 
+function buildToolSummaryFromRecords(
+  records: Iterable<InternalObservedToolRecord>
+): SecretaryWorkToolSummary {
+  let totalCalls = 0;
+  let succeededCalls = 0;
+  let failedCalls = 0;
+  let rejectedBeforeExecutionCalls = 0;
+  const failures: SecretaryWorkToolFailure[] = [];
+  let failuresTruncated = false;
+
+  for (const record of records) {
+    totalCalls += 1;
+    if (!record.isError) {
+      succeededCalls += 1;
+      continue;
+    }
+    failedCalls += 1;
+    if (!record.enteredExecution) {
+      rejectedBeforeExecutionCalls += 1;
+    }
+    if (failures.length < MAX_SECRETARY_TOOL_FAILURES) {
+      failures.push(
+        Object.freeze({
+          toolName: record.toolName,
+          enteredExecution: record.enteredExecution,
+          stage: record.stage,
+          reasonCode: record.reasonCode,
+        })
+      );
+    } else {
+      failuresTruncated = true;
+    }
+  }
+
+  return Object.freeze({
+    totalCalls,
+    succeededCalls,
+    failedCalls,
+    rejectedBeforeExecutionCalls,
+    hadToolFailures: failedCalls > 0,
+    failures: Object.freeze(failures),
+    ...(failuresTruncated ? { failuresTruncated: true } : {}),
+  });
+}
+
+function buildToolSummaryFromTraces(
+  traces: readonly RuntimeExecutionToolTrace[]
+): SecretaryWorkToolSummary {
+  return buildToolSummaryFromRecords(
+    traces.map((t) => ({
+      toolCallId: t.toolCallId,
+      toolName: t.toolName,
+      isError: t.isError,
+      enteredExecution: t.enteredExecution,
+      stage: t.stage,
+      reasonCode: t.reasonCode ?? (t.isError ? 'TOOL_ERROR' : 'SUCCEEDED'),
+    }))
+  );
+}
+
+function mergeObservedToolCalls(
+  target: Map<string, InternalObservedToolRecord>,
+  toolCalls: readonly ObservedToolCall[]
+): void {
+  for (const call of toolCalls) {
+    const enteredExecution = call.enteredExecution === true;
+    target.set(call.toolCallId, {
+      toolCallId: call.toolCallId,
+      toolName: call.toolName,
+      isError: call.isError,
+      enteredExecution,
+      stage: call.executionStage ?? (enteredExecution ? 'execution' : 'preparation'),
+      reasonCode: call.reasonCode ?? (call.isError ? 'TOOL_ERROR' : 'SUCCEEDED'),
+    });
+  }
+}
+
+function cloneFrozenToolSummary(summary: SecretaryWorkToolSummary): SecretaryWorkToolSummary {
+  return Object.freeze({
+    totalCalls: summary.totalCalls,
+    succeededCalls: summary.succeededCalls,
+    failedCalls: summary.failedCalls,
+    rejectedBeforeExecutionCalls: summary.rejectedBeforeExecutionCalls,
+    hadToolFailures: summary.hadToolFailures,
+    failures: Object.freeze(summary.failures.map((item) => Object.freeze({ ...item }))),
+    ...(summary.failuresTruncated ? { failuresTruncated: true } : {}),
+  });
+}
+
 function toFrozenWorkSnapshot(work: InternalWorkRecord): SecretaryWorkSnapshot {
+  const effectiveToolSummary =
+    work.toolSummary !== undefined
+      ? cloneFrozenToolSummary(work.toolSummary)
+      : work.toolCallsById.size > 0
+        ? buildToolSummaryFromRecords(work.toolCallsById.values())
+        : undefined;
   return Object.freeze({
     workId: work.workId,
     ownerProjectId: work.ownerProjectId,
@@ -369,6 +508,10 @@ function toFrozenWorkSnapshot(work: InternalWorkRecord): SecretaryWorkSnapshot {
     entryIds: Object.freeze([...work.entryIds]),
     ...(work.entryAssociation !== undefined ? { entryAssociation: work.entryAssociation } : {}),
     hasResult: work.hasResult,
+    ...(work.verificationStatus !== undefined
+      ? { verificationStatus: work.verificationStatus }
+      : {}),
+    ...(effectiveToolSummary !== undefined ? { toolSummary: effectiveToolSummary } : {}),
     pendingApprovalCount: work.pendingApprovalIds.size,
     ...(work.waitingReason !== undefined ? { waitingReason: work.waitingReason } : {}),
     ...(work.stopReason !== undefined ? { stopReason: work.stopReason } : {}),
@@ -527,6 +670,12 @@ export function createSecretaryCoordinator(
       ...(work.executionId !== undefined ? { executionId: work.executionId } : {}),
       entryIds: Object.freeze([...work.entryIds]),
       hasResult: work.hasResult,
+      ...(work.verificationStatus !== undefined
+        ? { verificationStatus: work.verificationStatus }
+        : {}),
+      ...(work.toolSummary !== undefined
+        ? { toolSummary: cloneFrozenToolSummary(work.toolSummary) }
+        : {}),
       ...(work.waitingReason !== undefined ? { waitingReason: work.waitingReason } : {}),
       ...(work.errorCode !== undefined ? { errorCode: work.errorCode } : {}),
       timestamp,
@@ -619,6 +768,12 @@ export function createSecretaryCoordinator(
     work.terminalSettled = true;
     work.status = params.status;
     work.hasResult = params.hasResult;
+    if (params.status === 'completed') {
+      work.verificationStatus = 'unverified';
+      work.toolSummary = buildToolSummaryFromRecords(work.toolCallsById.values());
+    } else if (work.toolCallsById.size > 0) {
+      work.toolSummary = buildToolSummaryFromRecords(work.toolCallsById.values());
+    }
     work.pendingApprovalIds.clear();
     work.waitingReason = undefined;
     if (params.executionId !== undefined) {
@@ -674,6 +829,8 @@ export function createSecretaryCoordinator(
       }
       return;
     }
+
+    mergeObservedToolCalls(work.toolCallsById, result.toolCalls);
 
     if (
       work.executionId !== undefined &&
@@ -857,6 +1014,27 @@ export function createSecretaryCoordinator(
       return;
     }
 
+    if (event.type === 'tool_finished') {
+      if (
+        (event.deliveryId !== undefined && event.deliveryId !== work.deliveryId) ||
+        (work.executionId !== undefined &&
+          event.executionId !== undefined &&
+          event.executionId !== work.executionId)
+      ) {
+        return;
+      }
+      const enteredExecution = event.enteredExecution === true;
+      work.toolCallsById.set(event.toolCallId, {
+        toolCallId: event.toolCallId,
+        toolName: event.toolName,
+        isError: event.isError,
+        enteredExecution,
+        stage: event.stage ?? (enteredExecution ? 'execution' : 'preparation'),
+        reasonCode: event.reasonCode ?? (event.isError ? 'TOOL_ERROR' : 'SUCCEEDED'),
+      });
+      return;
+    }
+
     if (event.type === 'run_settled') {
       if (event.kind !== 'prompt' || event.deliveryId !== work.deliveryId) {
         return;
@@ -934,7 +1112,10 @@ export function createSecretaryCoordinator(
     }
   };
 
-  const unsubscribeRuntime = runtime.subscribe({}, handleRuntimeEvent);
+  const unsubscribeRuntime = runtime.subscribe(
+    { includeExecutionDetails: true },
+    handleRuntimeEvent
+  );
 
   const stopWorkInternal = (work: InternalWorkRecord): Promise<SecretaryStopWorkResult> => {
     if (work.terminalSettled) {
@@ -1135,6 +1316,7 @@ export function createSecretaryCoordinator(
       status: 'starting',
       entryIds: Object.freeze([]),
       hasResult: false,
+      toolCallsById: new Map(),
       pendingApprovalIds: new Set(),
       createdAt: now,
       updatedAt: now,
@@ -1424,6 +1606,10 @@ export function createSecretaryCoordinator(
           available: true,
           workId,
           status: work.status,
+          verificationStatus: work.verificationStatus ?? 'unverified',
+          ...(work.toolSummary !== undefined
+            ? { toolSummary: cloneFrozenToolSummary(work.toolSummary) }
+            : {}),
           deliveryId: work.deliveryId,
           runId: work.runId,
           executionId: work.executionId,
@@ -1481,11 +1667,17 @@ export function createSecretaryCoordinator(
           entryIds: resolvedEntryIds,
         });
       }
+      const effectiveSummary =
+        work.toolSummary !== undefined
+          ? cloneFrozenToolSummary(work.toolSummary)
+          : buildToolSummaryFromTraces(execLookup.trace.tools ?? []);
       return Object.freeze({
         found: true,
         available: true,
         workId,
         status: work.status,
+        verificationStatus: work.verificationStatus ?? 'unverified',
+        toolSummary: effectiveSummary,
         deliveryId: work.deliveryId,
         runId: work.runId,
         executionId: work.executionId,
@@ -1524,11 +1716,18 @@ export function createSecretaryCoordinator(
       maxChars,
     });
 
+    const effectiveSummary =
+      work.toolSummary !== undefined
+        ? cloneFrozenToolSummary(work.toolSummary)
+        : buildToolSummaryFromTraces(execLookup.trace.tools ?? []);
+
     return Object.freeze({
       found: true,
       available: true,
       workId,
       status: work.status,
+      verificationStatus: work.verificationStatus ?? 'unverified',
+      toolSummary: effectiveSummary,
       deliveryId: work.deliveryId,
       runId: work.runId,
       executionId: work.executionId,
@@ -1639,7 +1838,7 @@ export function createSecretaryCoordinator(
         name: 'secretary_get_work_status',
         label: 'Get Delegated Work Status',
         description:
-          'Check live status for a specific delegated workId or list all works owned by this secretary session.',
+          'Check live status for a specific delegated workId or list all works owned by this secretary session. Note: status="completed" means worker execution settled (verificationStatus="unverified"); inspect toolSummary (failedCalls, failures) before concluding the task succeeded.',
         parameters: {
           type: 'object',
           properties: {
@@ -1734,7 +1933,7 @@ export function createSecretaryCoordinator(
         name: 'secretary_read_work_result',
         label: 'Read Delegated Work Result',
         description:
-          'Read the confirmed final result of a completed delegated work using its verified executionId and entryId. Supports code-point pagination.',
+          'Read the confirmed final result of a completed delegated work using its verified executionId and entryId. Supports code-point pagination. Always check verificationStatus ("unverified") and toolSummary (failedCalls, failures) alongside the text.',
         parameters: {
           type: 'object',
           properties: {
@@ -1864,10 +2063,27 @@ export function createSecretaryCoordinator(
         `profile=${item.profile}`,
         ...(item.title !== undefined ? [`title=${JSON.stringify(item.title)}`] : []),
         `status=${item.status}`,
+        ...(item.verificationStatus !== undefined
+          ? [`verificationStatus=${item.verificationStatus}`]
+          : []),
         `deliveryId=${item.deliveryId}`,
         ...(item.executionId !== undefined ? [`executionId=${item.executionId}`] : []),
         ...(item.waitingReason !== undefined ? [`waitingReason=${item.waitingReason}`] : []),
         ...(item.errorCode !== undefined ? [`errorCode=${item.errorCode}`] : []),
+        ...(item.toolSummary !== undefined
+          ? [
+              `toolCalls=${item.toolSummary.totalCalls}`,
+              `succeeded=${item.toolSummary.succeededCalls}`,
+              `failed=${item.toolSummary.failedCalls}`,
+              ...(item.toolSummary.hadToolFailures && item.toolSummary.failures.length > 0
+                ? [
+                    `failedTools=[${item.toolSummary.failures
+                      .map((f) => `${f.toolName}@${f.stage}:${f.reasonCode}`)
+                      .join(',')}]`,
+                  ]
+                : []),
+            ]
+          : []),
         `hasResult=${String(item.hasResult)}`,
       ];
       return `- ${parts.join(' ')}`;

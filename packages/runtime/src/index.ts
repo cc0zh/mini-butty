@@ -17,6 +17,7 @@ export {
   MAX_SECRETARY_RESULT_MAX_CHARS,
   MAX_SECRETARY_TASK_CHARS,
   MAX_SECRETARY_TITLE_CHARS,
+  MAX_SECRETARY_TOOL_FAILURES,
   SECRETARY_TOOL_NAMES,
   type SecretaryCoordinator,
   type SecretaryDelegateWorkInput,
@@ -30,6 +31,9 @@ export {
   type SecretaryWorkNotification,
   type SecretaryWorkSnapshot,
   type SecretaryWorkStatus,
+  type SecretaryWorkToolFailure,
+  type SecretaryWorkToolSummary,
+  type SecretaryWorkVerificationStatus,
 } from './secretary.js';
 export type {
   AgentMessage,

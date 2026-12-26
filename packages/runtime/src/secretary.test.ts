@@ -1211,4 +1211,228 @@ describe('[Module Unit & Boundary / M4.1] Validation, Unicode pagination, Owners
     expect(sessionsFinal.filter((s) => s.isLoaded)).toHaveLength(0);
     expect(existsSync(join(env.dataDir, 'runtime.lock'))).toBe(true);
   });
+
+  it('surfaces verificationStatus=unverified and toolSummary failures across status, notifications, transientContext, and readWorkResult without falsely failing execution', async () => {
+    const env = createIsolatedEnv('mb-m41-toolfail-');
+    cleanups.push(() => env.cleanup());
+
+    const allowedFile = join(env.docsDir, 'allowed-budget.txt');
+    const forbiddenFile = join(env.restrictedDir, 'secret-doc.txt');
+    const secretMarker = 'SENSITIVE_SECRET_TOKEN_98765';
+    writeFileSync(allowedFile, 'recovered:2500\n', 'utf8');
+    writeFileSync(forbiddenFile, `FORBIDDEN_${secretMarker}`, 'utf8');
+
+    const server = await startMockMagpieServer(async (ctx) => {
+      const userText = getLastWireUserText(ctx, 'openai-completions');
+      const outputs = getWireToolOutputsSinceLastUser(ctx, 'openai-completions');
+
+      // Case A: read_text_file is rejected by scope/policy, yet Worker sends a normal text reply
+      if (userText.startsWith('DENIED_THEN_NORMAL_REPLY')) {
+        if (outputs.length === 0) {
+          await sendWireToolCall(ctx, 'openai-completions', {
+            id: 'call_denied_read',
+            name: READ_TEXT_FILE_TOOL_NAME,
+            args: { path: forbiddenFile },
+          });
+          return;
+        }
+        await sendWireText(ctx, 'openai-completions', [
+          '我已经处理完毕（未读取受限文件，按常规说明回复）。',
+        ]);
+        return;
+      }
+
+      // Case B: call 1 fails (policy denied on secret file), call 2 succeeds (authorized file) -> recovery
+      if (userText.startsWith('FAIL_THEN_RECOVER')) {
+        if (outputs.length === 0) {
+          await sendWireToolCall(ctx, 'openai-completions', {
+            id: 'call_policy_deny',
+            name: READ_TEXT_FILE_TOOL_NAME,
+            args: { path: forbiddenFile },
+          });
+          return;
+        }
+        if (outputs.length === 1) {
+          await sendWireToolCall(ctx, 'openai-completions', {
+            id: 'call_recover_ok',
+            name: READ_TEXT_FILE_TOOL_NAME,
+            args: { path: allowedFile },
+          });
+          return;
+        }
+        await sendWireText(ctx, 'openai-completions', [`补救读取成功：${outputs[1]}`]);
+        return;
+      }
+
+      await sendWireText(ctx, 'openai-completions', ['Ack']);
+    });
+    servers.push(server);
+
+    const rt = await createSessionRuntime({ dataDir: env.dataDir });
+    runtimes.push(rt);
+
+    const readScope = createReadResourceScope({ files: [allowedFile] });
+    const coordinator = createSecretaryCoordinator({
+      runtime: rt,
+      workerProfiles: {
+        scope_denied_worker: {
+          createWorkerOptions: () => ({
+            magpie: {
+              baseUrl: server.baseUrl,
+              api: 'openai-completions',
+              modelId: 'mock-model',
+              apiKey: 'mock-key',
+            },
+            tools: [createReadTextFileTool({ scope: readScope })],
+            policy: { allowedTools: [READ_TEXT_FILE_TOOL_NAME] },
+          }),
+        },
+        policy_recover_worker: {
+          createWorkerOptions: () => ({
+            magpie: {
+              baseUrl: server.baseUrl,
+              api: 'openai-completions',
+              modelId: 'mock-model',
+              apiKey: 'mock-key',
+            },
+            tools: [createReadTextFileTool({ scope: readScope })],
+            policy: {
+              allowedTools: [READ_TEXT_FILE_TOOL_NAME],
+              authorize: (ctx) => {
+                const rawPath = (ctx.args as { path?: unknown } | undefined)?.path;
+                if (typeof rawPath === 'string' && rawPath.includes('secret-doc')) {
+                  return { allowed: false, code: 'POLICY_DENIED' };
+                }
+                return { allowed: true };
+              },
+            },
+            redaction: { secretValues: [secretMarker] },
+          }),
+        },
+      },
+    });
+    coordinators.push(coordinator);
+
+    const owner: SecretaryOwnerIdentity = {
+      projectId: 'proj-tf',
+      sessionId: 'sec-tf',
+      workspace: env.root,
+    };
+    await rt.createSession({
+      sessionId: owner.sessionId,
+      project: { projectId: owner.projectId, workspace: owner.workspace },
+      magpie: {
+        baseUrl: server.baseUrl,
+        api: 'openai-completions',
+        modelId: 'mock-model',
+        apiKey: 'mock-key',
+      },
+      tools: coordinator.createSecretaryTools(owner),
+      policy: { allowedTools: [...SECRETARY_TOOL_NAMES] },
+    });
+
+    // 1. Denied read_text_file + normal text reply -> settled 'completed', but unverified + tool failures visible
+    const notifADeferred = createDeferred<SecretaryWorkNotification>();
+    const unsubA = coordinator.subscribe(owner, (n) => {
+      if (n.profile === 'scope_denied_worker' && n.status === 'completed') {
+        notifADeferred.resolve(n);
+      }
+    });
+    const workA = await coordinator.delegateWork(owner, {
+      profile: 'scope_denied_worker',
+      task: 'DENIED_THEN_NORMAL_REPLY',
+      title: '读取受限文件对照',
+    });
+    const notifA = await withTimeout(notifADeferred.promise, 5000, 'workA settled');
+    unsubA();
+
+    // Status & Notification still reflect execution settled & readable, NEVER misrepresenting verified success
+    expect(notifA.status).toBe('completed');
+    expect(notifA.hasResult).toBe(true);
+    expect(notifA.verificationStatus).toBe('unverified');
+    expect(notifA.toolSummary).toMatchObject({
+      totalCalls: 1,
+      succeededCalls: 0,
+      failedCalls: 1,
+      hadToolFailures: true,
+    });
+    expect(notifA.toolSummary?.failures).toHaveLength(1);
+    expect(notifA.toolSummary?.failures[0]?.toolName).toBe(READ_TEXT_FILE_TOOL_NAME);
+
+    const statusA = coordinator.getWorkStatus(owner, workA.workId);
+    expect(statusA).toMatchObject({
+      status: 'completed',
+      hasResult: true,
+      verificationStatus: 'unverified',
+      toolSummary: {
+        totalCalls: 1,
+        succeededCalls: 0,
+        failedCalls: 1,
+        hadToolFailures: true,
+      },
+    });
+
+    const transientA = coordinator.buildTransientContext(owner);
+    expect(transientA?.content).toContain('verificationStatus=unverified');
+    expect(transientA?.content).toContain('failed=1');
+    expect(transientA?.content).toContain(READ_TEXT_FILE_TOOL_NAME);
+    expect(transientA?.content).not.toContain(secretMarker);
+
+    const readA = await coordinator.readWorkResult(owner, { workId: workA.workId });
+    expect(readA).toMatchObject({
+      found: true,
+      available: true,
+      status: 'completed',
+      verificationStatus: 'unverified',
+      text: '我已经处理完毕（未读取受限文件，按常规说明回复）。',
+      toolSummary: {
+        totalCalls: 1,
+        succeededCalls: 0,
+        failedCalls: 1,
+        hadToolFailures: true,
+      },
+    });
+
+    // 2. Policy rejection on call 1 followed by successful recovery on call 2
+    const notifBDeferred = createDeferred<SecretaryWorkNotification>();
+    const unsubB = coordinator.subscribe(owner, (n) => {
+      if (n.profile === 'policy_recover_worker' && n.status === 'completed') {
+        notifBDeferred.resolve(n);
+      }
+    });
+    const workB = await coordinator.delegateWork(owner, {
+      profile: 'policy_recover_worker',
+      task: 'FAIL_THEN_RECOVER',
+      title: '失败后补救读取',
+    });
+    const notifB = await withTimeout(notifBDeferred.promise, 5000, 'workB settled');
+    unsubB();
+
+    expect(notifB.status).toBe('completed');
+    expect(notifB.verificationStatus).toBe('unverified');
+    expect(notifB.toolSummary).toMatchObject({
+      totalCalls: 2,
+      succeededCalls: 1,
+      failedCalls: 1,
+      rejectedBeforeExecutionCalls: 1,
+      hadToolFailures: true,
+      failures: [
+        {
+          toolName: READ_TEXT_FILE_TOOL_NAME,
+          enteredExecution: false,
+          stage: 'policy',
+          reasonCode: 'POLICY_DENIED',
+        },
+      ],
+    });
+
+    const readB = await coordinator.readWorkResult(owner, { workId: workB.workId });
+    expect(readB.available).toBe(true);
+    expect(readB.verificationStatus).toBe('unverified');
+    expect(readB.text).toContain('recovered:2500');
+    expect(readB.toolSummary?.succeededCalls).toBe(1);
+    expect(readB.toolSummary?.failedCalls).toBe(1);
+    expect(JSON.stringify(notifB)).not.toContain(secretMarker);
+    expect(JSON.stringify(readB)).not.toContain(secretMarker);
+  });
 });
