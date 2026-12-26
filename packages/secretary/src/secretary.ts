@@ -3,6 +3,10 @@ import { join } from 'node:path';
 import type {
   EngineCompactOptions,
   EngineCompactResult,
+  HostToolInput,
+  HostToolRegistration,
+  ToolExecutionPolicyContext,
+  ToolPolicyDecision,
   TransientContextItem,
 } from '@mini-butty/engine';
 import {
@@ -10,20 +14,46 @@ import {
   type PersistedSessionSummary,
   type RuntimeDeliveryReceipt,
   type RuntimeEvent,
+  type RuntimeRunOrigin,
   type RuntimeSendOptions,
   type RuntimeSendResult,
   type RuntimeSession,
   type RuntimeStopExecutionResult,
+  type RuntimeToolContext,
+  type RuntimeTransientContextResolveContext,
   type RuntimeWithdrawResult,
   type SessionGoal,
   type SessionRuntime,
 } from '@mini-butty/runtime';
 import { SecretaryError } from './errors.js';
 import {
+  buildBackgroundWakeupTransientContext,
+  buildQuestionFeedbackDedupeKey,
+  buildReportFeedbackDedupeKey,
+  buildUserDeliveryWithLiveVerification,
+  deriveTriggerOutcomeFromStage,
+  type ResolvedProactiveFeedbackConfig,
+  reconcileFeedbackAndQuestionsOnOpen,
+  resolveProactiveFeedbackConfig,
+  summarizeStageVerificationForFeedback,
+  validateFeedbackForCurrentStore,
+} from './feedback.js';
+import {
   buildSecretaryHostPrompt,
   buildWorkerRuntimeHostOptions,
   SECRETARY_TOOL_NAMES,
 } from './prompts.js';
+import {
+  buildBoundedPendingQuestionsContext,
+  createListQuestionsTool,
+  createSessionAnswerTool,
+  createSharedAskUserTool,
+  createSilenceTurnTool,
+  evaluateQuestionActionability,
+  type QuestionToolCoordinator,
+  type ResolvedQuestionRoutingConfig,
+  resolveQuestionRoutingConfig,
+} from './questions.js';
 import {
   buildStageFromBuffer,
   getCurrentStage,
@@ -54,7 +84,10 @@ import {
 } from './requirements.js';
 import {
   acquireSecretaryLock,
+  appendBoundedFeedback,
+  appendBoundedQuestion,
   appendBoundedStage,
+  appendBoundedUserDelivery,
   isPlainObject,
   SECRETARY_RUNTIME_SUBDIR,
   type SecretaryLockHandle,
@@ -79,14 +112,21 @@ import {
   type SecretaryToolCoordinator,
 } from './tools.js';
 import type {
+  AnswerQuestionOptions,
+  AnswerQuestionResult,
   CancelWorkOptions,
   CancelWorkResult,
   CreateSecretaryAppOptions,
+  ListPendingQuestionsOptions,
+  ListUserDeliveriesOptions,
   OpenSecretaryAppOptions,
   PauseWorkOptions,
   PauseWorkResult,
+  PersistedFeedbackItem,
   PersistedManagedWorkerRecord,
+  PersistedQuestionRecord,
   PersistedRequirementRevision,
+  PersistedUserDeliveryRecord,
   PersistedWorkerStageRecord,
   ReadWorkProcessOptions,
   ReadWorkResultOptions,
@@ -95,7 +135,13 @@ import type {
   SecretaryApp,
   SecretaryAppOptionsBase,
   SecretaryCloseResult,
+  SecretaryFeedbackOverview,
+  SecretaryQuestionSummary,
   SecretaryToolFailureSummary,
+  SecretaryToolName,
+  SecretaryUserDelivery,
+  SecretaryUserDeliveryListener,
+  SecretaryUserDeliverySourceRef,
   SecretaryWorkDetail,
   SecretaryWorkerSummary,
   SecretaryWorkOverview,
@@ -107,6 +153,30 @@ import type {
   WorkerProfileRegistry,
 } from './types.js';
 import { buildBoundedWorkIndexWithIncluded, sortWorkerSummaries } from './workIndex.js';
+
+const BACKGROUND_FORBIDDEN_TOOLS = new Set<SecretaryToolName>([
+  'delegate_work',
+  'continue_work',
+  'revise_work',
+  'retry_work',
+  'pause_work',
+  'resume_work',
+  'cancel_work',
+  'withdraw_work_delivery',
+  'stop_worker_execution',
+  'set_work_focus',
+]);
+
+interface ActiveBackgroundTurn {
+  readonly executionId?: string;
+  readonly deliveryId: string;
+  readonly runId: string;
+  readonly observedWorkers: Map<string, TurnObservedWorkerSnapshot>;
+  readonly batchFeedbackIds: string[];
+  readonly askedQuestionIds: string[];
+  readonly answeredQuestionIds: string[];
+  silenced: boolean;
+}
 
 interface DelegationOrderSlot {
   readonly orderIndex: number;
@@ -153,6 +223,8 @@ function validateBaseOptions(options: SecretaryAppOptionsBase): {
   readonly workspace: string;
   readonly workerProfiles: WorkerProfileRegistry;
   readonly defaultWorkerProfileRef?: string;
+  readonly proactiveConfig: ResolvedProactiveFeedbackConfig;
+  readonly questionConfig: ResolvedQuestionRoutingConfig;
 } {
   if (!isPlainObject(options)) {
     throw new SecretaryError('INVALID_CONFIG', 'Secretary app options object is required.');
@@ -180,11 +252,18 @@ function validateBaseOptions(options: SecretaryAppOptionsBase): {
       );
     }
   }
+  if (options.onUserDelivery !== undefined && typeof options.onUserDelivery !== 'function') {
+    throw new SecretaryError('INVALID_CONFIG', 'onUserDelivery must be a function when provided.');
+  }
+  const proactiveConfig = resolveProactiveFeedbackConfig(options.proactiveFeedback);
+  const questionConfig = resolveQuestionRoutingConfig(options.questionRouting);
   return {
     dataDir,
     projectId,
     workspace,
     workerProfiles,
+    proactiveConfig,
+    questionConfig,
     ...(defaultWorkerProfileRef !== undefined ? { defaultWorkerProfileRef } : {}),
   };
 }
@@ -215,6 +294,8 @@ class SecretaryAppImpl implements SecretaryApp {
   readonly #options: SecretaryAppOptionsBase;
   readonly #workerProfiles: WorkerProfileRegistry;
   readonly #defaultWorkerProfileRef?: string;
+  readonly #proactiveConfig: ResolvedProactiveFeedbackConfig;
+  readonly #questionConfig: ResolvedQuestionRoutingConfig;
 
   #mainSession: RuntimeSession;
   readonly #openWorkers = new Map<string, RuntimeSession>();
@@ -223,6 +304,8 @@ class SecretaryAppImpl implements SecretaryApp {
 
   readonly #trustedMainTurns = new Map<string, string>();
   #activeMainTurn: ActiveMainTurn | undefined;
+  #activeBackgroundTurn: ActiveBackgroundTurn | undefined;
+  #activeMainOrigin: RuntimeRunOrigin | undefined;
 
   readonly #pendingDeliveries = new Map<string, PendingDeliveryBuffer>();
   readonly #executionToDelivery = new Map<string, string>();
@@ -236,6 +319,12 @@ class SecretaryAppImpl implements SecretaryApp {
   >();
   readonly #continuationToStageDelivery = new Map<string, string>();
   readonly #pendingResultPromises = new Set<Promise<void>>();
+  readonly #enqueuedFeedbackKeys = new Set<string>();
+  readonly #silencedExecutions = new Map<string, string>();
+  readonly #userDeliveryListeners = new Set<SecretaryUserDeliveryListener>();
+  #wakeupTimer: ReturnType<typeof setImmediate> | undefined;
+  #backgroundDispatchInFlight = false;
+  #consecutiveBackgroundFailures = 0;
   readonly #unreconciledStageErrors = new Map<
     string,
     { readonly deliveryId: string; readonly stageVersion: number; readonly reason: string }
@@ -257,6 +346,8 @@ class SecretaryAppImpl implements SecretaryApp {
     readonly options: SecretaryAppOptionsBase;
     readonly workerProfiles: WorkerProfileRegistry;
     readonly defaultWorkerProfileRef?: string;
+    readonly proactiveConfig: ResolvedProactiveFeedbackConfig;
+    readonly questionConfig: ResolvedQuestionRoutingConfig;
     readonly subscribeFirst: (handler: (event: RuntimeEvent) => void) => () => void;
   }) {
     this.#dataDir = params.dataDir;
@@ -269,10 +360,19 @@ class SecretaryAppImpl implements SecretaryApp {
     this.#mainSession = params.mainSession;
     this.#options = params.options;
     this.#workerProfiles = params.workerProfiles;
+    this.#proactiveConfig = params.proactiveConfig;
+    this.#questionConfig = params.questionConfig;
+    if (params.options.onUserDelivery) {
+      this.#userDeliveryListeners.add(params.options.onUserDelivery);
+    }
     if (params.defaultWorkerProfileRef !== undefined) {
       this.#defaultWorkerProfileRef = params.defaultWorkerProfileRef;
     }
     this.#unsubscribe = params.subscribeFirst((event) => this.#onRuntimeEvent(event));
+  }
+
+  onAppInitialized(): void {
+    this.#maybeScheduleBackgroundWakeup();
   }
 
   get dataDir(): string {
@@ -351,6 +451,669 @@ class SecretaryAppImpl implements SecretaryApp {
     return stage?.deliveryId;
   }
 
+  #invalidateWorkerOpenItemsInDraft(
+    draft: {
+      pendingFeedbacks?: PersistedFeedbackItem[];
+      questions?: PersistedQuestionRecord[];
+    },
+    sessionId: string,
+    reason: string,
+    now: string
+  ): void {
+    if (draft.pendingFeedbacks) {
+      draft.pendingFeedbacks = draft.pendingFeedbacks.map((fb) => {
+        if (fb.sourceSessionId === sessionId && fb.status === 'pending') {
+          return {
+            ...fb,
+            status: 'superseded' as const,
+            invalidationReason: reason,
+            updatedAt: now,
+            resolvedAt: now,
+          };
+        }
+        return fb;
+      });
+    }
+    if (draft.questions) {
+      draft.questions = draft.questions.map((q) => {
+        const matchesWorker =
+          (q.askerRole === 'worker' && q.sourceSessionId === sessionId) ||
+          (q.askerRole === 'secretary' && q.targetSessionId === sessionId);
+        if (
+          matchesWorker &&
+          (q.status === 'pending_secretary' ||
+            q.status === 'escalated_to_user' ||
+            q.status === 'pending_user')
+        ) {
+          return {
+            ...q,
+            status: 'superseded' as const,
+            invalidationReason: reason,
+            updatedAt: now,
+          };
+        }
+        return q;
+      });
+    }
+  }
+
+  #emitUserDelivery(record: PersistedUserDeliveryRecord): boolean {
+    const view = buildUserDeliveryWithLiveVerification(record, this.#store.getSnapshot());
+    let presented = false;
+    for (const listener of [...this.#userDeliveryListeners]) {
+      try {
+        const res = listener(view);
+        if (res && typeof (res as PromiseLike<void>).then === 'function') {
+          void (res as Promise<void>).catch(() => undefined);
+        }
+        presented = true;
+      } catch {
+        // Isolate subscriber throw from host execution and sibling subscribers.
+      }
+    }
+    return presented;
+  }
+
+  #maybeScheduleBackgroundWakeup(): void {
+    if (
+      this.#closed ||
+      !this.#proactiveConfig.enabled ||
+      this.#wakeupTimer !== undefined ||
+      this.#backgroundDispatchInFlight ||
+      this.#consecutiveBackgroundFailures >= this.#proactiveConfig.maxBackgroundRetries
+    ) {
+      return;
+    }
+    if (
+      this.#mainSession.isUnloaded ||
+      this.#mainSession.status !== 'idle' ||
+      this.#mainSession.isBusy ||
+      this.#mainSession.queueLength > 0
+    ) {
+      return;
+    }
+    const snap = this.#store.getSnapshot();
+    const hasPending = (snap.pendingFeedbacks ?? []).some((fb) => fb.status === 'pending');
+    if (!hasPending) {
+      return;
+    }
+
+    this.#wakeupTimer = setImmediate(() => {
+      this.#wakeupTimer = undefined;
+      void this.#runScheduledBackgroundWakeup();
+    });
+  }
+
+  async #runScheduledBackgroundWakeup(): Promise<void> {
+    if (
+      this.#closed ||
+      !this.#proactiveConfig.enabled ||
+      this.#backgroundDispatchInFlight ||
+      this.#consecutiveBackgroundFailures >= this.#proactiveConfig.maxBackgroundRetries
+    ) {
+      return;
+    }
+    if (
+      this.#mainSession.isUnloaded ||
+      this.#mainSession.status !== 'idle' ||
+      this.#mainSession.isBusy ||
+      this.#mainSession.queueLength > 0
+    ) {
+      return;
+    }
+
+    this.#backgroundDispatchInFlight = true;
+    try {
+      const mainSummary = await this.getMainSessionSummary().catch(() => undefined);
+      if (
+        mainSummary?.status !== 'idle' ||
+        mainSummary.isBusy ||
+        mainSummary.queueLength > 0 ||
+        this.#closed
+      ) {
+        return;
+      }
+
+      // Re-validate pending feedbacks and prune any superseded ones before waking the LLM.
+      let validPendingCount = 0;
+      await this.#store.mutate((draft) => {
+        if (!draft.pendingFeedbacks || draft.pendingFeedbacks.length === 0) {
+          return;
+        }
+        const now = new Date().toISOString();
+        let changed = false;
+        draft.pendingFeedbacks = draft.pendingFeedbacks.map((fb) => {
+          if (fb.status !== 'pending') {
+            return fb;
+          }
+          const check = validateFeedbackForCurrentStore(fb, draft);
+          if (!check.valid) {
+            changed = true;
+            return {
+              ...fb,
+              status: 'superseded' as const,
+              invalidationReason: check.reason,
+              updatedAt: now,
+              resolvedAt: now,
+            };
+          }
+          validPendingCount += 1;
+          return fb;
+        });
+        if (!changed && validPendingCount === 0) {
+          return;
+        }
+      });
+
+      if (
+        validPendingCount === 0 ||
+        this.#closed ||
+        this.#mainSession.isBusy ||
+        this.#mainSession.queueLength > 0 ||
+        this.#mainSession.status !== 'idle'
+      ) {
+        return;
+      }
+
+      await this.#mainSession.deliverBackground();
+    } catch {
+      // Session busy/interrupted/closed — will re-evaluate on next idle/event.
+    } finally {
+      this.#backgroundDispatchInFlight = false;
+    }
+  }
+
+  #scheduleReportFeedbackEnqueue(sessionId: string, deliveryId: string): void {
+    if (this.#closed || !this.#proactiveConfig.enabled) {
+      return;
+    }
+    const task = (async () => {
+      const snap = this.#store.getSnapshot();
+      const worker = snap.workers[sessionId];
+      if (!worker || getWorkerLifecycleStatus(worker) === 'cancelled') {
+        return;
+      }
+      const stage = getCurrentStage(worker);
+      if (!stage || stage.deliveryId !== deliveryId || stage.settlement === 'pending') {
+        return;
+      }
+      const reqVer = getWorkerRequirementVersion(worker);
+      if (getStageRequirementVersion(stage) !== reqVer) {
+        return;
+      }
+
+      if (stage.externalWaitRequested === true && stage.outcome === 'completed') {
+        this.#maybeScheduleBackgroundWakeup();
+        return;
+      }
+
+      if (
+        stage.settlement === 'cancelled_pre_exec' &&
+        (getWorkerLifecycleStatus(worker) === 'paused' ||
+          stage.reasonCode === 'delivery_withdrawn' ||
+          stage.reasonCode === 'EXECUTION_STOPPED')
+      ) {
+        return;
+      }
+      if (stage.outcome === 'aborted' && stage.reasonCode === 'EXECUTION_STOPPED') {
+        return;
+      }
+
+      const triggerOutcome = deriveTriggerOutcomeFromStage(worker);
+      if (!triggerOutcome || triggerOutcome === 'question') {
+        return;
+      }
+
+      const dedupeKey = buildReportFeedbackDedupeKey({
+        sessionId: worker.sessionId,
+        requirementVersion: reqVer,
+        stageVersion: stage.stageVersion,
+        ...(stage.executionId !== undefined ? { executionId: stage.executionId } : {}),
+        deliveryId: stage.deliveryId,
+      });
+      if (this.#enqueuedFeedbackKeys.has(dedupeKey)) {
+        return;
+      }
+      this.#enqueuedFeedbackKeys.add(dedupeKey);
+
+      const resultView = await this.#resolveWorkResult(worker).catch(() => undefined);
+      if (this.#closed) {
+        return;
+      }
+
+      const previewText =
+        resultView?.goalResult?.claim.summary ??
+        (resultView && resultView.messages.length > 0
+          ? resultView.messages.map((m) => m.text).join(' ')
+          : resultView?.reason);
+
+      const verificationStatus = resultView?.verificationStatus ?? 'unverified_no_result';
+      const now = new Date().toISOString();
+
+      const inserted = await this.#store.mutate((draft) => {
+        const latestWorker = draft.workers[sessionId];
+        if (!latestWorker || getWorkerLifecycleStatus(latestWorker) === 'cancelled') {
+          return false;
+        }
+        const latestStage = getCurrentStage(latestWorker);
+        if (!latestStage || latestStage.stageVersion !== stage.stageVersion) {
+          return false;
+        }
+        if (getWorkerRequirementVersion(latestWorker) !== reqVer) {
+          return false;
+        }
+        if ((draft.pendingFeedbacks ?? []).some((f) => f.dedupeKey === dedupeKey)) {
+          return false;
+        }
+        const summaryPreview = summarizeStageVerificationForFeedback({
+          worker: latestWorker,
+          verificationStatus,
+          ...(previewText !== undefined ? { previewText } : {}),
+        });
+        const item: PersistedFeedbackItem = {
+          feedbackId: `fb-${randomUUID()}`,
+          dedupeKey,
+          kind: 'report',
+          sourceSessionId: latestWorker.sessionId,
+          assignmentSeq: latestWorker.assignmentSeq,
+          title: latestWorker.title,
+          requirementVersion: reqVer,
+          stageVersion: latestStage.stageVersion,
+          deliveryId: latestStage.deliveryId,
+          ...(latestStage.executionId !== undefined
+            ? { executionId: latestStage.executionId }
+            : {}),
+          triggerOutcome,
+          verificationStatus,
+          summaryPreview,
+          toolFailures: mergeToolFailures([], latestStage.toolFailures),
+          status: 'pending',
+          attempts: 0,
+          createdAt: now,
+          updatedAt: now,
+        };
+        draft.pendingFeedbacks = appendBoundedFeedback(draft.pendingFeedbacks, item);
+        return true;
+      });
+
+      if (inserted) {
+        this.#consecutiveBackgroundFailures = 0;
+        this.#maybeScheduleBackgroundWakeup();
+      }
+    })()
+      .catch(() => {
+        // Non-fatal; startup reconciliation catches unrecorded stages.
+      })
+      .finally(() => {
+        this.#pendingResultPromises.delete(task);
+      });
+
+    this.#pendingResultPromises.add(task);
+  }
+
+  #scheduleBackgroundTurnFinalization(
+    bgTurn: ActiveBackgroundTurn,
+    event: Extract<RuntimeEvent, { type: 'run_settled' }>
+  ): void {
+    const task = (async () => {
+      const execId = event.executionId ?? bgTurn.executionId;
+      const now = new Date().toISOString();
+
+      if (event.executed === false) {
+        await this.#store.mutate((draft) => {
+          if (!draft.pendingFeedbacks) return;
+          const batchSet = new Set(bgTurn.batchFeedbackIds);
+          draft.pendingFeedbacks = draft.pendingFeedbacks.map((fb) => {
+            if (!batchSet.has(fb.feedbackId) || fb.status !== 'processing') {
+              return fb;
+            }
+            const copy = { ...fb, status: 'pending' as const, updatedAt: now };
+            delete copy.processingExecutionId;
+            return copy;
+          });
+        });
+        this.#maybeScheduleBackgroundWakeup();
+        return;
+      }
+
+      const silencedReason = execId ? this.#silencedExecutions.get(execId) : undefined;
+      if (execId) {
+        this.#silencedExecutions.delete(execId);
+      }
+      if (silencedReason !== undefined && bgTurn.askedQuestionIds.length === 0) {
+        await this.#store.mutate((draft) => {
+          if (!draft.pendingFeedbacks) return;
+          const batchSet = new Set(bgTurn.batchFeedbackIds);
+          const qById = new Map((draft.questions ?? []).map((q) => [q.questionId, q]));
+          draft.pendingFeedbacks = draft.pendingFeedbacks.map((fb) => {
+            if (!batchSet.has(fb.feedbackId) || fb.status !== 'processing') {
+              return fb;
+            }
+            const q = fb.questionId ? qById.get(fb.questionId) : undefined;
+            const resolved = q?.status === 'answered';
+            const copy = {
+              ...fb,
+              status: resolved ? ('resolved_by_secretary' as const) : ('silenced' as const),
+              updatedAt: now,
+              resolvedAt: now,
+            };
+            delete copy.processingExecutionId;
+            return copy;
+          });
+        });
+        this.#consecutiveBackgroundFailures = 0;
+        this.#maybeScheduleBackgroundWakeup();
+        return;
+      }
+
+      if (event.settled && !event.interrupted && event.outcome === 'completed' && execId) {
+        let execText = '';
+        const execMsgs = await this.#runtime
+          .readExecutionMessages({
+            projectId: this.#projectId,
+            sessionId: this.#secretarySessionId,
+            workspace: this.#workspace,
+            executionId: execId,
+            ...(event.deliveryId !== undefined ? { deliveryId: event.deliveryId } : {}),
+            previewMaxChars: 4_000,
+            pageMaxChars: 24_000,
+          })
+          .catch(() => undefined);
+        if (execMsgs?.status === 'resolved' && execMsgs.items.length > 0) {
+          execText = execMsgs.items
+            .map((m) => m.text)
+            .join('\n\n')
+            .trim();
+        }
+
+        let createdDelivery: PersistedUserDeliveryRecord | undefined;
+        let retryNeeded = false;
+
+        await this.#store.mutate((draft) => {
+          const batchSet = new Set(bgTurn.batchFeedbackIds);
+          const qById = new Map((draft.questions ?? []).map((q) => [q.questionId, q]));
+          const validReports: PersistedFeedbackItem[] = [];
+          const validEscalated: PersistedFeedbackItem[] = [];
+          const answeredBySecIds = new Set<string>();
+          const invalidatedInfos: string[] = [];
+          const invalidatedSessionIds = new Set<string>();
+
+          for (const fb of draft.pendingFeedbacks ?? []) {
+            if (!batchSet.has(fb.feedbackId) || fb.status !== 'processing') {
+              continue;
+            }
+            if (fb.kind === 'question' && fb.questionId) {
+              const q = qById.get(fb.questionId);
+              if (q?.status === 'answered') {
+                answeredBySecIds.add(fb.feedbackId);
+                continue;
+              }
+            }
+            const check = validateFeedbackForCurrentStore(fb, draft);
+            if (!check.valid) {
+              invalidatedInfos.push(`[#${fb.assignmentSeq} ${fb.title}: ${check.reason}]`);
+              invalidatedSessionIds.add(fb.sourceSessionId);
+              continue;
+            }
+            if (fb.kind === 'question') {
+              validEscalated.push(fb);
+            } else {
+              validReports.push(fb);
+            }
+          }
+
+          const askedQs = (draft.questions ?? []).filter(
+            (q) => bgTurn.askedQuestionIds.includes(q.questionId) && q.status === 'pending_user'
+          );
+
+          const hasUserVisibleItems = validReports.length > 0 || askedQs.length > 0;
+
+          if (!hasUserVisibleItems) {
+            // Either all items were answered by secretary directly or became superseded mid-turn.
+            draft.pendingFeedbacks = (draft.pendingFeedbacks ?? []).map((fb) => {
+              if (!batchSet.has(fb.feedbackId) || fb.status !== 'processing') {
+                return fb;
+              }
+              if (answeredBySecIds.has(fb.feedbackId)) {
+                const copy = {
+                  ...fb,
+                  status: 'resolved_by_secretary' as const,
+                  updatedAt: now,
+                  resolvedAt: now,
+                };
+                delete copy.processingExecutionId;
+                return copy;
+              }
+              const check = validateFeedbackForCurrentStore(fb, draft);
+              if (!check.valid) {
+                const copy = {
+                  ...fb,
+                  status: 'superseded' as const,
+                  invalidationReason: check.reason,
+                  updatedAt: now,
+                  resolvedAt: now,
+                };
+                delete copy.processingExecutionId;
+                return copy;
+              }
+              // Otherwise a still-valid question wasn't answered or escalated; keep pending cleanly.
+              const nextAttempts = fb.attempts + 1;
+              retryNeeded = nextAttempts <= this.#proactiveConfig.maxBackgroundRetries;
+              const copy = {
+                ...fb,
+                attempts: nextAttempts,
+                status:
+                  nextAttempts > this.#proactiveConfig.maxBackgroundRetries
+                    ? ('failed_exhausted' as const)
+                    : ('pending' as const),
+                updatedAt: now,
+              };
+              delete copy.processingExecutionId;
+              return copy;
+            });
+            return;
+          }
+
+          if (execText.length === 0 && askedQs.length === 0) {
+            // Model completed empty turn without silence_turn or ask_user -> keep pending up to retry limit.
+            draft.pendingFeedbacks = (draft.pendingFeedbacks ?? []).map((fb) => {
+              if (!batchSet.has(fb.feedbackId) || fb.status !== 'processing') {
+                return fb;
+              }
+              if (answeredBySecIds.has(fb.feedbackId)) {
+                const copy = {
+                  ...fb,
+                  status: 'resolved_by_secretary' as const,
+                  updatedAt: now,
+                  resolvedAt: now,
+                };
+                delete copy.processingExecutionId;
+                return copy;
+              }
+              const nextAttempts = fb.attempts + 1;
+              retryNeeded = nextAttempts <= this.#proactiveConfig.maxBackgroundRetries;
+              const copy = {
+                ...fb,
+                attempts: nextAttempts,
+                status:
+                  nextAttempts > this.#proactiveConfig.maxBackgroundRetries
+                    ? ('failed_exhausted' as const)
+                    : ('pending' as const),
+                updatedAt: now,
+              };
+              delete copy.processingExecutionId;
+              return copy;
+            });
+            return;
+          }
+
+          const finalText =
+            execText.length > 0
+              ? execText
+              : askedQs
+                  .map((q) =>
+                    q.assignmentSeq !== undefined
+                      ? `[#${q.assignmentSeq} ${q.workTitle ?? ''}] ${q.question}`
+                      : q.question
+                  )
+                  .join('\n');
+
+          const sourceRefs: SecretaryUserDeliverySourceRef[] = [
+            ...validReports,
+            ...validEscalated,
+          ].map((fb) => ({
+            feedbackId: fb.feedbackId,
+            ...(fb.questionId !== undefined ? { questionId: fb.questionId } : {}),
+            sessionId: fb.sourceSessionId,
+            assignmentSeq: fb.assignmentSeq,
+            requirementVersion: fb.requirementVersion,
+            stageVersion: fb.stageVersion,
+          }));
+          for (const q of askedQs) {
+            if (!sourceRefs.some((r) => r.questionId === q.questionId)) {
+              sourceRefs.push({
+                questionId: q.questionId,
+                ...(q.targetSessionId !== undefined ? { sessionId: q.targetSessionId } : {}),
+                ...(q.assignmentSeq !== undefined ? { assignmentSeq: q.assignmentSeq } : {}),
+                ...(q.requirementVersion !== undefined
+                  ? { requirementVersion: q.requirementVersion }
+                  : {}),
+                ...(q.stageVersion !== undefined ? { stageVersion: q.stageVersion } : {}),
+              });
+            }
+          }
+
+          const userDeliveryId = `udel-${randomUUID()}`;
+          const kind =
+            askedQs.length > 0 && validReports.length > 0
+              ? 'mixed'
+              : askedQs.length > 0
+                ? 'user_question'
+                : 'proactive_report';
+
+          createdDelivery = {
+            userDeliveryId,
+            executionId: execId,
+            origin: 'host_background',
+            kind,
+            text: finalText,
+            sourceRefs,
+            questionIds: askedQs.map((q) => q.questionId),
+            deliveryState: 'pending_display',
+            createdAt: now,
+            ...(invalidatedInfos.length > 0
+              ? { supersededNotice: `Superseded during processing: ${invalidatedInfos.join('; ')}` }
+              : {}),
+            ...(invalidatedSessionIds.size > 0
+              ? { supersededSourceSessionIds: [...invalidatedSessionIds] }
+              : {}),
+          };
+          draft.userDeliveries = appendBoundedUserDelivery(draft.userDeliveries, createdDelivery);
+
+          const deliveredSet = new Set([
+            ...validReports.map((f) => f.feedbackId),
+            ...validEscalated.map((f) => f.feedbackId),
+          ]);
+          draft.pendingFeedbacks = (draft.pendingFeedbacks ?? []).map((fb) => {
+            if (!batchSet.has(fb.feedbackId) || fb.status !== 'processing') {
+              return fb;
+            }
+            if (answeredBySecIds.has(fb.feedbackId)) {
+              const copy = {
+                ...fb,
+                status: 'resolved_by_secretary' as const,
+                updatedAt: now,
+                resolvedAt: now,
+              };
+              delete copy.processingExecutionId;
+              return copy;
+            }
+            if (deliveredSet.has(fb.feedbackId)) {
+              const copy = {
+                ...fb,
+                status: 'delivered_to_user' as const,
+                userDeliveryId,
+                updatedAt: now,
+                resolvedAt: now,
+              };
+              delete copy.processingExecutionId;
+              return copy;
+            }
+            const check = validateFeedbackForCurrentStore(fb, draft);
+            const copy = {
+              ...fb,
+              status: 'superseded' as const,
+              invalidationReason: check.valid ? 'unmatched_in_batch' : check.reason,
+              updatedAt: now,
+              resolvedAt: now,
+            };
+            delete copy.processingExecutionId;
+            return copy;
+          });
+        });
+
+        if (createdDelivery) {
+          this.#consecutiveBackgroundFailures = 0;
+          const presented = this.#emitUserDelivery(createdDelivery);
+          if (presented) {
+            const presentedAt = new Date().toISOString();
+            await this.#store
+              .mutate((draft) => {
+                if (!draft.userDeliveries) return;
+                draft.userDeliveries = draft.userDeliveries.map((d) =>
+                  d.userDeliveryId === createdDelivery?.userDeliveryId &&
+                  d.deliveryState === 'pending_display'
+                    ? { ...d, deliveryState: 'presented' as const, presentedAt }
+                    : d
+                );
+              })
+              .catch(() => undefined);
+          }
+        } else if (retryNeeded) {
+          this.#consecutiveBackgroundFailures += 1;
+        } else {
+          this.#consecutiveBackgroundFailures = 0;
+        }
+        this.#maybeScheduleBackgroundWakeup();
+        return;
+      }
+
+      // Background run failed, aborted, or interrupted: preserve pending feedback responsibly.
+      this.#consecutiveBackgroundFailures += 1;
+      await this.#store.mutate((draft) => {
+        if (!draft.pendingFeedbacks) return;
+        const batchSet = new Set(bgTurn.batchFeedbackIds);
+        draft.pendingFeedbacks = draft.pendingFeedbacks.map((fb) => {
+          if (!batchSet.has(fb.feedbackId) || fb.status !== 'processing') {
+            return fb;
+          }
+          const nextAttempts = event.interrupted ? fb.attempts : fb.attempts + 1;
+          const exhausted =
+            !event.interrupted && nextAttempts > this.#proactiveConfig.maxBackgroundRetries;
+          const copy = {
+            ...fb,
+            attempts: nextAttempts,
+            status: exhausted ? ('failed_exhausted' as const) : ('pending' as const),
+            updatedAt: now,
+          };
+          delete copy.processingExecutionId;
+          return copy;
+        });
+      });
+      if (!event.interrupted) {
+        this.#maybeScheduleBackgroundWakeup();
+      }
+    })()
+      .catch(() => {
+        // Non-fatal; startup reconciliation catches unfinalized items.
+      })
+      .finally(() => {
+        this.#pendingResultPromises.delete(task);
+      });
+
+    this.#pendingResultPromises.add(task);
+  }
+
   #scheduleBufferSyncToStore(sessionId: string, deliveryId: string): void {
     if (this.#closed && this.#closePromise === undefined) {
       return;
@@ -391,11 +1154,63 @@ class SecretaryAppImpl implements SecretaryApp {
           updated.settlement === 'settled' &&
           updated.executed === true &&
           updated.outcome === 'completed' &&
+          updated.externalWaitRequested !== true &&
           hasVerifiedDeliverable;
 
         if (completedCurrentStage) {
           draft.lastCompletedSessionId = sessionId;
           draft.lastCompletedAt = updated.settledAt ?? new Date().toISOString();
+        }
+
+        // Mark matching worker questions as stageSettled once the asking run completes cleanly.
+        if (
+          updated.settlement === 'settled' &&
+          updated.outcome === 'completed' &&
+          updated.externalWaitRequested === true &&
+          draft.questions
+        ) {
+          const nowIso = new Date().toISOString();
+          let settledQuestion: PersistedQuestionRecord | undefined;
+          draft.questions = draft.questions.map((q) => {
+            if (
+              q.askerRole === 'worker' &&
+              q.sourceSessionId === sessionId &&
+              !q.stageSettled &&
+              (q.deliveryId === updated.deliveryId ||
+                (updated.executionId !== undefined && q.executionId === updated.executionId))
+            ) {
+              const nextQ = { ...q, stageSettled: true, updatedAt: nowIso };
+              settledQuestion = nextQ;
+              return nextQ;
+            }
+            return q;
+          });
+          if (settledQuestion && this.#proactiveConfig.enabled) {
+            const dedupeKey = buildQuestionFeedbackDedupeKey(settledQuestion.questionId);
+            if (!(draft.pendingFeedbacks ?? []).some((f) => f.dedupeKey === dedupeKey)) {
+              draft.pendingFeedbacks = appendBoundedFeedback(draft.pendingFeedbacks, {
+                feedbackId: `fb-q-${settledQuestion.questionId}`,
+                dedupeKey,
+                kind: 'question',
+                sourceSessionId: worker.sessionId,
+                assignmentSeq: worker.assignmentSeq,
+                title: worker.title,
+                requirementVersion: getWorkerRequirementVersion(worker),
+                stageVersion: updated.stageVersion,
+                deliveryId: updated.deliveryId,
+                ...(updated.executionId !== undefined ? { executionId: updated.executionId } : {}),
+                questionId: settledQuestion.questionId,
+                triggerOutcome: 'question',
+                verificationStatus: 'question_pending',
+                summaryPreview: settledQuestion.question,
+                toolFailures: mergeToolFailures([], updated.toolFailures),
+                status: 'pending',
+                attempts: 0,
+                createdAt: nowIso,
+                updatedAt: nowIso,
+              });
+            }
+          }
         }
 
         // Background settlement MUST NEVER mutate draft.focusedSessionId!
@@ -404,6 +1219,22 @@ class SecretaryAppImpl implements SecretaryApp {
           updatedAt: new Date().toISOString(),
           stages: nextStages,
         };
+        return {
+          settledNow: updated.settlement !== 'pending',
+          autoContinuationScheduled: buffer.autoContinuationScheduled === true,
+          externalWaitRequested: updated.externalWaitRequested === true,
+        };
+      })
+      .then((res) => {
+        if (!res?.settledNow || res.autoContinuationScheduled) {
+          return;
+        }
+        if (res.externalWaitRequested) {
+          this.#consecutiveBackgroundFailures = 0;
+          this.#maybeScheduleBackgroundWakeup();
+          return;
+        }
+        this.#scheduleReportFeedbackEnqueue(sessionId, deliveryId);
       })
       .catch(() => {
         // Store closed or write error; surfaces on flush/query via reconciliation.
@@ -417,6 +1248,25 @@ class SecretaryAppImpl implements SecretaryApp {
 
     if (event.sessionId === this.#secretarySessionId) {
       if (event.type === 'run_started' && event.kind === 'prompt' && event.deliveryId) {
+        this.#activeMainOrigin = event.origin ?? 'user';
+        if (event.origin === 'host_background') {
+          if (
+            !this.#activeBackgroundTurn ||
+            this.#activeBackgroundTurn.deliveryId !== event.deliveryId
+          ) {
+            this.#activeBackgroundTurn = {
+              ...(event.executionId !== undefined ? { executionId: event.executionId } : {}),
+              deliveryId: event.deliveryId,
+              runId: event.runId,
+              observedWorkers: new Map<string, TurnObservedWorkerSnapshot>(),
+              batchFeedbackIds: [],
+              askedQuestionIds: [],
+              answeredQuestionIds: [],
+              silenced: false,
+            };
+          }
+          return;
+        }
         const originalUserRequest = this.#trustedMainTurns.get(event.deliveryId);
         if (originalUserRequest !== undefined) {
           this.#activeMainTurn = {
@@ -450,21 +1300,65 @@ class SecretaryAppImpl implements SecretaryApp {
           slot.settled = true;
           slot.resolveDone();
         }
-      } else if (event.type === 'run_settled' && event.kind === 'prompt' && event.deliveryId) {
-        if (this.#activeMainTurn?.deliveryId === event.deliveryId) {
-          this.#settleTurnDelegationSlots(this.#activeMainTurn);
-          this.#activeMainTurn = undefined;
+      } else if (event.type === 'run_settled') {
+        this.#activeMainOrigin = undefined;
+        if (event.kind === 'prompt' && event.origin === 'host_background') {
+          const bgTurn = this.#activeBackgroundTurn;
+          if (bgTurn && bgTurn.deliveryId === event.deliveryId) {
+            this.#activeBackgroundTurn = undefined;
+            this.#scheduleBackgroundTurnFinalization(bgTurn, event);
+          } else {
+            this.#maybeScheduleBackgroundWakeup();
+          }
+          return;
         }
-        this.#trustedMainTurns.delete(event.deliveryId);
+        if (event.kind === 'prompt' && event.deliveryId) {
+          if (this.#activeMainTurn?.deliveryId === event.deliveryId) {
+            this.#settleTurnDelegationSlots(this.#activeMainTurn);
+            this.#activeMainTurn = undefined;
+          }
+          this.#trustedMainTurns.delete(event.deliveryId);
+          if (event.settled && !event.interrupted) {
+            this.#consecutiveBackgroundFailures = 0;
+          }
+        }
+        if (!event.interrupted) {
+          this.#maybeScheduleBackgroundWakeup();
+        }
+      } else if (event.type === 'session_interruption_resolved') {
+        this.#consecutiveBackgroundFailures = 0;
+        this.#maybeScheduleBackgroundWakeup();
       } else if (
         (event.type === 'delivery_cancelled' || event.type === 'delivery_withdrawn') &&
         event.deliveryId
       ) {
+        if (this.#activeBackgroundTurn?.deliveryId === event.deliveryId) {
+          const bgTurn = this.#activeBackgroundTurn;
+          this.#activeBackgroundTurn = undefined;
+          void this.#store
+            .mutate((draft) => {
+              if (!draft.pendingFeedbacks) return;
+              const batchSet = new Set(bgTurn.batchFeedbackIds);
+              const now = new Date().toISOString();
+              draft.pendingFeedbacks = draft.pendingFeedbacks.map((fb) => {
+                if (!batchSet.has(fb.feedbackId) || fb.status !== 'processing') {
+                  return fb;
+                }
+                const copy = { ...fb, status: 'pending' as const, updatedAt: now };
+                delete copy.processingExecutionId;
+                return copy;
+              });
+            })
+            .catch(() => undefined);
+          this.#activeMainOrigin = undefined;
+        }
         if (this.#activeMainTurn?.deliveryId === event.deliveryId) {
           this.#settleTurnDelegationSlots(this.#activeMainTurn);
           this.#activeMainTurn = undefined;
+          this.#activeMainOrigin = undefined;
         }
         this.#trustedMainTurns.delete(event.deliveryId);
+        this.#maybeScheduleBackgroundWakeup();
       }
       return;
     }
@@ -662,6 +1556,12 @@ class SecretaryAppImpl implements SecretaryApp {
       } else {
         buffer.settlement = 'settled';
       }
+      if (event.externalWaitRequested === true) {
+        buffer.externalWaitRequested = true;
+      } else {
+        delete buffer.externalWaitRequested;
+      }
+      buffer.autoContinuationScheduled = event.autoContinuation?.status === 'scheduled';
       buffer.settledAt = event.timestamp;
 
       if (
@@ -768,6 +1668,9 @@ class SecretaryAppImpl implements SecretaryApp {
             if (res.goalSettlement.reason !== undefined) {
               currentBuf.goalSettlementReason = res.goalSettlement.reason;
             }
+          }
+          if (res.externalWaitRequested === true) {
+            currentBuf.externalWaitRequested = true;
           }
           currentBuf.settlement = res.settled ? 'settled' : 'unsettled_unknown';
         } else {
@@ -880,6 +1783,22 @@ class SecretaryAppImpl implements SecretaryApp {
     return profile;
   }
 
+  #createWorkerAskUserFactory(
+    workerSessionId: string
+  ): (
+    toolContext: RuntimeToolContext,
+    getSecretValues?: () => Iterable<string>
+  ) => HostToolRegistration {
+    return (toolContext: RuntimeToolContext, getSecretValues?: () => Iterable<string>) =>
+      createSharedAskUserTool({
+        role: 'worker',
+        workerSessionId,
+        toolContext,
+        coordinator: this.createQuestionCoordinator(),
+        ...(getSecretValues !== undefined ? { getSecretValues } : {}),
+      });
+  }
+
   async #ensureWorkerLoaded(worker: PersistedManagedWorkerRecord): Promise<RuntimeSession> {
     const existing = this.#openWorkers.get(worker.sessionId);
     if (existing && !existing.isUnloaded) {
@@ -893,6 +1812,10 @@ class SecretaryAppImpl implements SecretaryApp {
     const profile = this.#assertProfileAuthorized(worker.capabilityProfileRef);
 
     const opening = (async () => {
+      const enableAskUser =
+        this.#questionConfig.enabled &&
+        this.#questionConfig.enableForWorkers &&
+        profile.allowAskUser !== false;
       const hostOpts = buildWorkerRuntimeHostOptions({
         profileRef: worker.capabilityProfileRef,
         profile,
@@ -903,6 +1826,17 @@ class SecretaryAppImpl implements SecretaryApp {
           mode: 'open',
         },
         magpie: this.#options.workerMagpie ?? this.#options.magpie,
+        ...(enableAskUser
+          ? {
+              askUserToolFactory: (toolCtx: RuntimeToolContext) =>
+                createSharedAskUserTool({
+                  role: 'worker',
+                  workerSessionId: worker.sessionId,
+                  toolContext: toolCtx,
+                  coordinator: this.createQuestionCoordinator(),
+                }),
+            }
+          : {}),
       });
       const session = await this.#runtime.openSession({
         sessionId: worker.sessionId,
@@ -1054,6 +1988,12 @@ class SecretaryAppImpl implements SecretaryApp {
   }
 
   #getActiveOriginalUserRequest(): string {
+    if (this.#activeMainOrigin === 'host_background') {
+      throw new SecretaryError(
+        'BACKGROUND_FORBIDDEN',
+        'Background processing turns cannot invoke user-directed delegation or mutations.'
+      );
+    }
     if (!this.#activeMainTurn) {
       throw new SecretaryError(
         'DISPATCH_FAILED',
@@ -1063,13 +2003,23 @@ class SecretaryAppImpl implements SecretaryApp {
     return this.#activeMainTurn.originalUserRequest;
   }
 
+  #assertNotBackgroundTurn(requireTurnObservation: boolean): void {
+    if (requireTurnObservation && this.#activeMainOrigin === 'host_background') {
+      throw new SecretaryError(
+        'BACKGROUND_FORBIDDEN',
+        'Background processing turns cannot invoke work-mutating or focus-changing tools.'
+      );
+    }
+  }
+
   #recordObservedWorkers(workers: readonly PersistedManagedWorkerRecord[]): void {
-    const turn = this.#activeMainTurn;
-    if (!turn) {
+    const targetMap =
+      this.#activeMainTurn?.observedWorkers ?? this.#activeBackgroundTurn?.observedWorkers;
+    if (!targetMap) {
       return;
     }
     for (const w of workers) {
-      turn.observedWorkers.set(w.sessionId, toTurnObservedSnapshot(w));
+      targetMap.set(w.sessionId, toTurnObservedSnapshot(w));
     }
   }
 
@@ -1079,11 +2029,11 @@ class SecretaryAppImpl implements SecretaryApp {
     readonly expectedRequirementVersion?: number;
     readonly expectedStageVersion?: number;
   }): void {
+    const observedMap =
+      this.#activeMainTurn?.observedWorkers ?? this.#activeBackgroundTurn?.observedWorkers;
     assertWorkerVersionAndTurnObservation({
       worker: params.worker,
-      ...(this.#activeMainTurn !== undefined
-        ? { observedInTurn: this.#activeMainTurn.observedWorkers }
-        : {}),
+      ...(observedMap !== undefined ? { observedInTurn: observedMap } : {}),
       requireTurnObservation: params.requireTurnObservation,
       ...(params.expectedRequirementVersion !== undefined
         ? { expectedRequirementVersion: params.expectedRequirementVersion }
@@ -1177,6 +2127,7 @@ class SecretaryAppImpl implements SecretaryApp {
     requireTurnObservation: boolean
   ): Promise<PauseWorkResult> {
     this.#assertOpen();
+    this.#assertNotBackgroundTurn(requireTurnObservation);
     const initialWorker = await this.#requireOwnedWorker(options.sessionId);
 
     return this.#withWorkerLock(initialWorker.sessionId, async () => {
@@ -1309,6 +2260,7 @@ class SecretaryAppImpl implements SecretaryApp {
     requireTurnObservation: boolean
   ): Promise<ResumeWorkResult> {
     this.#assertOpen();
+    this.#assertNotBackgroundTurn(requireTurnObservation);
     const initialWorker = await this.#requireOwnedWorker(options.sessionId);
 
     return this.#withWorkerLock(initialWorker.sessionId, async () => {
@@ -1481,6 +2433,9 @@ class SecretaryAppImpl implements SecretaryApp {
       const brief = buildResumeDispatchBrief({
         requirementVersion: reqVer,
         effectiveRequirement,
+        ...(worker.pendingAnswerInstruction !== undefined
+          ? { pendingAnswerInstruction: worker.pendingAnswerInstruction }
+          : {}),
         ...(options.instruction !== undefined ? { instruction: options.instruction } : {}),
       });
       const sourceRequest =
@@ -1524,12 +2479,14 @@ class SecretaryAppImpl implements SecretaryApp {
           const copy = { ...latest };
           delete copy.pausedAt;
           delete copy.pauseReason;
+          delete copy.pendingAnswerInstruction;
           if (options.setFocus !== false && requireTurnObservation) {
             draft.focusedSessionId = worker.sessionId;
             if (this.#activeMainTurn) {
               this.#activeMainTurn.focusUpdatedByTurn = true;
             }
           }
+          this.#invalidateWorkerOpenItemsInDraft(draft, worker.sessionId, 'work_resumed', now);
           draft.workers[worker.sessionId] = {
             ...copy,
             lifecycleStatus: 'active',
@@ -1581,6 +2538,7 @@ class SecretaryAppImpl implements SecretaryApp {
     requireTurnObservation: boolean
   ): Promise<CancelWorkResult> {
     this.#assertOpen();
+    this.#assertNotBackgroundTurn(requireTurnObservation);
     const initialWorker = await this.#requireOwnedWorker(options.sessionId);
 
     return this.#withWorkerLock(initialWorker.sessionId, async () => {
@@ -1664,8 +2622,11 @@ class SecretaryAppImpl implements SecretaryApp {
         if (draft.focusedSessionId === worker.sessionId) {
           delete draft.focusedSessionId;
         }
+        this.#invalidateWorkerOpenItemsInDraft(draft, worker.sessionId, 'work_cancelled', now);
+        const copy = { ...withWithdrawn };
+        delete copy.pendingAnswerInstruction;
         draft.workers[worker.sessionId] = {
-          ...withWithdrawn,
+          ...copy,
           lifecycleStatus: 'cancelled',
           deferredExecution: false,
           cancelledAt: now,
@@ -1716,6 +2677,7 @@ class SecretaryAppImpl implements SecretaryApp {
     requireTurnObservation: boolean
   ): Promise<WithdrawWorkDeliveryResult> {
     this.#assertOpen();
+    this.#assertNotBackgroundTurn(requireTurnObservation);
     const initialWorker = await this.#requireOwnedWorker(sessionId);
     const trimmedDeliveryId = deliveryId.trim();
     if (
@@ -1797,6 +2759,7 @@ class SecretaryAppImpl implements SecretaryApp {
     requireTurnObservation: boolean
   ): Promise<SetWorkFocusResult> {
     this.#assertOpen();
+    this.#assertNotBackgroundTurn(requireTurnObservation);
     if (sessionId === null) {
       await this.#store.mutate((draft) => {
         delete draft.focusedSessionId;
@@ -1843,6 +2806,7 @@ class SecretaryAppImpl implements SecretaryApp {
     }
   ): Promise<RuntimeStopExecutionResult> {
     this.#assertOpen();
+    this.#assertNotBackgroundTurn(requireTurnObservation);
     const worker = await this.#requireOwnedWorker(sessionId);
     this.#assertWorkerEligibleForTurnOperation({
       worker,
@@ -1932,6 +2896,10 @@ class SecretaryAppImpl implements SecretaryApp {
 
           const workerSessionId = randomUUID();
           const deliveryId = randomUUID();
+          const enableAskUser =
+            this.#questionConfig.enabled &&
+            this.#questionConfig.enableForWorkers &&
+            profile.allowAskUser !== false;
           const hostOpts = buildWorkerRuntimeHostOptions({
             profileRef,
             profile,
@@ -1942,6 +2910,9 @@ class SecretaryAppImpl implements SecretaryApp {
               mode: 'create',
             },
             magpie: this.#options.workerMagpie ?? this.#options.magpie,
+            ...(enableAskUser
+              ? { askUserToolFactory: this.#createWorkerAskUserFactory(workerSessionId) }
+              : {}),
           });
 
           const workerSession = await this.#runtime.createSession({
@@ -2312,11 +3283,20 @@ class SecretaryAppImpl implements SecretaryApp {
                   this.#activeMainTurn.focusUpdatedByTurn = true;
                 }
               }
+              const nowIso = new Date().toISOString();
+              this.#invalidateWorkerOpenItemsInDraft(
+                draft,
+                worker.sessionId,
+                'work_continued',
+                nowIso
+              );
+              const copy = { ...latestWorker };
+              delete copy.pendingAnswerInstruction;
               draft.workers[worker.sessionId] = {
-                ...latestWorker,
+                ...copy,
                 goalMode: nextGoalMode,
                 ...(nextGoalId !== undefined ? { goalId: nextGoalId } : {}),
-                updatedAt: new Date().toISOString(),
+                updatedAt: nowIso,
                 currentStageVersion: stageVer,
                 stages: appendBoundedStage(latestWorker.stages, builtStage),
               };
@@ -2507,8 +3487,16 @@ class SecretaryAppImpl implements SecretaryApp {
                   this.#activeMainTurn.focusUpdatedByTurn = true;
                 }
               }
+              this.#invalidateWorkerOpenItemsInDraft(
+                draft,
+                worker.sessionId,
+                'requirement_revised_deferred',
+                now
+              );
+              const copy = { ...withWithdrawn };
+              delete copy.pendingAnswerInstruction;
               draft.workers[worker.sessionId] = {
-                ...withWithdrawn,
+                ...copy,
                 ...(nextGoalId !== undefined ? { goalId: nextGoalId } : {}),
                 requirementVersion: nextReqVer,
                 originalRequirement: getWorkerOriginalRequirement(withWithdrawn),
@@ -2603,8 +3591,16 @@ class SecretaryAppImpl implements SecretaryApp {
                   this.#activeMainTurn.focusUpdatedByTurn = true;
                 }
               }
+              this.#invalidateWorkerOpenItemsInDraft(
+                draft,
+                worker.sessionId,
+                'requirement_revised',
+                now
+              );
+              const copy = { ...withWithdrawn };
+              delete copy.pendingAnswerInstruction;
               draft.workers[worker.sessionId] = {
-                ...withWithdrawn,
+                ...copy,
                 ...(nextGoalId !== undefined ? { goalId: nextGoalId } : {}),
                 requirementVersion: nextReqVer,
                 originalRequirement: getWorkerOriginalRequirement(withWithdrawn),
@@ -2829,8 +3825,11 @@ class SecretaryAppImpl implements SecretaryApp {
                   this.#activeMainTurn.focusUpdatedByTurn = true;
                 }
               }
+              this.#invalidateWorkerOpenItemsInDraft(draft, worker.sessionId, 'work_retried', now);
+              const copy = { ...withWithdrawn };
+              delete copy.pendingAnswerInstruction;
               draft.workers[worker.sessionId] = {
-                ...withWithdrawn,
+                ...copy,
                 ...(nextGoalId !== undefined ? { goalId: nextGoalId } : {}),
                 deferredExecution: false,
                 updatedAt: now,
@@ -2885,15 +3884,820 @@ class SecretaryAppImpl implements SecretaryApp {
     };
   }
 
-  async buildWorkIndexForExecution(): Promise<TransientContextItem | undefined> {
+  createQuestionCoordinator(): QuestionToolCoordinator {
+    return {
+      recordWorkerQuestion: async (params) => {
+        this.#assertOpen();
+        const worker = await this.#requireOwnedWorker(params.workerSessionId);
+        const now = new Date().toISOString();
+        const questionId = `q-${randomUUID()}`;
+        const stage = getCurrentStage(worker);
+        const stageVer = stage?.stageVersion ?? worker.currentStageVersion;
+
+        let goalId = worker.goalId;
+        let goalRevision: number | undefined;
+        if (worker.goalMode === 'goal' && worker.goalId) {
+          const goal = await this.#runtime
+            .getGoal({
+              projectId: this.#projectId,
+              sessionId: worker.sessionId,
+              workspace: this.#workspace,
+              goalId: worker.goalId,
+              includeTerminal: true,
+            })
+            .catch(() => undefined);
+          if (goal) {
+            goalId = goal.goalId;
+            goalRevision = goal.revision;
+          }
+        }
+
+        await this.#store.mutate((draft) => {
+          const latestWorker = draft.workers[worker.sessionId];
+          if (!latestWorker || getWorkerLifecycleStatus(latestWorker) === 'cancelled') {
+            throw new SecretaryError(
+              'WORK_CANCELLED',
+              `Worker "${worker.sessionId}" is cancelled and cannot ask questions.`
+            );
+          }
+          const dup = (draft.questions ?? []).some(
+            (q) =>
+              q.askerRole === 'worker' &&
+              q.sourceSessionId === worker.sessionId &&
+              ((params.activeRun.executionId !== undefined &&
+                q.executionId === params.activeRun.executionId) ||
+                (params.activeRun.deliveryId !== undefined &&
+                  q.deliveryId === params.activeRun.deliveryId)) &&
+              q.status !== 'superseded' &&
+              q.status !== 'cancelled'
+          );
+          if (dup) {
+            throw new SecretaryError(
+              'QUESTION_CONFLICT',
+              `Worker "${worker.sessionId}" already recorded a question for this execution.`
+            );
+          }
+          const record: PersistedQuestionRecord = {
+            questionId,
+            askerRole: 'worker',
+            sourceSessionId: worker.sessionId,
+            assignmentSeq: latestWorker.assignmentSeq,
+            workTitle: latestWorker.title,
+            requirementVersion: getWorkerRequirementVersion(latestWorker),
+            stageVersion: stageVer,
+            ...(params.activeRun.executionId !== undefined
+              ? { executionId: params.activeRun.executionId }
+              : {}),
+            ...(params.activeRun.deliveryId !== undefined
+              ? { deliveryId: params.activeRun.deliveryId }
+              : {}),
+            toolCallId: params.toolCallId,
+            ...(goalId !== undefined ? { goalId } : {}),
+            ...(goalRevision !== undefined ? { goalRevision } : {}),
+            question: params.question,
+            ...(params.context !== undefined ? { context: params.context } : {}),
+            ...(params.options !== undefined ? { options: [...params.options] } : {}),
+            status: 'pending_secretary',
+            stageSettled: false,
+            createdAt: now,
+            updatedAt: now,
+          };
+          draft.questions = appendBoundedQuestion(draft.questions, record);
+        });
+
+        return {
+          recorded: true,
+          questionId,
+          status: 'pending_secretary',
+          routedTo: 'secretary',
+          instruction:
+            'Question recorded asynchronously. Do not call goal_complete or duplicate ask_user; stop now and await the answer.',
+        };
+      },
+
+      recordSecretaryQuestion: async (params) => {
+        this.#assertOpen();
+        const now = new Date().toISOString();
+        const questionId = `q-${randomUUID()}`;
+        const relatedKey = params.relatedQuestionId ?? '__direct__';
+
+        const created = await this.#store.mutate((draft) => {
+          const dupInRun = (draft.questions ?? []).some(
+            (q) =>
+              q.askerRole === 'secretary' &&
+              params.activeRun.executionId !== undefined &&
+              q.executionId === params.activeRun.executionId &&
+              (q.linkedWorkerQuestionId ?? '__direct__') === relatedKey &&
+              q.status === 'pending_user'
+          );
+          if (dupInRun) {
+            throw new SecretaryError(
+              'QUESTION_CONFLICT',
+              'A matching user question was already recorded in this turn.'
+            );
+          }
+
+          let targetSessionId: string | undefined;
+          let assignmentSeq: number | undefined;
+          let workTitle: string | undefined;
+          let requirementVersion: number | undefined;
+          let stageVersion: number | undefined;
+
+          if (params.relatedQuestionId !== undefined) {
+            const existingQuestions = draft.questions ?? [];
+            const idx = existingQuestions.findIndex(
+              (q) => q.questionId === params.relatedQuestionId
+            );
+            if (idx < 0) {
+              throw new SecretaryError(
+                'QUESTION_NOT_FOUND',
+                `Related question "${params.relatedQuestionId}" was not found.`
+              );
+            }
+            const workerQ = existingQuestions[idx];
+            if (workerQ?.askerRole !== 'worker') {
+              throw new SecretaryError(
+                'QUESTION_MISMATCH',
+                `Related question "${params.relatedQuestionId}" is not a worker question.`
+              );
+            }
+            if (workerQ.status !== 'pending_secretary' || !workerQ.stageSettled) {
+              throw new SecretaryError(
+                'QUESTION_NOT_PENDING',
+                `Related question "${params.relatedQuestionId}" is not pending secretary escalation (status=${workerQ.status}).`
+              );
+            }
+            const worker = draft.workers[workerQ.sourceSessionId];
+            if (!worker || getWorkerLifecycleStatus(worker) === 'cancelled') {
+              throw new SecretaryError(
+                'WORK_CANCELLED',
+                `Worker "${workerQ.sourceSessionId}" is cancelled or missing.`
+              );
+            }
+            if (
+              workerQ.requirementVersion !== undefined &&
+              getWorkerRequirementVersion(worker) !== workerQ.requirementVersion
+            ) {
+              throw new SecretaryError(
+                'REQUIREMENT_CONFLICT',
+                `Worker "${worker.sessionId}" requirementVersion changed since question was asked.`
+              );
+            }
+            if (
+              workerQ.stageVersion !== undefined &&
+              worker.currentStageVersion !== workerQ.stageVersion
+            ) {
+              throw new SecretaryError(
+                'STAGE_CONFLICT',
+                `Worker "${worker.sessionId}" stageVersion changed since question was asked.`
+              );
+            }
+
+            targetSessionId = worker.sessionId;
+            assignmentSeq = worker.assignmentSeq;
+            workTitle = worker.title;
+            requirementVersion = workerQ.requirementVersion;
+            stageVersion = workerQ.stageVersion;
+
+            const updatedWorkerQ: PersistedQuestionRecord = {
+              ...workerQ,
+              status: 'escalated_to_user',
+              escalatedToQuestionId: questionId,
+              updatedAt: now,
+            };
+            const nextQs = [...existingQuestions];
+            nextQs[idx] = updatedWorkerQ;
+            draft.questions = nextQs;
+          }
+
+          const userQuestion: PersistedQuestionRecord = {
+            questionId,
+            askerRole: 'secretary',
+            sourceSessionId: this.#secretarySessionId,
+            ...(targetSessionId !== undefined ? { targetSessionId } : {}),
+            ...(params.relatedQuestionId !== undefined
+              ? { linkedWorkerQuestionId: params.relatedQuestionId }
+              : {}),
+            ...(assignmentSeq !== undefined ? { assignmentSeq } : {}),
+            ...(workTitle !== undefined ? { workTitle } : {}),
+            ...(requirementVersion !== undefined ? { requirementVersion } : {}),
+            ...(stageVersion !== undefined ? { stageVersion } : {}),
+            ...(params.activeRun.executionId !== undefined
+              ? { executionId: params.activeRun.executionId }
+              : {}),
+            ...(params.activeRun.deliveryId !== undefined
+              ? { deliveryId: params.activeRun.deliveryId }
+              : {}),
+            toolCallId: params.toolCallId,
+            question: params.question,
+            ...(params.context !== undefined ? { context: params.context } : {}),
+            ...(params.options !== undefined ? { options: [...params.options] } : {}),
+            status: 'pending_user',
+            stageSettled: true,
+            createdAt: now,
+            updatedAt: now,
+          };
+          draft.questions = appendBoundedQuestion(draft.questions, userQuestion);
+          return userQuestion;
+        });
+
+        if (
+          this.#activeBackgroundTurn &&
+          ((params.activeRun.executionId !== undefined &&
+            this.#activeBackgroundTurn.executionId === params.activeRun.executionId) ||
+            (params.activeRun.deliveryId !== undefined &&
+              this.#activeBackgroundTurn.deliveryId === params.activeRun.deliveryId))
+        ) {
+          this.#activeBackgroundTurn.askedQuestionIds.push(created.questionId);
+        }
+
+        return {
+          recorded: true,
+          questionId: created.questionId,
+          status: 'pending_user',
+          routedTo: 'user',
+          ...(created.linkedWorkerQuestionId !== undefined
+            ? { linkedWorkerQuestionId: created.linkedWorkerQuestionId }
+            : {}),
+          instruction:
+            'Question recorded for user decision. Do not assume an answer or proceed as completed; wait for the user reply.',
+        };
+      },
+
+      answerQuestionFromTool: async (options) => {
+        const snap = this.#store.getSnapshot();
+        const existing = (snap.questions ?? []).find((q) => q.questionId === options.questionId);
+        const answeredBy: 'secretary' | 'user' =
+          this.#activeMainOrigin === 'host_background'
+            ? 'secretary'
+            : existing?.status === 'pending_user'
+              ? 'user'
+              : 'secretary';
+        const res = await this.#answerQuestionInternal(
+          options,
+          answeredBy,
+          options.activeRun?.executionId
+        );
+        if (this.#activeBackgroundTurn) {
+          this.#activeBackgroundTurn.answeredQuestionIds.push(res.questionId);
+        }
+        return res;
+      },
+
+      listQuestionsFromTool: async (options) => {
+        this.#assertOpen();
+        const snap = this.#store.getSnapshot();
+        const all = (snap.questions ?? []).map((q) => evaluateQuestionActionability(q, snap));
+        const filtered = all.filter((q) => {
+          if (options.status !== undefined) {
+            if (q.status !== options.status) return false;
+          } else if (options.includeResolved !== true) {
+            if (q.status !== 'pending_secretary' && q.status !== 'pending_user') {
+              return false;
+            }
+          }
+          if (options.sessionId !== undefined) {
+            if (
+              q.sourceSessionId !== options.sessionId &&
+              q.targetSessionId !== options.sessionId
+            ) {
+              return false;
+            }
+          }
+          return true;
+        });
+        const limit = options.limit ?? 20;
+        const items = filtered.slice(0, limit);
+        const workersToRecord = items
+          .map((q) => {
+            const wid = q.askerRole === 'worker' ? q.sourceSessionId : q.targetSessionId;
+            return wid ? snap.workers[wid] : undefined;
+          })
+          .filter((w): w is PersistedManagedWorkerRecord => w !== undefined);
+        this.#recordObservedWorkers(workersToRecord);
+        return {
+          total: filtered.length,
+          items,
+        };
+      },
+
+      silenceCurrentTurn: async (params) => {
+        this.#assertOpen();
+        if (
+          this.#activeMainOrigin !== 'host_background' ||
+          params.activeRun?.origin !== 'host_background' ||
+          !params.activeRun.executionId
+        ) {
+          throw new SecretaryError(
+            'SILENCE_FORBIDDEN',
+            'silence_turn is only allowed during host_background turns and can never silence foreground user replies.'
+          );
+        }
+        const execId = params.activeRun.executionId;
+        if (this.#activeBackgroundTurn && this.#activeBackgroundTurn.askedQuestionIds.length > 0) {
+          throw new SecretaryError(
+            'SILENCE_FORBIDDEN',
+            'Cannot silence a turn that raised a user question via ask_user.'
+          );
+        }
+        const snap = this.#store.getSnapshot();
+        if (
+          (snap.questions ?? []).some(
+            (q) => q.executionId === execId && q.status === 'pending_user'
+          )
+        ) {
+          throw new SecretaryError(
+            'SILENCE_FORBIDDEN',
+            'Cannot silence a turn with an active pending_user question.'
+          );
+        }
+        if (this.#activeBackgroundTurn) {
+          const batchIds = new Set(this.#activeBackgroundTurn.batchFeedbackIds);
+          const qById = new Map((snap.questions ?? []).map((q) => [q.questionId, q]));
+          for (const fb of snap.pendingFeedbacks ?? []) {
+            if (!batchIds.has(fb.feedbackId) || fb.kind !== 'question' || !fb.questionId) {
+              continue;
+            }
+            const q = qById.get(fb.questionId);
+            if (q && q.status === 'pending_secretary') {
+              throw new SecretaryError(
+                'SILENCE_FORBIDDEN',
+                `Cannot silence turn while worker question "${q.questionId}" remains unresolved; answer via session_answer or escalate via ask_user.`
+              );
+            }
+          }
+          this.#activeBackgroundTurn.silenced = true;
+        }
+        this.#silencedExecutions.set(execId, params.reason);
+        return {
+          silenced: true,
+          executionId: execId,
+          reason: params.reason,
+        };
+      },
+    };
+  }
+
+  async #answerQuestionInternal(
+    options: AnswerQuestionOptions,
+    answeredBy: 'secretary' | 'user' | 'host',
+    answerSourceExecutionId?: string
+  ): Promise<AnswerQuestionResult> {
+    this.#assertOpen();
+    if (
+      typeof options.questionId !== 'string' ||
+      options.questionId.includes('\0') ||
+      options.questionId.trim().length === 0
+    ) {
+      throw new SecretaryError('INVALID_CONFIG', 'questionId must be a non-empty string.');
+    }
+    if (
+      typeof options.answer !== 'string' ||
+      options.answer.includes('\0') ||
+      options.answer.trim().length === 0
+    ) {
+      throw new SecretaryError('INVALID_CONFIG', 'answer must be a non-empty string.');
+    }
+    const questionId = options.questionId.trim();
+    const answerText = options.answer.trim();
+
+    const snap0 = this.#store.getSnapshot();
+    const rawQ0 = (snap0.questions ?? []).find((q) => q.questionId === questionId);
+    if (!rawQ0) {
+      throw new SecretaryError('QUESTION_NOT_FOUND', `Question "${questionId}" was not found.`);
+    }
+    if (
+      rawQ0.status !== 'pending_secretary' &&
+      rawQ0.status !== 'escalated_to_user' &&
+      rawQ0.status !== 'pending_user'
+    ) {
+      throw new SecretaryError(
+        'QUESTION_NOT_PENDING',
+        `Question "${questionId}" is no longer pending (status="${rawQ0.status}").`
+      );
+    }
+
+    // Direct Secretary->User question (no linked worker question)
+    if (rawQ0.askerRole === 'secretary' && !rawQ0.linkedWorkerQuestionId) {
+      if (
+        options.expectedSessionId !== undefined &&
+        options.expectedSessionId !== this.#secretarySessionId
+      ) {
+        throw new SecretaryError(
+          'QUESTION_MISMATCH',
+          `Question "${questionId}" belongs to main secretary "${this.#secretarySessionId}", not "${options.expectedSessionId}".`
+        );
+      }
+      if (
+        options.expectedRequirementVersion !== undefined ||
+        options.expectedStageVersion !== undefined
+      ) {
+        throw new SecretaryError(
+          'QUESTION_MISMATCH',
+          `Question "${questionId}" is a direct secretary question without worker requirement/stage versions.`
+        );
+      }
+      const now = new Date().toISOString();
+      await this.#store.mutate((draft) => {
+        const list = draft.questions ?? [];
+        const idx = list.findIndex((q) => q.questionId === questionId);
+        if (idx < 0) {
+          throw new SecretaryError('QUESTION_NOT_FOUND', `Question "${questionId}" missing.`);
+        }
+        const cur = list[idx];
+        if (cur?.status !== 'pending_user') {
+          throw new SecretaryError(
+            'QUESTION_NOT_PENDING',
+            `Question "${questionId}" is no longer pending (status="${cur?.status ?? 'missing'}").`
+          );
+        }
+        const nextList = [...list];
+        nextList[idx] = {
+          ...cur,
+          status: 'answered',
+          answer: answerText,
+          answeredBy,
+          answeredAt: now,
+          ...(answerSourceExecutionId !== undefined ? { answerSourceExecutionId } : {}),
+          updatedAt: now,
+        };
+        draft.questions = nextList;
+      });
+      return Object.freeze({
+        questionId,
+        targetSessionId: this.#secretarySessionId,
+        askerRole: 'secretary' as const,
+        status: 'answered' as const,
+        answeredBy,
+        dispatched: false,
+        deferredWhilePaused: false,
+        answeredAt: now,
+      });
+    }
+
+    const workerQuestionId = rawQ0.linkedWorkerQuestionId ?? rawQ0.questionId;
+    const workerSessionId =
+      rawQ0.askerRole === 'worker' ? rawQ0.sourceSessionId : rawQ0.targetSessionId;
+    if (!workerSessionId) {
+      throw new SecretaryError(
+        'STORE_CORRUPT',
+        `Question "${questionId}" missing target worker sessionId.`
+      );
+    }
+    if (options.expectedSessionId !== undefined && options.expectedSessionId !== workerSessionId) {
+      throw new SecretaryError(
+        'QUESTION_MISMATCH',
+        `Question "${questionId}" targets worker "${workerSessionId}", not "${options.expectedSessionId}".`
+      );
+    }
+
+    return this.#withWorkerLock(workerSessionId, async () => {
+      const worker = await this.#requireOwnedWorker(workerSessionId);
+      const snap = this.#store.getSnapshot();
+      const qs = snap.questions ?? [];
+      const currentQ = qs.find((q) => q.questionId === questionId);
+      const workerQ = qs.find((q) => q.questionId === workerQuestionId);
+      if (!currentQ || !workerQ) {
+        throw new SecretaryError(
+          'QUESTION_NOT_FOUND',
+          `Question "${questionId}" no longer exists.`
+        );
+      }
+      if (
+        (currentQ.status !== 'pending_secretary' &&
+          currentQ.status !== 'escalated_to_user' &&
+          currentQ.status !== 'pending_user') ||
+        (workerQ.status !== 'pending_secretary' && workerQ.status !== 'escalated_to_user')
+      ) {
+        throw new SecretaryError(
+          'QUESTION_NOT_PENDING',
+          `Question "${questionId}" has already been resolved or superseded (status="${currentQ.status}").`
+        );
+      }
+      if (!workerQ.stageSettled) {
+        throw new SecretaryError(
+          'QUESTION_CONFLICT',
+          `Worker "${workerSessionId}" asking stage has not settled yet; wait before answering.`
+        );
+      }
+
+      const now = new Date().toISOString();
+      const lifecycle = getWorkerLifecycleStatus(worker);
+      if (lifecycle === 'cancelled') {
+        await this.#store.mutate((draft) => {
+          this.#invalidateWorkerOpenItemsInDraft(draft, workerSessionId, 'work_cancelled', now);
+        });
+        throw new SecretaryError(
+          'WORK_CANCELLED',
+          `Work "${workerSessionId}" has been cancelled; late answer rejected without restarting.`
+        );
+      }
+
+      const liveReqVer = getWorkerRequirementVersion(worker);
+      if (
+        options.expectedRequirementVersion !== undefined &&
+        options.expectedRequirementVersion !== liveReqVer
+      ) {
+        throw new SecretaryError(
+          'REQUIREMENT_CONFLICT',
+          `Worker "${workerSessionId}" is at requirementVersion ${liveReqVer}, expected ${options.expectedRequirementVersion}.`
+        );
+      }
+      if (workerQ.requirementVersion !== undefined && workerQ.requirementVersion !== liveReqVer) {
+        await this.#store.mutate((draft) => {
+          this.#invalidateWorkerOpenItemsInDraft(draft, workerSessionId, 'stale_requirement', now);
+        });
+        throw new SecretaryError(
+          'REQUIREMENT_CONFLICT',
+          `Question "${questionId}" was asked under requirementVersion v${workerQ.requirementVersion}, but work is now at v${liveReqVer}; late answer rejected without restarting.`
+        );
+      }
+
+      const liveStageVer = worker.currentStageVersion;
+      if (
+        options.expectedStageVersion !== undefined &&
+        options.expectedStageVersion !== liveStageVer
+      ) {
+        throw new SecretaryError(
+          'STAGE_CONFLICT',
+          `Worker "${workerSessionId}" is at stageVersion ${liveStageVer}, expected ${options.expectedStageVersion}.`
+        );
+      }
+      if (workerQ.stageVersion !== undefined && workerQ.stageVersion !== liveStageVer) {
+        await this.#store.mutate((draft) => {
+          this.#invalidateWorkerOpenItemsInDraft(draft, workerSessionId, 'stale_stage', now);
+        });
+        throw new SecretaryError(
+          'STAGE_CONFLICT',
+          `Question "${questionId}" was asked under stageVersion v${workerQ.stageVersion}, but work is now at v${liveStageVer}; late answer rejected without stopping current execution.`
+        );
+      }
+
+      const answerBrief = [
+        `[Answer to Question ${workerQ.questionId} (Requirement v${liveReqVer}, Stage v${liveStageVer})]`,
+        `Question: ${workerQ.question}`,
+        `Answer (${answeredBy}): ${answerText}`,
+        'Resume and complete the current effective requirement:',
+        getWorkerEffectiveRequirement(worker),
+      ].join('\n');
+
+      const relatedIds = new Set<string>([
+        currentQ.questionId,
+        workerQ.questionId,
+        ...(workerQ.escalatedToQuestionId ? [workerQ.escalatedToQuestionId] : []),
+      ]);
+
+      // Paused state obeys pause semantics: store answer + deferred resume without waking worker.
+      if (lifecycle === 'paused') {
+        await this.#store.mutate((draft) => {
+          const latestWorker = draft.workers[workerSessionId];
+          if (!latestWorker) {
+            throw new SecretaryError('STORE_CORRUPT', `Worker "${workerSessionId}" missing.`);
+          }
+          if (draft.questions) {
+            draft.questions = draft.questions.map((q) =>
+              relatedIds.has(q.questionId)
+                ? {
+                    ...q,
+                    status: 'answered' as const,
+                    answer: answerText,
+                    answeredBy,
+                    answeredAt: now,
+                    ...(answerSourceExecutionId !== undefined ? { answerSourceExecutionId } : {}),
+                    deferredWhilePaused: true,
+                    updatedAt: now,
+                  }
+                : q
+            );
+          }
+          if (draft.pendingFeedbacks) {
+            draft.pendingFeedbacks = draft.pendingFeedbacks.map((fb) =>
+              fb.questionId === workerQ.questionId &&
+              (fb.status === 'pending' || fb.status === 'processing')
+                ? {
+                    ...fb,
+                    status: 'resolved_by_secretary' as const,
+                    updatedAt: now,
+                    resolvedAt: now,
+                  }
+                : fb
+            );
+          }
+          draft.workers[workerSessionId] = {
+            ...latestWorker,
+            deferredExecution: true,
+            pendingAnswerInstruction: answerBrief,
+            updatedAt: now,
+          };
+        });
+
+        return Object.freeze({
+          questionId: currentQ.questionId,
+          ...(currentQ.linkedWorkerQuestionId !== undefined
+            ? { linkedWorkerQuestionId: currentQ.linkedWorkerQuestionId }
+            : {}),
+          targetSessionId: workerSessionId,
+          askerRole: currentQ.askerRole,
+          status: 'answered' as const,
+          answeredBy,
+          dispatched: false,
+          deferredWhilePaused: true,
+          stageVersion: liveStageVer,
+          requirementVersion: liveReqVer,
+          answeredAt: now,
+        });
+      }
+
+      // Active worker: re-check permissions & interruption BEFORE Goal mutation or dispatch!
+      this.#assertProfileAuthorized(worker.capabilityProfileRef);
+      const runtimeSummary = await this.#runtime.getSession({
+        projectId: this.#projectId,
+        sessionId: workerSessionId,
+        workspace: this.#workspace,
+      });
+      if (runtimeSummary?.status === 'interrupted') {
+        throw new SecretaryError(
+          'SESSION_INTERRUPTED',
+          `Worker "${workerSessionId}" is interrupted and requires explicit interruption resolution before resuming.`
+        );
+      }
+
+      const workerSession = await this.#ensureWorkerLoaded(worker);
+      if (workerSession.status === 'interrupted') {
+        throw new SecretaryError(
+          'SESSION_INTERRUPTED',
+          `Worker "${workerSessionId}" is interrupted and requires explicit interruption resolution before resuming.`
+        );
+      }
+
+      if (worker.goalMode === 'goal' && worker.goalId) {
+        const goal = await this.#runtime.getGoal({
+          projectId: this.#projectId,
+          sessionId: workerSessionId,
+          workspace: this.#workspace,
+          goalId: worker.goalId,
+          includeTerminal: true,
+        });
+        if (goal) {
+          if (goal.status === 'cancelled') {
+            throw new SecretaryError('WORK_CANCELLED', `Goal "${goal.goalId}" is cancelled.`);
+          }
+          if (goal.status === 'waiting' || goal.status === 'paused' || goal.status === 'blocked') {
+            await this.#runtime.resumeGoal({
+              projectId: this.#projectId,
+              sessionId: workerSessionId,
+              workspace: this.#workspace,
+              goalId: goal.goalId,
+              expectedRevision: goal.revision,
+            });
+          }
+        }
+      }
+
+      this.#pendingAutoContinuation.delete(workerSessionId);
+      const deliveryId = randomUUID();
+      this.#getOrCreatePendingBuffer(workerSessionId, deliveryId);
+      let receipt: RuntimeDeliveryReceipt;
+      try {
+        receipt = await workerSession.deliver(answerBrief, { deliveryId });
+      } catch (error) {
+        this.#pendingDeliveries.delete(deliveryId);
+        throw error;
+      }
+      this.#trackDeliveryReceipt(workerSessionId, receipt);
+
+      const sourceRequest = getWorkerOriginalUserRequest(worker);
+      const committedStage = await this.#store.mutate((draft) => {
+        const latestWorker = draft.workers[workerSessionId];
+        if (!latestWorker) {
+          throw new SecretaryError('STORE_CORRUPT', `Worker "${workerSessionId}" missing.`);
+        }
+        const stageVer = latestWorker.currentStageVersion + 1;
+        const buf = this.#pendingDeliveries.get(deliveryId);
+        const builtStage = buildStageFromBuffer({
+          stageVersion: stageVer,
+          requirementVersion: liveReqVer,
+          stageKind: 'answer_resume',
+          continuesStageVersion: liveStageVer,
+          deliveryId,
+          originalUserRequest: sourceRequest,
+          taskBrief: answerBrief,
+          acceptedAt: receipt.acceptedAt,
+          ...(receipt.executionId !== undefined ? { initialExecutionId: receipt.executionId } : {}),
+          initialRunId: receipt.runId,
+          ...(buf !== undefined ? { buffer: buf } : {}),
+        });
+        if (draft.questions) {
+          draft.questions = draft.questions.map((q) =>
+            relatedIds.has(q.questionId)
+              ? {
+                  ...q,
+                  status: 'answered' as const,
+                  answer: answerText,
+                  answeredBy,
+                  answeredAt: now,
+                  ...(answerSourceExecutionId !== undefined ? { answerSourceExecutionId } : {}),
+                  resumedDeliveryId: deliveryId,
+                  ...(builtStage.executionId !== undefined
+                    ? { resumedExecutionId: builtStage.executionId }
+                    : {}),
+                  resumedStageVersion: stageVer,
+                  deferredWhilePaused: false,
+                  updatedAt: now,
+                }
+              : q
+          );
+        }
+        if (draft.pendingFeedbacks) {
+          draft.pendingFeedbacks = draft.pendingFeedbacks.map((fb) =>
+            fb.questionId === workerQ.questionId &&
+            (fb.status === 'pending' || fb.status === 'processing')
+              ? {
+                  ...fb,
+                  status: 'resolved_by_secretary' as const,
+                  updatedAt: now,
+                  resolvedAt: now,
+                }
+              : fb
+          );
+        }
+        const copy = { ...latestWorker };
+        delete copy.pendingAnswerInstruction;
+        draft.workers[workerSessionId] = {
+          ...copy,
+          deferredExecution: false,
+          updatedAt: now,
+          currentStageVersion: stageVer,
+          stages: appendBoundedStage(latestWorker.stages, builtStage),
+        };
+        return builtStage;
+      });
+
+      const updated = this.#store.getSnapshot().workers[workerSessionId];
+      if (updated) {
+        this.#recordObservedWorkers([updated]);
+      }
+
+      return Object.freeze({
+        questionId: currentQ.questionId,
+        ...(currentQ.linkedWorkerQuestionId !== undefined
+          ? { linkedWorkerQuestionId: currentQ.linkedWorkerQuestionId }
+          : {}),
+        targetSessionId: workerSessionId,
+        askerRole: currentQ.askerRole,
+        status: 'answered' as const,
+        answeredBy,
+        dispatched: true,
+        deferredWhilePaused: false,
+        deliveryId,
+        ...(committedStage.executionId !== undefined
+          ? { executionId: committedStage.executionId }
+          : {}),
+        stageVersion: committedStage.stageVersion,
+        requirementVersion: liveReqVer,
+        answeredAt: now,
+      });
+    });
+  }
+
+  resolveMainTurnToolVisibility(
+    ctx: RuntimeTransientContextResolveContext
+  ): { readonly hiddenTools?: readonly string[] } | undefined {
+    this.#activeMainOrigin = ctx.origin;
+    if (ctx.origin === 'host_background') {
+      return { hiddenTools: [...BACKGROUND_FORBIDDEN_TOOLS] };
+    }
+    if (this.#proactiveConfig.enabled) {
+      return { hiddenTools: ['silence_turn'] };
+    }
+    return undefined;
+  }
+
+  authorizeMainTool(ctx: ToolExecutionPolicyContext): ToolPolicyDecision {
+    if (ctx.toolName === 'silence_turn' && this.#activeMainOrigin !== 'host_background') {
+      return { allowed: false, code: 'SILENCE_FORBIDDEN' };
+    }
+    if (
+      this.#activeMainOrigin === 'host_background' &&
+      BACKGROUND_FORBIDDEN_TOOLS.has(ctx.toolName as SecretaryToolName)
+    ) {
+      return { allowed: false, code: 'BACKGROUND_FORBIDDEN' };
+    }
+    return { allowed: true };
+  }
+
+  async resolveMainTransientContext(
+    ctx: RuntimeTransientContextResolveContext
+  ): Promise<readonly TransientContextItem[] | undefined> {
     if (this.#closed) {
       return undefined;
     }
+    this.#activeMainOrigin = ctx.origin;
     const snap = this.#store.getSnapshot();
     const workers = await Promise.all(
       Object.values(snap.workers).map((w) => this.#buildWorkerSummary(w))
     );
-    const { item, includedWorkers } = buildBoundedWorkIndexWithIncluded({
+    const { item: indexItem, includedWorkers } = buildBoundedWorkIndexWithIncluded({
       workers,
       availableProfileRefs: Object.keys(this.#workerProfiles),
       ...(snap.focusedSessionId !== undefined ? { focusedSessionId: snap.focusedSessionId } : {}),
@@ -2901,6 +4705,83 @@ class SecretaryAppImpl implements SecretaryApp {
         ? { lastCompletedSessionId: snap.lastCompletedSessionId }
         : {}),
     });
+
+    const items: TransientContextItem[] = [indexItem];
+    if (this.#questionConfig.enabled) {
+      const qCtx = buildBoundedPendingQuestionsContext(snap);
+      if (qCtx) {
+        items.push(qCtx);
+      }
+    }
+
+    if (ctx.origin === 'host_background') {
+      const bgTurn: ActiveBackgroundTurn = {
+        ...(ctx.executionId !== undefined ? { executionId: ctx.executionId } : {}),
+        deliveryId: ctx.deliveryId,
+        runId: ctx.runId,
+        observedWorkers: new Map<string, TurnObservedWorkerSnapshot>(),
+        batchFeedbackIds: [],
+        askedQuestionIds: [],
+        answeredQuestionIds: [],
+        silenced: false,
+      };
+      for (const summary of includedWorkers) {
+        const rec = snap.workers[summary.sessionId];
+        if (rec) {
+          bgTurn.observedWorkers.set(summary.sessionId, toTurnObservedSnapshot(rec));
+        }
+      }
+
+      const selectedBatch: PersistedFeedbackItem[] = [];
+      const now = new Date().toISOString();
+      await this.#store.mutate((draft) => {
+        if (!draft.pendingFeedbacks || draft.pendingFeedbacks.length === 0) {
+          return;
+        }
+        const nextList: PersistedFeedbackItem[] = [];
+        for (const fb of draft.pendingFeedbacks) {
+          if (fb.status !== 'pending') {
+            nextList.push(fb);
+            continue;
+          }
+          const check = validateFeedbackForCurrentStore(fb, draft);
+          if (!check.valid) {
+            nextList.push({
+              ...fb,
+              status: 'superseded',
+              invalidationReason: check.reason,
+              updatedAt: now,
+              resolvedAt: now,
+            });
+            continue;
+          }
+          if (selectedBatch.length < this.#proactiveConfig.maxBatchSize) {
+            const processingItem: PersistedFeedbackItem = {
+              ...fb,
+              status: 'processing',
+              ...(ctx.executionId !== undefined ? { processingExecutionId: ctx.executionId } : {}),
+              updatedAt: now,
+            };
+            selectedBatch.push(processingItem);
+            bgTurn.batchFeedbackIds.push(fb.feedbackId);
+            nextList.push(processingItem);
+          } else {
+            nextList.push(fb);
+          }
+        }
+        draft.pendingFeedbacks = nextList;
+      });
+
+      this.#activeBackgroundTurn = bgTurn;
+      const wakeupCtx = buildBackgroundWakeupTransientContext({
+        items: selectedBatch,
+        questions: this.#store.getSnapshot().questions ?? [],
+      });
+      if (wakeupCtx) {
+        items.push(wakeupCtx);
+      }
+      return items;
+    }
 
     if (this.#activeMainTurn) {
       this.#activeMainTurn.observedWorkers.clear();
@@ -2912,7 +4793,23 @@ class SecretaryAppImpl implements SecretaryApp {
       }
     }
 
-    return item;
+    return items;
+  }
+
+  async buildWorkIndexForExecution(): Promise<TransientContextItem | undefined> {
+    if (this.#closed) {
+      return undefined;
+    }
+    const items = await this.resolveMainTransientContext({
+      sessionId: this.#secretarySessionId,
+      projectId: this.#projectId,
+      workspace: this.#workspace,
+      runId: 'manual',
+      deliveryId: 'manual',
+      origin: 'user',
+      signal: new AbortController().signal,
+    });
+    return items?.[0];
   }
 
   async send(input: string, options?: RuntimeSendOptions): Promise<RuntimeSendResult> {
@@ -3016,9 +4913,16 @@ class SecretaryAppImpl implements SecretaryApp {
               settlement: 'unsettled_unknown',
               reasonCode: `interruption_resolved:${options.strategy}`,
             };
+            const nowIso = new Date().toISOString();
+            this.#invalidateWorkerOpenItemsInDraft(
+              draft,
+              worker.sessionId,
+              `interruption_resolved:${options.strategy}`,
+              nowIso
+            );
             draft.workers[worker.sessionId] = {
               ...latest,
-              updatedAt: new Date().toISOString(),
+              updatedAt: nowIso,
               stages: nextStages,
             };
           }
@@ -3134,11 +5038,217 @@ class SecretaryAppImpl implements SecretaryApp {
     return this.#setWorkFocusInternal(sessionId, false);
   }
 
+  subscribe(listener: SecretaryUserDeliveryListener): () => void {
+    this.#assertOpen();
+    if (typeof listener !== 'function') {
+      throw new SecretaryError('INVALID_CONFIG', 'User delivery listener must be a function.');
+    }
+    this.#userDeliveryListeners.add(listener);
+    return () => {
+      this.#userDeliveryListeners.delete(listener);
+    };
+  }
+
+  async listUserDeliveries(
+    options?: ListUserDeliveriesOptions
+  ): Promise<readonly SecretaryUserDelivery[]> {
+    this.#assertOpen();
+    const snap = this.#store.getSnapshot();
+    const all = (snap.userDeliveries ?? []).map((d) =>
+      buildUserDeliveryWithLiveVerification(d, snap)
+    );
+    const filtered =
+      options?.unacknowledgedOnly === true
+        ? all.filter((d) => d.deliveryState !== 'acknowledged')
+        : all;
+    const limit = options?.limit ?? 64;
+    return Object.freeze(filtered.slice(Math.max(0, filtered.length - limit)));
+  }
+
+  async acknowledgeUserDelivery(userDeliveryId: string): Promise<SecretaryUserDelivery> {
+    this.#assertOpen();
+    if (
+      typeof userDeliveryId !== 'string' ||
+      userDeliveryId.includes('\0') ||
+      userDeliveryId.trim().length === 0
+    ) {
+      throw new SecretaryError('INVALID_CONFIG', 'userDeliveryId must be a non-empty string.');
+    }
+    const id = userDeliveryId.trim();
+    const updated = await this.#store.mutate((draft) => {
+      const list = draft.userDeliveries ?? [];
+      const idx = list.findIndex((d) => d.userDeliveryId === id);
+      if (idx < 0) {
+        throw new SecretaryError('DELIVERY_NOT_FOUND', `User delivery "${id}" was not found.`);
+      }
+      const cur = list[idx];
+      if (!cur) {
+        throw new SecretaryError('DELIVERY_NOT_FOUND', `User delivery "${id}" was not found.`);
+      }
+      if (cur.deliveryState === 'acknowledged') {
+        return cur;
+      }
+      const next: PersistedUserDeliveryRecord = {
+        ...cur,
+        deliveryState: 'acknowledged',
+        acknowledgedAt: new Date().toISOString(),
+      };
+      const nextList = [...list];
+      nextList[idx] = next;
+      draft.userDeliveries = nextList;
+      return next;
+    });
+    return buildUserDeliveryWithLiveVerification(updated, this.#store.getSnapshot());
+  }
+
+  async replayUnacknowledgedDeliveries(): Promise<readonly SecretaryUserDelivery[]> {
+    this.#assertOpen();
+    const snap = this.#store.getSnapshot();
+    const pending = (snap.userDeliveries ?? []).filter((d) => d.deliveryState !== 'acknowledged');
+    const replayed: SecretaryUserDelivery[] = [];
+    const presentedIds: string[] = [];
+
+    for (const rec of pending) {
+      const liveView = buildUserDeliveryWithLiveVerification(rec, this.#store.getSnapshot());
+      replayed.push(liveView);
+      const presented = this.#emitUserDelivery(rec);
+      if (presented && rec.deliveryState === 'pending_display') {
+        presentedIds.push(rec.userDeliveryId);
+      }
+    }
+
+    if (presentedIds.length > 0) {
+      const idSet = new Set(presentedIds);
+      const presentedAt = new Date().toISOString();
+      await this.#store.mutate((draft) => {
+        if (!draft.userDeliveries) return;
+        draft.userDeliveries = draft.userDeliveries.map((d) =>
+          idSet.has(d.userDeliveryId) && d.deliveryState === 'pending_display'
+            ? { ...d, deliveryState: 'presented' as const, presentedAt }
+            : d
+        );
+      });
+    }
+
+    return Object.freeze(replayed);
+  }
+
+  async listPendingQuestions(
+    options?: ListPendingQuestionsOptions
+  ): Promise<readonly SecretaryQuestionSummary[]> {
+    this.#assertOpen();
+    const snap = this.#store.getSnapshot();
+    const all = (snap.questions ?? []).map((q) => evaluateQuestionActionability(q, snap));
+    const filtered = all.filter((q) => {
+      if (options?.status !== undefined) {
+        if (q.status !== options.status) return false;
+      } else if (options?.includeResolved !== true) {
+        if (q.status !== 'pending_secretary' && q.status !== 'pending_user') {
+          return false;
+        }
+      }
+      if (options?.sessionId !== undefined) {
+        if (q.sourceSessionId !== options.sessionId && q.targetSessionId !== options.sessionId) {
+          return false;
+        }
+      }
+      return true;
+    });
+    return Object.freeze(filtered);
+  }
+
+  async getQuestion(questionId: string): Promise<SecretaryQuestionSummary | undefined> {
+    this.#assertOpen();
+    const snap = this.#store.getSnapshot();
+    const found = (snap.questions ?? []).find((q) => q.questionId === questionId);
+    return found ? evaluateQuestionActionability(found, snap) : undefined;
+  }
+
+  answerQuestion(options: AnswerQuestionOptions): Promise<AnswerQuestionResult> {
+    return this.#answerQuestionInternal(options, 'host');
+  }
+
+  async getFeedbackOverview(): Promise<SecretaryFeedbackOverview> {
+    this.#assertOpen();
+    const overview = await this.getWorkOverview();
+    const snap = this.#store.getSnapshot();
+    const feedbacks = snap.pendingFeedbacks ?? [];
+    const questions = (snap.questions ?? []).map((q) => evaluateQuestionActionability(q, snap));
+    const deliveries = (snap.userDeliveries ?? []).map((d) =>
+      buildUserDeliveryWithLiveVerification(d, snap)
+    );
+    const uncertainWorkers = overview.workers.filter(
+      (w) =>
+        w.verificationStatus === 'interrupted' ||
+        w.verificationStatus === 'unsettled_unknown' ||
+        w.verificationStatus === 'unverified_no_result' ||
+        w.verificationStatus === 'failed'
+    );
+    const completedWorkersCount = overview.workers.filter((w) => w.resultAvailable).length;
+    const pendingFeedbacks = feedbacks.filter((f) => f.status === 'pending');
+    const processingFeedbackCount = feedbacks.filter((f) => f.status === 'processing').length;
+    const failedExhaustedCount = feedbacks.filter((f) => f.status === 'failed_exhausted').length;
+    const pendingSecretaryQuestionsCount = questions.filter(
+      (q) => q.status === 'pending_secretary' && q.isActionable
+    ).length;
+    const pendingUserQuestionsCount = questions.filter(
+      (q) => q.status === 'pending_user' && q.isActionable
+    ).length;
+    const pendingDisplayDeliveriesCount = deliveries.filter(
+      (d) => d.deliveryState === 'pending_display'
+    ).length;
+    const presentedUnacknowledgedDeliveriesCount = deliveries.filter(
+      (d) => d.deliveryState === 'presented'
+    ).length;
+    const acknowledgedDeliveriesCount = deliveries.filter(
+      (d) => d.deliveryState === 'acknowledged'
+    ).length;
+
+    return Object.freeze({
+      completedWorkersCount,
+      pendingFeedbackCount: pendingFeedbacks.length,
+      processingFeedbackCount,
+      pendingSecretaryQuestionsCount,
+      pendingUserQuestionsCount,
+      pendingDisplayDeliveriesCount,
+      presentedUnacknowledgedDeliveriesCount,
+      acknowledgedDeliveriesCount,
+      uncertainCount: uncertainWorkers.length + failedExhaustedCount,
+      pendingFeedbacks: Object.freeze(pendingFeedbacks),
+      pendingQuestions: Object.freeze(
+        questions.filter((q) => q.status === 'pending_secretary' || q.status === 'pending_user')
+      ),
+      unacknowledgedDeliveries: Object.freeze(
+        deliveries.filter((d) => d.deliveryState !== 'acknowledged')
+      ),
+      uncertainWorkers: Object.freeze(uncertainWorkers),
+    });
+  }
+
+  async triggerBackgroundProcessing(): Promise<boolean> {
+    this.#assertOpen();
+    if (!this.#proactiveConfig.enabled) {
+      return false;
+    }
+    this.#consecutiveBackgroundFailures = 0;
+    const snap = this.#store.getSnapshot();
+    const hasPending = (snap.pendingFeedbacks ?? []).some((f) => f.status === 'pending');
+    if (!hasPending) {
+      return false;
+    }
+    this.#maybeScheduleBackgroundWakeup();
+    return true;
+  }
+
   async close(): Promise<SecretaryCloseResult> {
     if (this.#closePromise) {
       return this.#closePromise;
     }
     this.#closed = true;
+    if (this.#wakeupTimer !== undefined) {
+      clearImmediate(this.#wakeupTimer);
+      this.#wakeupTimer = undefined;
+    }
 
     this.#closePromise = (async (): Promise<SecretaryCloseResult> => {
       try {
@@ -3149,11 +5259,14 @@ class SecretaryAppImpl implements SecretaryApp {
         await this.#store.flush();
         this.#store.close();
         this.#unsubscribe();
+        this.#userDeliveryListeners.clear();
         this.#openWorkers.clear();
         this.#openingWorkers.clear();
         this.#workerOpLocks.clear();
         this.#trustedMainTurns.clear();
         this.#activeMainTurn = undefined;
+        this.#activeBackgroundTurn = undefined;
+        this.#activeMainOrigin = undefined;
         return runtimeClose;
       } finally {
         this.#lock.release();
@@ -3220,7 +5333,59 @@ async function initializeSecretarySessionAndApp(params: {
     setWorkFocus: (id) => getCoordinator().setWorkFocus(id),
   };
 
+  const getQuestionCoordinator = (): QuestionToolCoordinator => {
+    if (!appRef) {
+      throw new SecretaryError('SECRETARY_CLOSED', 'Secretary not initialized.');
+    }
+    return appRef.createQuestionCoordinator();
+  };
+
+  const questionCoordinatorProxy: QuestionToolCoordinator = {
+    recordWorkerQuestion: (p) => getQuestionCoordinator().recordWorkerQuestion(p),
+    recordSecretaryQuestion: (p) => getQuestionCoordinator().recordSecretaryQuestion(p),
+    answerQuestionFromTool: (opts) => getQuestionCoordinator().answerQuestionFromTool(opts),
+    listQuestionsFromTool: (opts) => getQuestionCoordinator().listQuestionsFromTool(opts),
+    silenceCurrentTurn: (p) => getQuestionCoordinator().silenceCurrentTurn(p),
+  };
+
   const secretaryTools = createSecretaryTools(coordinatorProxy);
+  const allowedMainTools: string[] = [...SECRETARY_TOOL_NAMES];
+  if (base.questionConfig.enabled) {
+    allowedMainTools.push('ask_user', 'session_answer', 'list_questions');
+  }
+  if (base.proactiveConfig.enabled) {
+    allowedMainTools.push('silence_turn');
+  }
+
+  const buildMainTools = (toolContext: RuntimeToolContext): readonly HostToolInput[] => {
+    const tools: HostToolInput[] = [...secretaryTools];
+    if (base.questionConfig.enabled) {
+      tools.push(
+        createSharedAskUserTool({
+          role: 'secretary',
+          toolContext,
+          coordinator: questionCoordinatorProxy,
+        }),
+        createSessionAnswerTool({
+          toolContext,
+          coordinator: questionCoordinatorProxy,
+        }),
+        createListQuestionsTool({
+          coordinator: questionCoordinatorProxy,
+        })
+      );
+    }
+    if (base.proactiveConfig.enabled) {
+      tools.push(
+        createSilenceTurnTool({
+          toolContext,
+          coordinator: questionCoordinatorProxy,
+        })
+      );
+    }
+    return tools;
+  };
+
   const promptCfg = buildSecretaryHostPrompt({
     ...(options.secretaryPrompt !== undefined ? { prompt: options.secretaryPrompt } : {}),
     ...(options.secretarySystemPrompt !== undefined
@@ -3229,6 +5394,8 @@ async function initializeSecretarySessionAndApp(params: {
     ...(options.secretaryAppendSystemPrompt !== undefined
       ? { appendSystemPrompt: options.secretaryAppendSystemPrompt }
       : {}),
+    enableProactiveFeedback: base.proactiveConfig.enabled,
+    enableQuestionRouting: base.questionConfig.enabled,
   });
 
   const sessionOptions = {
@@ -3239,9 +5406,16 @@ async function initializeSecretarySessionAndApp(params: {
     ...(promptCfg.appendSystemPrompt !== undefined
       ? { appendSystemPrompt: promptCfg.appendSystemPrompt }
       : {}),
-    tools: secretaryTools,
-    policy: { allowedTools: [...SECRETARY_TOOL_NAMES] },
-    resolveTransientContext: () => appRef?.buildWorkIndexForExecution(),
+    tools: buildMainTools,
+    policy: {
+      allowedTools: allowedMainTools,
+      authorize: (ctx: ToolExecutionPolicyContext): ToolPolicyDecision =>
+        appRef ? appRef.authorizeMainTool(ctx) : { allowed: true },
+    },
+    resolveTransientContext: (ctx: RuntimeTransientContextResolveContext) =>
+      appRef?.resolveMainTransientContext(ctx),
+    resolveTurnToolVisibility: (ctx: RuntimeTransientContextResolveContext) =>
+      appRef?.resolveMainTurnToolVisibility(ctx),
     ...(options.secretaryCompaction !== undefined
       ? { compaction: options.secretaryCompaction }
       : {}),
@@ -3267,6 +5441,8 @@ async function initializeSecretarySessionAndApp(params: {
     mainSession,
     options,
     workerProfiles: base.workerProfiles,
+    proactiveConfig: base.proactiveConfig,
+    questionConfig: base.questionConfig,
     ...(base.defaultWorkerProfileRef !== undefined
       ? { defaultWorkerProfileRef: base.defaultWorkerProfileRef }
       : {}),
@@ -3279,6 +5455,7 @@ async function initializeSecretarySessionAndApp(params: {
     },
   });
 
+  appRef.onAppInitialized();
   return appRef;
 }
 
@@ -3360,13 +5537,21 @@ export async function openSecretaryApp(options: OpenSecretaryAppOptions): Promis
       lock,
       store: activeStore,
       runtime: activeRuntime,
-      beforeOpenSession: () =>
-        reconcilePendingStagesOnOpen({
+      beforeOpenSession: async () => {
+        await reconcilePendingStagesOnOpen({
           runtime: activeRuntime,
           store: activeStore,
           projectId: base.projectId,
           workspace: base.workspace,
-        }),
+        });
+        await reconcileFeedbackAndQuestionsOnOpen({
+          runtime: activeRuntime,
+          store: activeStore,
+          projectId: base.projectId,
+          workspace: base.workspace,
+          proactiveEnabled: base.proactiveConfig.enabled,
+        });
+      },
     });
   } catch (error) {
     if (runtime && !runtime.isClosed) {

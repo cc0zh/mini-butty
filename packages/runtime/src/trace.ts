@@ -30,7 +30,11 @@ export const DEFAULT_LIST_TRACES_LIMIT = 20;
 export const MAX_LIST_TRACES_LIMIT = 64;
 
 const VALID_RUN_KINDS = new Set(['prompt', 'compact']);
-const VALID_RUN_ORIGINS = new Set<RuntimeRunOrigin>(['user', 'internal_continuation']);
+const VALID_RUN_ORIGINS = new Set<RuntimeRunOrigin>([
+  'user',
+  'internal_continuation',
+  'host_background',
+]);
 const VALID_RUN_OUTCOMES = new Set(['completed', 'aborted', 'failed', 'unknown']);
 const VALID_RUN_STAGES = new Set<RuntimeRunStage>([
   'pre_host',
@@ -90,6 +94,7 @@ const ALLOWED_TRACE_RECORD_KEYS = new Set([
   'goalRevision',
   'goalSettlement',
   'autoContinuation',
+  'externalWaitRequested',
 ]);
 const ALLOWED_TOOL_TRACE_KEYS = new Set([
   'toolCallId',
@@ -205,6 +210,9 @@ function validateTraceRecord(raw: unknown, sessionIdKey: string): RuntimeExecuti
   }
   if (raw.deliveryId !== undefined && !isNonEmptySafeString(raw.deliveryId)) {
     throw new Error(`Invalid trace deliveryId for session "${sessionIdKey}".`);
+  }
+  if (raw.externalWaitRequested !== undefined && typeof raw.externalWaitRequested !== 'boolean') {
+    throw new Error(`Invalid trace externalWaitRequested for session "${sessionIdKey}".`);
   }
   if (
     raw.durationMs !== undefined &&

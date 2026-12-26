@@ -36,6 +36,7 @@ import {
   normalizeGoalTools,
   type RuntimeApprovalGateSink,
   RuntimeSessionImpl,
+  type RuntimeToolHostSink,
 } from './sessionInstance.js';
 import {
   acquireDataDirLock,
@@ -338,6 +339,15 @@ export async function createSessionRuntime(
           'resolveTransientContext must be a function when provided.'
         );
       }
+      if (
+        createOptions.resolveTurnToolVisibility !== undefined &&
+        typeof createOptions.resolveTurnToolVisibility !== 'function'
+      ) {
+        throw new RuntimeError(
+          'INVALID_CONFIG',
+          'resolveTurnToolVisibility must be a function when provided.'
+        );
+      }
       const queueConfig = resolveQueueConfig(createOptions.queue, defaultQueue);
       const userGoalTools = normalizeGoalTools(createOptions.goalTools);
       const enabledDeclarationTools = normalizeGoalDeclarationTools(
@@ -353,6 +363,7 @@ export async function createSessionRuntime(
       const goalTools = new Set<string>([...userGoalTools, ...enabledDeclarationTools]);
       const goalToolGuard: GoalToolAuthorizationGuard = {};
       const goalDeclarationSink: GoalDeclarationSink = {};
+      const toolHostSink: RuntimeToolHostSink = {};
 
       const snapshot = indexStore.getSnapshot();
       if (snapshot.sessions[sessionId]) {
@@ -394,6 +405,7 @@ export async function createSessionRuntime(
           goalToolGuard,
           enabledDeclarationTools,
           goalDeclarationSink,
+          toolHostSink,
           ...(approvalGate !== undefined ? { approvalGate } : {}),
         });
 
@@ -457,6 +469,7 @@ export async function createSessionRuntime(
           goalToolGuard,
           enabledDeclarationTools,
           goalDeclarationSink,
+          toolHostSink,
           autoContinuationConfig,
           ...(approvalConfig !== undefined && approvalGate !== undefined
             ? {
@@ -512,6 +525,15 @@ export async function createSessionRuntime(
           'resolveTransientContext must be a function when provided.'
         );
       }
+      if (
+        openOptions.resolveTurnToolVisibility !== undefined &&
+        typeof openOptions.resolveTurnToolVisibility !== 'function'
+      ) {
+        throw new RuntimeError(
+          'INVALID_CONFIG',
+          'resolveTurnToolVisibility must be a function when provided.'
+        );
+      }
       const queueConfig = resolveQueueConfig(openOptions.queue, defaultQueue);
       const userGoalTools = normalizeGoalTools(openOptions.goalTools);
       const enabledDeclarationTools = normalizeGoalDeclarationTools(
@@ -527,6 +549,7 @@ export async function createSessionRuntime(
       const goalTools = new Set<string>([...userGoalTools, ...enabledDeclarationTools]);
       const goalToolGuard: GoalToolAuthorizationGuard = {};
       const goalDeclarationSink: GoalDeclarationSink = {};
+      const toolHostSink: RuntimeToolHostSink = {};
 
       const snapshot = indexStore.getSnapshot();
       const initial = snapshot.sessions[sessionId];
@@ -583,6 +606,7 @@ export async function createSessionRuntime(
           goalToolGuard,
           enabledDeclarationTools,
           goalDeclarationSink,
+          toolHostSink,
           ...(approvalGate !== undefined ? { approvalGate } : {}),
         });
 
@@ -627,6 +651,7 @@ export async function createSessionRuntime(
           goalToolGuard,
           enabledDeclarationTools,
           goalDeclarationSink,
+          toolHostSink,
           autoContinuationConfig,
           ...(approvalConfig !== undefined && approvalGate !== undefined
             ? {

@@ -485,6 +485,7 @@ export class GoalRunDeclarationTracker {
   readonly #endedCalls: EndedToolCallEntry[] = [];
   readonly #startedIdCounts = new Map<string, number>();
   readonly #executedDeclarations: BuiltInGoalDeclarationRecord[] = [];
+  #externalWait: { readonly toolCallId: string; readonly reason: string } | undefined;
   #candidate: TrackerCandidate = { kind: 'none' };
 
   constructor(params: {
@@ -535,6 +536,18 @@ export class GoalRunDeclarationTracker {
     }
     this.#executedDeclarations.push(record);
     return true;
+  }
+
+  recordExternalWait(params: { readonly toolCallId: string; readonly reason: string }): void {
+    this.#sawAnyDeclarationAttempt = true;
+    this.#externalWait = params;
+    if (this.#candidate.kind === 'proposal' && this.#candidate.proposal.toolName !== 'goal_wait') {
+      this.#candidate = {
+        kind: 'rejected',
+        reason: 'conflicting_declarations',
+        proposal: this.#candidate.proposal,
+      };
+    }
   }
 
   onEngineEvent(event: EngineEvent): void {
@@ -711,6 +724,14 @@ export class GoalRunDeclarationTracker {
       if (!winner) {
         return;
       }
+      if (this.#externalWait !== undefined && winner.toolName !== 'goal_wait') {
+        this.#candidate = {
+          kind: 'rejected',
+          reason: 'conflicting_declarations',
+          proposal: winner.proposal,
+        };
+        return;
+      }
       if (failedToolCalls > 0) {
         this.#candidate = {
           kind: 'rejected',
@@ -749,6 +770,38 @@ export class GoalRunDeclarationTracker {
     }
 
     if (this.#candidate.kind === 'none') {
+      if (this.#externalWait !== undefined) {
+        if (
+          params.outcome === 'completed' &&
+          params.settled &&
+          !params.aborted &&
+          this.#boundGoal
+        ) {
+          return {
+            action: 'commit',
+            proposal: {
+              targetStatus: 'waiting',
+              toolName: 'goal_wait',
+              text: this.#externalWait.reason,
+            },
+            toolCallId: this.#externalWait.toolCallId,
+          };
+        }
+        if (this.#boundGoal) {
+          return {
+            action: 'reject',
+            reason:
+              params.outcome !== 'completed' || !params.settled || params.aborted
+                ? 'run_not_completed'
+                : 'goal_not_bound',
+            proposal: {
+              targetStatus: 'waiting',
+              toolName: 'goal_wait',
+              text: this.#externalWait.reason,
+            },
+          };
+        }
+      }
       return { action: 'none' };
     }
 

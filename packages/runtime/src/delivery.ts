@@ -135,7 +135,8 @@ export type DeliveryPayloadOrigin =
       readonly kind: 'internal_continuation';
       readonly goalId: string;
       readonly goalRevision: number;
-    };
+    }
+  | { readonly kind: 'host_background' };
 
 export function computeDeliveryPayloadDigest(
   input: string,
@@ -156,7 +157,12 @@ export function computeDeliveryPayloadDigest(
           goalId: origin.goalId,
           goalRevision: origin.goalRevision,
         }
-      : basePayload
+      : origin && origin.kind === 'host_background'
+        ? {
+            ...basePayload,
+            origin: 'host_background',
+          }
+        : basePayload
   );
   return createHash('sha256').update(canonical, 'utf8').digest('hex');
 }

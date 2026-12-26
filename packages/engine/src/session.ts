@@ -51,6 +51,7 @@ import type {
   EngineContextUsage,
   EngineEvent,
   EngineInternalContinuationOptions,
+  EngineInternalTriggerDescriptor,
   EnginePromptOptions,
   EngineRunOutcome,
   EngineRunResult,
@@ -409,13 +410,18 @@ interface ActiveCompactionControl {
 }
 
 type RunTrigger =
-  { readonly kind: 'user'; readonly input: string } | { readonly kind: 'internal_continuation' };
+  | { readonly kind: 'user'; readonly input: string }
+  | {
+      readonly kind: 'internal_continuation';
+      readonly trigger?: EngineInternalTriggerDescriptor;
+    };
 
 interface ActiveTransientContext {
   readonly text: string;
   readonly runStartedAtMs: number;
   readonly timestamp: number;
   readonly triggerKind: RunTrigger['kind'];
+  readonly expectedCustomType?: string;
   triggerMessageRef?: AgentMessage;
   triggerMessageTimestamp?: number;
 }
@@ -425,14 +431,18 @@ interface PendingGuardFailure {
   readonly message: string;
 }
 
-function matchesTriggerMessage(message: AgentMessage, triggerKind: RunTrigger['kind']): boolean {
+function matchesTriggerMessage(
+  message: AgentMessage,
+  triggerKind: RunTrigger['kind'],
+  expectedCustomType?: string
+): boolean {
   if (triggerKind === 'user') {
     return message.role === 'user';
   }
   return (
     message.role === 'custom' &&
     'customType' in message &&
-    message.customType === INTERNAL_CONTINUATION_CUSTOM_TYPE
+    message.customType === (expectedCustomType ?? INTERNAL_CONTINUATION_CUSTOM_TYPE)
   );
 }
 
@@ -464,7 +474,7 @@ function findTransientContextInsertIndex(
       const msg = visible[i];
       if (
         msg &&
-        matchesTriggerMessage(msg, ctx.triggerKind) &&
+        matchesTriggerMessage(msg, ctx.triggerKind, ctx.expectedCustomType) &&
         msg.timestamp === ctx.triggerMessageTimestamp
       ) {
         return i;
@@ -474,7 +484,11 @@ function findTransientContextInsertIndex(
 
   for (let i = visible.length - 1; i >= 0; i -= 1) {
     const msg = visible[i];
-    if (msg && matchesTriggerMessage(msg, ctx.triggerKind) && msg.timestamp >= ctx.runStartedAtMs) {
+    if (
+      msg &&
+      matchesTriggerMessage(msg, ctx.triggerKind, ctx.expectedCustomType) &&
+      msg.timestamp >= ctx.runStartedAtMs
+    ) {
       return i;
     }
   }
@@ -898,11 +912,18 @@ export async function createEngineSessionInternal(
     let sessionRunStarted = false;
 
     try {
+      const customTrigger = trigger.kind === 'internal_continuation' ? trigger.trigger : undefined;
+      const expectedCustomType = customTrigger?.customType ?? INTERNAL_CONTINUATION_CUSTOM_TYPE;
+      const internalSignalText = customTrigger?.content ?? INTERNAL_CONTINUATION_SIGNAL;
+      const internalDetails = customTrigger?.details ?? {
+        origin: 'host_internal_continuation',
+        version: 1,
+      };
+
       emit({
         ...nextBase(),
         type: 'run_start',
-        inputLength:
-          trigger.kind === 'user' ? trigger.input.length : INTERNAL_CONTINUATION_SIGNAL.length,
+        inputLength: trigger.kind === 'user' ? trigger.input.length : internalSignalText.length,
       });
 
       if (
@@ -950,6 +971,7 @@ export async function createEngineSessionInternal(
           runStartedAtMs,
           timestamp: runStartedAtMs,
           triggerKind: trigger.kind,
+          ...(trigger.kind === 'internal_continuation' ? { expectedCustomType } : {}),
         };
       }
 
@@ -975,7 +997,11 @@ export async function createEngineSessionInternal(
             if (
               activeTransientContext &&
               activeTransientContext.triggerMessageRef === undefined &&
-              matchesTriggerMessage(event.message, activeTransientContext.triggerKind)
+              matchesTriggerMessage(
+                event.message,
+                activeTransientContext.triggerKind,
+                activeTransientContext.expectedCustomType
+              )
             ) {
               activeTransientContext.triggerMessageRef = event.message;
               activeTransientContext.triggerMessageTimestamp = event.message.timestamp;
@@ -1196,13 +1222,10 @@ export async function createEngineSessionInternal(
         } else {
           await session.sendCustomMessage(
             {
-              customType: INTERNAL_CONTINUATION_CUSTOM_TYPE,
-              content: INTERNAL_CONTINUATION_SIGNAL,
+              customType: expectedCustomType,
+              content: internalSignalText,
               display: false,
-              details: {
-                origin: 'host_internal_continuation',
-                version: 1,
-              },
+              details: internalDetails,
             },
             { triggerTurn: true }
           );
@@ -1403,7 +1426,26 @@ export async function createEngineSessionInternal(
       return executeRun({ kind: 'user', input }, promptOptions);
     },
     continueInternal(options?: EngineInternalContinuationOptions): Promise<EngineRunResult> {
-      return executeRun({ kind: 'internal_continuation' }, options);
+      if (options?.trigger !== undefined) {
+        const { customType, content } = options.trigger;
+        if (
+          typeof customType !== 'string' ||
+          customType.includes('\0') ||
+          customType.trim().length === 0
+        ) {
+          throw new Error('trigger.customType must be a non-empty string without NUL bytes.');
+        }
+        if (typeof content !== 'string' || content.includes('\0') || content.trim().length === 0) {
+          throw new Error('trigger.content must be a non-empty string without NUL bytes.');
+        }
+      }
+      return executeRun(
+        {
+          kind: 'internal_continuation',
+          ...(options?.trigger !== undefined ? { trigger: options.trigger } : {}),
+        },
+        options
+      );
     },
     async compact(compactOptions?: EngineCompactOptions): Promise<EngineCompactResult> {
       if (disposed) {

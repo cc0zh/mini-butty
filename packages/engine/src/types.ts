@@ -268,7 +268,15 @@ export interface EnginePromptOptions {
   readonly transientContext?: TransientContextInput;
 }
 
-export type EngineInternalContinuationOptions = EnginePromptOptions;
+export interface EngineInternalTriggerDescriptor {
+  readonly customType: string;
+  readonly content: string;
+  readonly details?: Record<string, unknown>;
+}
+
+export interface EngineInternalContinuationOptions extends EnginePromptOptions {
+  readonly trigger?: EngineInternalTriggerDescriptor;
+}
 
 export interface EngineRunResult extends TraceIds {
   readonly outcome: EngineRunOutcome;

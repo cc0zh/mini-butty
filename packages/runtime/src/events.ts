@@ -364,6 +364,7 @@ export type BuildRunSettledPayloadParams =
       readonly errorCode?: RuntimeErrorCode;
       readonly goalSettlement?: RuntimeGoalSettlement;
       readonly autoContinuation?: RuntimeRunAutoContinuationStatus;
+      readonly externalWaitRequested?: boolean;
     }
   | {
       readonly projectId: string;
@@ -425,6 +426,7 @@ export function buildRunSettledPayload(params: BuildRunSettledPayloadParams): Ru
       ...(params.autoContinuation !== undefined
         ? { autoContinuation: Object.freeze({ ...params.autoContinuation }) }
         : {}),
+      ...(params.externalWaitRequested === true ? { externalWaitRequested: true } : {}),
     };
   }
   return {

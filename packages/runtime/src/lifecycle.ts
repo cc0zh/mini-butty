@@ -93,6 +93,9 @@ export interface ActiveRunHandle {
   toolCallCount?: number;
   toolCallLimitExceeded?: boolean;
   approvalRejectedInRun?: boolean;
+  externalWaitRequested?: boolean;
+  externalWaitReason?: string;
+  externalWaitToolCallId?: string;
   /** Resolved once pre-host cancellation or host execution + index settlement complete. */
   readonly done: DeferredSignal<void>;
 }
@@ -118,6 +121,7 @@ export interface QueuedSendItem {
   readonly deliveryId: string;
   readonly id: string;
   readonly input: string;
+  readonly origin?: RuntimeRunOrigin;
   readonly continuationTarget?: ContinuationGoalTarget;
   readonly autoContinuationDepth?: number;
   readonly noProgressCorrection?: boolean;

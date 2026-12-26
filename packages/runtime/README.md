@@ -312,3 +312,9 @@ if (sendRes.executed && sendRes.executionId) {
 
 - **动机与最小边界**：若仅先调用 `stopExecution` 再循环 `withdrawDelivery`，在活动运行恰好进入结算收尾与出队间隙时，旧队列中的后续项或已武装的 `goalAutoContinuation` 可能抢跑启动；而使用 `abort()` 又会误清队列中无关的新增投递。为此仅新增通用原子控制方法 `stopExecutionAndWithdraw({ expectedExecutionId?, withdrawDeliveryIds?, stopMatchingActiveDeliveries?, stopActiveInternalContinuationForGoalId?, cancelPendingAutoContinuation? })`。
 - **同步原子语义**：在同一同步调度边界内先按 `withdrawDeliveryIds` 逐条从内存 FIFO 队列或 `DeliveryLedger` 撤回指定投递（保留未列入的无关排队项），按需同步取消已武装的 `pendingAutoContinuation` 定时器，再按 `expectedExecutionId`（或开启 `stopMatchingActiveDeliveries` 时刚切入 `pre_host` 的目标 `deliveryId`、或指定 `goalId` 的在途 `internal_continuation`）停止活动执行，绝不误停无关投递或调用全局 `abort()`。
+
+21. **M4.4 可信后台唤醒、轮次工具可见性与非阻塞外部等待（通用最小能力）**
+
+- **后台执行来源（`host_background`）与用户绝对优先**：`session.deliverBackground(options?)`（不可由 `send()`/`deliver()` 伪造）在当前会合法起一轮带 `origin: 'host_background'` 与 `EngineInternalTriggerDescriptor` 的受控内部唤醒。普通用户输入与后台调度严格遵循用户优先：当用户新输入或 `abort()` 到来时，尚未进入 Host 的排队 `host_background` 投递会自动让位撤回（`cancellationReason: 'user_preempted'`）；运行中状态保持独立 Trace 与 `origin` 记录。
+- **轮次工具可见性覆写（`resolveTurnToolVisibility`）**：宿主可通过 `RuntimeHostSessionOptions.resolveTurnToolVisibility({ origin, activeGoal, ... })` 在每次进入 Host 前以及单次运行中工具状态切换后同步收窄可见工具（仅在已有 `grantedTools` 且未被永久撤权内生效），确保 `host_background` 与 `user` 轮次暴露互不越界的受控工具集。
+- **工具运行时上下文与外部等待（`RuntimeToolContext`）**：自定义工具工厂支持 `tools(context)` 接收只读上下文：`context.getActiveRun()` 读取当前执行的可信 `{ origin, executionId, deliveryId, runId }`，`context.requestExternalWait({ reason })` 在工具执行成功后向 `GoalRunDeclarationTracker` 与自动续跑评估器登记 `externalWaitRequested: true`。由此阻塞在同一助手批次或后续文本里的 `goal_complete` 越过等待，当轮安全收敛让出执行权（有 Goal 时原子转入 `'waiting'`，自动续跑以 `'external_wait'` 停止），待外部答复后再按新阶段继续。

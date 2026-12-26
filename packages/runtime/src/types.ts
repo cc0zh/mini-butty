@@ -250,9 +250,32 @@ export interface RuntimeCredentialStore {
   getSecretValues(): readonly string[];
 }
 
+export interface RuntimeRunWaitRequest {
+  readonly toolCallId: string;
+  readonly reason: string;
+  readonly singlePerRun?: boolean;
+}
+
+export interface RuntimeRunWaitResult {
+  readonly accepted: boolean;
+  readonly reason?: 'not_in_host_run' | 'already_waiting_in_run' | 'invalid_reason';
+}
+
+export interface RuntimeActiveRunSnapshot {
+  readonly executionId?: string;
+  readonly runId: string;
+  readonly deliveryId?: string;
+  readonly origin?: RuntimeRunOrigin;
+}
+
+export interface RuntimeToolContext {
+  readonly credentials?: RuntimeCredentialStore;
+  readonly getActiveRun: () => RuntimeActiveRunSnapshot | undefined;
+  readonly requestExternalWait: (request: RuntimeRunWaitRequest) => RuntimeRunWaitResult;
+}
+
 export type RuntimeToolsInput =
-  | readonly HostToolInput[]
-  | ((context: { readonly credentials?: RuntimeCredentialStore }) => readonly HostToolInput[]);
+  readonly HostToolInput[] | ((context: RuntimeToolContext) => readonly HostToolInput[]);
 
 export type GoalDeclarationToolName = 'goal_complete' | 'goal_blocked' | 'goal_wait';
 
@@ -323,9 +346,10 @@ export type GoalAutoContinuationStopReason =
   | 'no_progress'
   | 'max_consecutive_runs'
   | 'user_input_pending'
+  | 'external_wait'
   | 'session_busy';
 
-export type RuntimeRunOrigin = 'user' | 'internal_continuation';
+export type RuntimeRunOrigin = 'user' | 'internal_continuation' | 'host_background';
 
 export interface RuntimeRunAutoContinuationStatus {
   readonly origin: RuntimeRunOrigin;
@@ -552,6 +576,17 @@ export interface RuntimeHostSessionOptions {
   readonly resolveTransientContext?: (
     context: RuntimeTransientContextResolveContext
   ) => TransientContextInput | undefined | Promise<TransientContextInput | undefined>;
+  /**
+   * Optional trusted host callback invoked right before an accepted prompt run enters Host
+   * execution to hide non-goal tools for the current turn (for example by `context.origin`).
+   * Never grants ungranted or revoked tools and never overrides Goal tool gating.
+   */
+  readonly resolveTurnToolVisibility?: (
+    context: RuntimeTransientContextResolveContext
+  ) =>
+    | { readonly hiddenTools?: readonly string[] }
+    | undefined
+    | Promise<{ readonly hiddenTools?: readonly string[] } | undefined>;
 }
 
 export interface CreateRuntimeSessionOptions extends RuntimeHostSessionOptions {
@@ -595,6 +630,8 @@ export interface RuntimeSendOptions extends EnginePromptOptions {
   readonly busyPolicy?: SessionBusyPolicy;
 }
 
+export type RuntimeBackgroundTurnOptions = RuntimeSendOptions;
+
 export interface RuntimeDeliveryReceipt {
   readonly sessionId: string;
   readonly deliveryId: string;
@@ -617,6 +654,7 @@ export type RuntimeSendResult =
       readonly assistantEntryIds?: readonly string[];
       readonly entryAssociation?: EntryAssociationStatus;
       readonly goalSettlement?: RuntimeGoalSettlement;
+      readonly externalWaitRequested?: boolean;
     })
   | {
       readonly sessionId: string;
@@ -735,6 +773,7 @@ export interface RuntimeSession {
 
   send(input: string, options?: RuntimeSendOptions): Promise<RuntimeSendResult>;
   deliver(input: string, options?: RuntimeSendOptions): Promise<RuntimeDeliveryReceipt>;
+  deliverBackground(options?: RuntimeBackgroundTurnOptions): Promise<RuntimeDeliveryReceipt>;
   getQueueSnapshot(): readonly RuntimeQueuedDelivery[];
   withdrawDelivery(deliveryId: string): RuntimeWithdrawResult;
   compact(options?: EngineCompactOptions): Promise<EngineCompactResult>;
@@ -903,6 +942,7 @@ export type RuntimeEvent =
       readonly errorCode?: RuntimeErrorCode;
       readonly goalSettlement?: RuntimeGoalSettlement;
       readonly autoContinuation?: RuntimeRunAutoContinuationStatus;
+      readonly externalWaitRequested?: boolean;
     })
   | (RuntimeEventBase & {
       readonly type: 'goal_auto_continuation_stopped';
@@ -1154,6 +1194,7 @@ export interface RuntimeExecutionTrace {
   readonly goalRevision?: number;
   readonly goalSettlement?: RuntimeGoalSettlement;
   readonly autoContinuation?: RuntimeRunAutoContinuationStatus;
+  readonly externalWaitRequested?: boolean;
 }
 
 export interface RuntimeTracesFile {

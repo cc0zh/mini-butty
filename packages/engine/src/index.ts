@@ -236,6 +236,7 @@ export type {
   EngineEvent,
   EngineEventBase,
   EngineInternalContinuationOptions,
+  EngineInternalTriggerDescriptor,
   EnginePromptOptions,
   EngineRunOutcome,
   EngineRunResult,

@@ -150,8 +150,12 @@ export function buildResumeDispatchBrief(params: {
   readonly requirementVersion: number;
   readonly effectiveRequirement: string;
   readonly instruction?: string;
+  readonly pendingAnswerInstruction?: string;
 }): string {
   const lines = [`[Resume Execution (Requirement v${params.requirementVersion})]`];
+  if (params.pendingAnswerInstruction && params.pendingAnswerInstruction.trim().length > 0) {
+    lines.push(params.pendingAnswerInstruction.trim());
+  }
   if (params.instruction && params.instruction.trim().length > 0) {
     lines.push(`Resume instruction: ${params.instruction.trim()}`);
   }
@@ -278,6 +282,9 @@ export function deriveVerificationStatus(
   }
   if (stage.outcome !== 'completed') {
     return 'failed';
+  }
+  if (stage.externalWaitRequested === true) {
+    return 'waiting_answer';
   }
   if (stage.resultId !== undefined) {
     return 'available_goal_result';

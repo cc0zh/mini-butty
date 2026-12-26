@@ -333,6 +333,7 @@ export interface PostRunAutoContinuationInput {
   readonly declarationToolDeniedInRun: boolean;
   readonly declarationChannelAvailable: boolean;
   readonly approvalRejectedInRun?: boolean;
+  readonly externalWaitRequested?: boolean;
   readonly userQueueLength: number;
   readonly noProgressReached?: boolean;
 }
@@ -418,6 +419,10 @@ export function evaluatePostRunAutoContinuation(
 
   if (input.approvalRejectedInRun === true) {
     return { shouldContinue: false, reason: 'approval_rejected' };
+  }
+
+  if (input.externalWaitRequested === true) {
+    return { shouldContinue: false, reason: 'external_wait' };
   }
 
   const latest = input.latestGoal;

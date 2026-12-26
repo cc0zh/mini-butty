@@ -17,14 +17,26 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, resolve, sep, win32 } from 'node:path';
 import { SecretaryError } from './errors.js';
 import type {
+  PersistedFeedbackItem,
   PersistedManagedWorkerRecord,
+  PersistedQuestionRecord,
   PersistedRequirementRevision,
+  PersistedUserDeliveryRecord,
   PersistedWorkerStageRecord,
+  SecretaryFeedbackKind,
+  SecretaryFeedbackStatus,
+  SecretaryFeedbackTriggerOutcome,
+  SecretaryQuestionAskerRole,
+  SecretaryQuestionStatus,
   SecretaryRequirementRevisionMode,
   SecretaryStageKind,
   SecretaryStageSettlementStatus,
   SecretaryStoreFile,
   SecretaryToolFailureSummary,
+  SecretaryUserDeliveryKind,
+  SecretaryUserDeliverySourceRef,
+  SecretaryUserDeliveryState,
+  SecretaryVerificationStatus,
   SecretaryWorkLifecycleStatus,
 } from './types.js';
 
@@ -32,6 +44,9 @@ export const SECRETARY_STORE_FILENAME = 'secretary.json';
 export const SECRETARY_LOCK_FILENAME = 'secretary.lock';
 export const SECRETARY_RUNTIME_SUBDIR = 'runtime';
 export const MAX_RETAINED_STAGES_PER_WORKER = 16;
+export const MAX_RETAINED_FEEDBACKS = 64;
+export const MAX_RETAINED_QUESTIONS = 64;
+export const MAX_RETAINED_USER_DELIVERIES = 64;
 
 const SAFE_ID_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9])?$/u;
 const ACTIVE_SECRETARY_DIRS = new Set<string>();
@@ -62,6 +77,46 @@ const VALID_STAGE_KINDS = new Set<SecretaryStageKind>([
   'retry',
   'continue',
   'resume',
+  'answer_resume',
+]);
+
+const VALID_FEEDBACK_KINDS = new Set<SecretaryFeedbackKind>(['report', 'question']);
+const VALID_FEEDBACK_STATUSES = new Set<SecretaryFeedbackStatus>([
+  'pending',
+  'processing',
+  'delivered_to_user',
+  'resolved_by_secretary',
+  'silenced',
+  'superseded',
+  'failed_exhausted',
+]);
+const VALID_FEEDBACK_OUTCOMES = new Set<SecretaryFeedbackTriggerOutcome>([
+  'completed',
+  'failed',
+  'aborted',
+  'interrupted',
+  'unsettled_unknown',
+  'cancelled_pre_exec',
+  'question',
+]);
+const VALID_QUESTION_ROLES = new Set<SecretaryQuestionAskerRole>(['worker', 'secretary']);
+const VALID_QUESTION_STATUSES = new Set<SecretaryQuestionStatus>([
+  'pending_secretary',
+  'escalated_to_user',
+  'pending_user',
+  'answered',
+  'superseded',
+  'cancelled',
+]);
+const VALID_USER_DELIVERY_KINDS = new Set<SecretaryUserDeliveryKind>([
+  'proactive_report',
+  'user_question',
+  'mixed',
+]);
+const VALID_USER_DELIVERY_STATES = new Set<SecretaryUserDeliveryState>([
+  'pending_display',
+  'presented',
+  'acknowledged',
 ]);
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -521,6 +576,9 @@ function validateStageRecord(
           >,
         }
       : {}),
+    ...(typeof raw.externalWaitRequested === 'boolean'
+      ? { externalWaitRequested: raw.externalWaitRequested }
+      : {}),
     toolFailures,
     ...(typeof raw.settledAt === 'string' ? { settledAt: raw.settledAt } : {}),
   };
@@ -639,6 +697,16 @@ function validateWorkerRecord(
       `Invalid deferredExecution on worker "${sessionIdKey}".`
     );
   }
+  if (
+    raw.pendingAnswerInstruction !== undefined &&
+    (typeof raw.pendingAnswerInstruction !== 'string' ||
+      raw.pendingAnswerInstruction.includes('\0'))
+  ) {
+    throw new SecretaryError(
+      'STORE_CORRUPT',
+      `Invalid pendingAnswerInstruction on worker "${sessionIdKey}".`
+    );
+  }
   let requirementHistory: PersistedRequirementRevision[] | undefined;
   if (raw.requirementHistory !== undefined) {
     if (!Array.isArray(raw.requirementHistory)) {
@@ -688,6 +756,9 @@ function validateWorkerRecord(
       ? { effectiveRequirement: raw.effectiveRequirement }
       : {}),
     ...(raw.deferredExecution !== undefined ? { deferredExecution: raw.deferredExecution } : {}),
+    ...(raw.pendingAnswerInstruction !== undefined
+      ? { pendingAnswerInstruction: raw.pendingAnswerInstruction }
+      : {}),
     ...(requirementHistory !== undefined ? { requirementHistory } : {}),
     createdAt: raw.createdAt,
     updatedAt: raw.updatedAt,
@@ -762,6 +833,30 @@ export function validateSecretaryStoreFile(raw: unknown): SecretaryStoreFile {
     throw new SecretaryError('STORE_CORRUPT', 'Malformed secretary.json lastCompletedAt field.');
   }
 
+  let pendingFeedbacks: PersistedFeedbackItem[] | undefined;
+  if (raw.pendingFeedbacks !== undefined) {
+    if (!Array.isArray(raw.pendingFeedbacks)) {
+      throw new SecretaryError('STORE_CORRUPT', 'Malformed secretary.json pendingFeedbacks array.');
+    }
+    pendingFeedbacks = raw.pendingFeedbacks.map((item, idx) => validateFeedbackItem(item, idx));
+  }
+
+  let questions: PersistedQuestionRecord[] | undefined;
+  if (raw.questions !== undefined) {
+    if (!Array.isArray(raw.questions)) {
+      throw new SecretaryError('STORE_CORRUPT', 'Malformed secretary.json questions array.');
+    }
+    questions = raw.questions.map((item, idx) => validateQuestionRecord(item, idx));
+  }
+
+  let userDeliveries: PersistedUserDeliveryRecord[] | undefined;
+  if (raw.userDeliveries !== undefined) {
+    if (!Array.isArray(raw.userDeliveries)) {
+      throw new SecretaryError('STORE_CORRUPT', 'Malformed secretary.json userDeliveries array.');
+    }
+    userDeliveries = raw.userDeliveries.map((item, idx) => validateUserDeliveryRecord(item, idx));
+  }
+
   return {
     schemaVersion: 1,
     secretarySessionId,
@@ -774,7 +869,320 @@ export function validateSecretaryStoreFile(raw: unknown): SecretaryStoreFile {
     createdAt: raw.createdAt,
     updatedAt: raw.updatedAt,
     workers,
+    ...(pendingFeedbacks !== undefined ? { pendingFeedbacks } : {}),
+    ...(questions !== undefined ? { questions } : {}),
+    ...(userDeliveries !== undefined ? { userDeliveries } : {}),
   };
+}
+
+function validateFeedbackItem(raw: unknown, index: number): PersistedFeedbackItem {
+  const ctx = `pendingFeedbacks[${index}]`;
+  if (!isPlainObject(raw)) {
+    throw new SecretaryError('STORE_CORRUPT', `Corrupt ${ctx}.`);
+  }
+  if (
+    !isNonEmptySafeString(raw.feedbackId) ||
+    !isNonEmptySafeString(raw.dedupeKey) ||
+    typeof raw.kind !== 'string' ||
+    !VALID_FEEDBACK_KINDS.has(raw.kind as SecretaryFeedbackKind) ||
+    !isNonEmptySafeString(raw.sourceSessionId) ||
+    typeof raw.assignmentSeq !== 'number' ||
+    !Number.isSafeInteger(raw.assignmentSeq) ||
+    raw.assignmentSeq < 1 ||
+    !isNonEmptySafeString(raw.title) ||
+    typeof raw.requirementVersion !== 'number' ||
+    !Number.isSafeInteger(raw.requirementVersion) ||
+    raw.requirementVersion < 0 ||
+    typeof raw.stageVersion !== 'number' ||
+    !Number.isSafeInteger(raw.stageVersion) ||
+    raw.stageVersion < 0 ||
+    !isNonEmptySafeString(raw.deliveryId) ||
+    typeof raw.triggerOutcome !== 'string' ||
+    !VALID_FEEDBACK_OUTCOMES.has(raw.triggerOutcome as SecretaryFeedbackTriggerOutcome) ||
+    !isNonEmptySafeString(raw.verificationStatus) ||
+    typeof raw.summaryPreview !== 'string' ||
+    raw.summaryPreview.includes('\0') ||
+    !Array.isArray(raw.toolFailures) ||
+    typeof raw.status !== 'string' ||
+    !VALID_FEEDBACK_STATUSES.has(raw.status as SecretaryFeedbackStatus) ||
+    typeof raw.attempts !== 'number' ||
+    !Number.isSafeInteger(raw.attempts) ||
+    raw.attempts < 0 ||
+    !isNonEmptySafeString(raw.createdAt) ||
+    !isNonEmptySafeString(raw.updatedAt)
+  ) {
+    throw new SecretaryError('STORE_CORRUPT', `Malformed fields in ${ctx}.`);
+  }
+  if (raw.executionId !== undefined && !isNonEmptySafeString(raw.executionId)) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid executionId in ${ctx}.`);
+  }
+  if (raw.questionId !== undefined && !isNonEmptySafeString(raw.questionId)) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid questionId in ${ctx}.`);
+  }
+  if (raw.processingExecutionId !== undefined && !isNonEmptySafeString(raw.processingExecutionId)) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid processingExecutionId in ${ctx}.`);
+  }
+  if (raw.userDeliveryId !== undefined && !isNonEmptySafeString(raw.userDeliveryId)) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid userDeliveryId in ${ctx}.`);
+  }
+  if (raw.invalidationReason !== undefined && !isNonEmptySafeString(raw.invalidationReason)) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid invalidationReason in ${ctx}.`);
+  }
+  if (raw.resolvedAt !== undefined && !isNonEmptySafeString(raw.resolvedAt)) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid resolvedAt in ${ctx}.`);
+  }
+  const toolFailures = raw.toolFailures.map((item) => validateToolFailureSummary(item, ctx));
+  return {
+    feedbackId: raw.feedbackId,
+    dedupeKey: raw.dedupeKey,
+    kind: raw.kind as SecretaryFeedbackKind,
+    sourceSessionId: raw.sourceSessionId,
+    assignmentSeq: raw.assignmentSeq,
+    title: raw.title,
+    requirementVersion: raw.requirementVersion,
+    stageVersion: raw.stageVersion,
+    deliveryId: raw.deliveryId,
+    ...(raw.executionId !== undefined ? { executionId: raw.executionId } : {}),
+    ...(raw.questionId !== undefined ? { questionId: raw.questionId } : {}),
+    triggerOutcome: raw.triggerOutcome as SecretaryFeedbackTriggerOutcome,
+    verificationStatus: raw.verificationStatus as SecretaryVerificationStatus | 'question_pending',
+    summaryPreview: raw.summaryPreview,
+    toolFailures,
+    status: raw.status as SecretaryFeedbackStatus,
+    attempts: raw.attempts,
+    ...(raw.processingExecutionId !== undefined
+      ? { processingExecutionId: raw.processingExecutionId }
+      : {}),
+    ...(raw.userDeliveryId !== undefined ? { userDeliveryId: raw.userDeliveryId } : {}),
+    ...(raw.invalidationReason !== undefined ? { invalidationReason: raw.invalidationReason } : {}),
+    createdAt: raw.createdAt,
+    updatedAt: raw.updatedAt,
+    ...(raw.resolvedAt !== undefined ? { resolvedAt: raw.resolvedAt } : {}),
+  };
+}
+
+function validateQuestionRecord(raw: unknown, index: number): PersistedQuestionRecord {
+  const ctx = `questions[${index}]`;
+  if (!isPlainObject(raw)) {
+    throw new SecretaryError('STORE_CORRUPT', `Corrupt ${ctx}.`);
+  }
+  if (
+    !isNonEmptySafeString(raw.questionId) ||
+    typeof raw.askerRole !== 'string' ||
+    !VALID_QUESTION_ROLES.has(raw.askerRole as SecretaryQuestionAskerRole) ||
+    !isNonEmptySafeString(raw.sourceSessionId) ||
+    !isNonEmptySafeString(raw.toolCallId) ||
+    !isNonEmptySafeString(raw.question) ||
+    typeof raw.status !== 'string' ||
+    !VALID_QUESTION_STATUSES.has(raw.status as SecretaryQuestionStatus) ||
+    typeof raw.stageSettled !== 'boolean' ||
+    !isNonEmptySafeString(raw.createdAt) ||
+    !isNonEmptySafeString(raw.updatedAt)
+  ) {
+    throw new SecretaryError('STORE_CORRUPT', `Malformed fields in ${ctx}.`);
+  }
+  let options: readonly string[] | undefined;
+  if (raw.options !== undefined) {
+    if (!Array.isArray(raw.options)) {
+      throw new SecretaryError('STORE_CORRUPT', `Invalid options in ${ctx}.`);
+    }
+    for (const opt of raw.options) {
+      if (!isNonEmptySafeString(opt)) {
+        throw new SecretaryError('STORE_CORRUPT', `Invalid option item in ${ctx}.`);
+      }
+    }
+    options = [...(raw.options as string[])];
+  }
+  return {
+    questionId: raw.questionId,
+    askerRole: raw.askerRole as SecretaryQuestionAskerRole,
+    sourceSessionId: raw.sourceSessionId,
+    ...(isNonEmptySafeString(raw.targetSessionId) ? { targetSessionId: raw.targetSessionId } : {}),
+    ...(isNonEmptySafeString(raw.linkedWorkerQuestionId)
+      ? { linkedWorkerQuestionId: raw.linkedWorkerQuestionId }
+      : {}),
+    ...(isNonEmptySafeString(raw.escalatedToQuestionId)
+      ? { escalatedToQuestionId: raw.escalatedToQuestionId }
+      : {}),
+    ...(typeof raw.assignmentSeq === 'number' && Number.isSafeInteger(raw.assignmentSeq)
+      ? { assignmentSeq: raw.assignmentSeq }
+      : {}),
+    ...(isNonEmptySafeString(raw.workTitle) ? { workTitle: raw.workTitle } : {}),
+    ...(typeof raw.requirementVersion === 'number' && Number.isSafeInteger(raw.requirementVersion)
+      ? { requirementVersion: raw.requirementVersion }
+      : {}),
+    ...(typeof raw.stageVersion === 'number' && Number.isSafeInteger(raw.stageVersion)
+      ? { stageVersion: raw.stageVersion }
+      : {}),
+    ...(isNonEmptySafeString(raw.executionId) ? { executionId: raw.executionId } : {}),
+    ...(isNonEmptySafeString(raw.deliveryId) ? { deliveryId: raw.deliveryId } : {}),
+    toolCallId: raw.toolCallId,
+    ...(isNonEmptySafeString(raw.goalId) ? { goalId: raw.goalId } : {}),
+    ...(typeof raw.goalRevision === 'number' && Number.isSafeInteger(raw.goalRevision)
+      ? { goalRevision: raw.goalRevision }
+      : {}),
+    question: raw.question,
+    ...(isNonEmptySafeString(raw.context) ? { context: raw.context } : {}),
+    ...(options !== undefined ? { options } : {}),
+    status: raw.status as SecretaryQuestionStatus,
+    stageSettled: raw.stageSettled,
+    ...(typeof raw.answer === 'string' && !raw.answer.includes('\0') ? { answer: raw.answer } : {}),
+    ...(raw.answeredBy === 'secretary' || raw.answeredBy === 'user' || raw.answeredBy === 'host'
+      ? { answeredBy: raw.answeredBy }
+      : {}),
+    ...(isNonEmptySafeString(raw.answeredAt) ? { answeredAt: raw.answeredAt } : {}),
+    ...(isNonEmptySafeString(raw.answerSourceExecutionId)
+      ? { answerSourceExecutionId: raw.answerSourceExecutionId }
+      : {}),
+    ...(isNonEmptySafeString(raw.resumedDeliveryId)
+      ? { resumedDeliveryId: raw.resumedDeliveryId }
+      : {}),
+    ...(isNonEmptySafeString(raw.resumedExecutionId)
+      ? { resumedExecutionId: raw.resumedExecutionId }
+      : {}),
+    ...(typeof raw.resumedStageVersion === 'number' && Number.isSafeInteger(raw.resumedStageVersion)
+      ? { resumedStageVersion: raw.resumedStageVersion }
+      : {}),
+    ...(typeof raw.deferredWhilePaused === 'boolean'
+      ? { deferredWhilePaused: raw.deferredWhilePaused }
+      : {}),
+    ...(isNonEmptySafeString(raw.invalidationReason)
+      ? { invalidationReason: raw.invalidationReason }
+      : {}),
+    createdAt: raw.createdAt,
+    updatedAt: raw.updatedAt,
+  };
+}
+
+function validateUserDeliveryRecord(raw: unknown, index: number): PersistedUserDeliveryRecord {
+  const ctx = `userDeliveries[${index}]`;
+  if (!isPlainObject(raw)) {
+    throw new SecretaryError('STORE_CORRUPT', `Corrupt ${ctx}.`);
+  }
+  if (
+    !isNonEmptySafeString(raw.userDeliveryId) ||
+    !isNonEmptySafeString(raw.executionId) ||
+    raw.origin !== 'host_background' ||
+    typeof raw.kind !== 'string' ||
+    !VALID_USER_DELIVERY_KINDS.has(raw.kind as SecretaryUserDeliveryKind) ||
+    typeof raw.text !== 'string' ||
+    raw.text.includes('\0') ||
+    !Array.isArray(raw.sourceRefs) ||
+    !Array.isArray(raw.questionIds) ||
+    typeof raw.deliveryState !== 'string' ||
+    !VALID_USER_DELIVERY_STATES.has(raw.deliveryState as SecretaryUserDeliveryState) ||
+    !isNonEmptySafeString(raw.createdAt)
+  ) {
+    throw new SecretaryError('STORE_CORRUPT', `Malformed fields in ${ctx}.`);
+  }
+  const sourceRefs: SecretaryUserDeliverySourceRef[] = raw.sourceRefs.map((ref, refIdx) => {
+    if (!isPlainObject(ref)) {
+      throw new SecretaryError('STORE_CORRUPT', `Malformed sourceRefs[${refIdx}] in ${ctx}.`);
+    }
+    return {
+      ...(isNonEmptySafeString(ref.feedbackId) ? { feedbackId: ref.feedbackId } : {}),
+      ...(isNonEmptySafeString(ref.questionId) ? { questionId: ref.questionId } : {}),
+      ...(isNonEmptySafeString(ref.sessionId) ? { sessionId: ref.sessionId } : {}),
+      ...(typeof ref.assignmentSeq === 'number' && Number.isSafeInteger(ref.assignmentSeq)
+        ? { assignmentSeq: ref.assignmentSeq }
+        : {}),
+      ...(typeof ref.requirementVersion === 'number' && Number.isSafeInteger(ref.requirementVersion)
+        ? { requirementVersion: ref.requirementVersion }
+        : {}),
+      ...(typeof ref.stageVersion === 'number' && Number.isSafeInteger(ref.stageVersion)
+        ? { stageVersion: ref.stageVersion }
+        : {}),
+    };
+  });
+  for (const qid of raw.questionIds) {
+    if (!isNonEmptySafeString(qid)) {
+      throw new SecretaryError('STORE_CORRUPT', `Invalid questionId in ${ctx}.`);
+    }
+  }
+  let supersededSourceSessionIds: string[] | undefined;
+  if (raw.supersededSourceSessionIds !== undefined) {
+    if (
+      !Array.isArray(raw.supersededSourceSessionIds) ||
+      !raw.supersededSourceSessionIds.every((id) => isNonEmptySafeString(id))
+    ) {
+      throw new SecretaryError('STORE_CORRUPT', `Invalid supersededSourceSessionIds in ${ctx}.`);
+    }
+    supersededSourceSessionIds = [...new Set(raw.supersededSourceSessionIds)];
+  }
+  return {
+    userDeliveryId: raw.userDeliveryId,
+    executionId: raw.executionId,
+    origin: 'host_background',
+    kind: raw.kind as SecretaryUserDeliveryKind,
+    text: raw.text,
+    sourceRefs,
+    questionIds: [...(raw.questionIds as string[])],
+    deliveryState: raw.deliveryState as SecretaryUserDeliveryState,
+    createdAt: raw.createdAt,
+    ...(isNonEmptySafeString(raw.presentedAt) ? { presentedAt: raw.presentedAt } : {}),
+    ...(isNonEmptySafeString(raw.acknowledgedAt) ? { acknowledgedAt: raw.acknowledgedAt } : {}),
+    ...(isNonEmptySafeString(raw.supersededNotice)
+      ? { supersededNotice: raw.supersededNotice }
+      : {}),
+    ...(supersededSourceSessionIds !== undefined && supersededSourceSessionIds.length > 0
+      ? { supersededSourceSessionIds }
+      : {}),
+  };
+}
+
+export function appendBoundedFeedback(
+  existing: readonly PersistedFeedbackItem[] | undefined,
+  nextItem: PersistedFeedbackItem
+): PersistedFeedbackItem[] {
+  const list = [...(existing ?? []).filter((f) => f.feedbackId !== nextItem.feedbackId), nextItem];
+  if (list.length <= MAX_RETAINED_FEEDBACKS) {
+    return list;
+  }
+  const active = list.filter((f) => f.status === 'pending' || f.status === 'processing');
+  const terminal = list.filter((f) => f.status !== 'pending' && f.status !== 'processing');
+  const keepTerminal = Math.max(0, MAX_RETAINED_FEEDBACKS - active.length);
+  return [...terminal.slice(terminal.length - keepTerminal), ...active];
+}
+
+export function appendBoundedQuestion(
+  existing: readonly PersistedQuestionRecord[] | undefined,
+  nextItem: PersistedQuestionRecord
+): PersistedQuestionRecord[] {
+  const list = [...(existing ?? []).filter((q) => q.questionId !== nextItem.questionId), nextItem];
+  if (list.length <= MAX_RETAINED_QUESTIONS) {
+    return list;
+  }
+  const open = list.filter(
+    (q) =>
+      q.status === 'pending_secretary' ||
+      q.status === 'escalated_to_user' ||
+      q.status === 'pending_user'
+  );
+  const closed = list.filter(
+    (q) =>
+      q.status !== 'pending_secretary' &&
+      q.status !== 'escalated_to_user' &&
+      q.status !== 'pending_user'
+  );
+  const keepClosed = Math.max(0, MAX_RETAINED_QUESTIONS - open.length);
+  return [...closed.slice(closed.length - keepClosed), ...open];
+}
+
+export function appendBoundedUserDelivery(
+  existing: readonly PersistedUserDeliveryRecord[] | undefined,
+  nextItem: PersistedUserDeliveryRecord
+): PersistedUserDeliveryRecord[] {
+  const list = [
+    ...(existing ?? []).filter((d) => d.userDeliveryId !== nextItem.userDeliveryId),
+    nextItem,
+  ];
+  if (list.length <= MAX_RETAINED_USER_DELIVERIES) {
+    return list;
+  }
+  const unacked = list.filter((d) => d.deliveryState !== 'acknowledged');
+  const acked = list.filter((d) => d.deliveryState === 'acknowledged');
+  const keepAcked = Math.max(0, MAX_RETAINED_USER_DELIVERIES - unacked.length);
+  return [...acked.slice(acked.length - keepAcked), ...unacked];
 }
 
 export function hasNonEmptyRuntimeDir(dataDir: string): boolean {
@@ -882,6 +1290,9 @@ export class SerializedSecretaryStore {
       createdAt: string;
       updatedAt: string;
       workers: Record<string, PersistedManagedWorkerRecord>;
+      pendingFeedbacks?: PersistedFeedbackItem[];
+      questions?: PersistedQuestionRecord[];
+      userDeliveries?: PersistedUserDeliveryRecord[];
     }) => T
   ): Promise<T> {
     if (this.#closed) {
@@ -903,6 +1314,9 @@ export class SerializedSecretaryStore {
         createdAt: string;
         updatedAt: string;
         workers: Record<string, PersistedManagedWorkerRecord>;
+        pendingFeedbacks?: PersistedFeedbackItem[];
+        questions?: PersistedQuestionRecord[];
+        userDeliveries?: PersistedUserDeliveryRecord[];
       };
       const result = mutator(draft);
       const next: SecretaryStoreFile = {

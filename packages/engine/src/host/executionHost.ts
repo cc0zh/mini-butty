@@ -12,6 +12,7 @@ import type {
   EngineContextUsage,
   EngineEvent,
   EngineInternalContinuationOptions,
+  EngineInternalTriggerDescriptor,
   EnginePromptOptions,
   EngineRunResult,
   EngineSession,
@@ -815,7 +816,10 @@ export async function createExecutionHostSession(
     const executeHostRun = async (
       trigger:
         | { readonly kind: 'user'; readonly input: string }
-        | { readonly kind: 'internal_continuation' },
+        | {
+            readonly kind: 'internal_continuation';
+            readonly trigger?: EngineInternalTriggerDescriptor;
+          },
       promptOptions?: EnginePromptOptions
     ): Promise<EngineRunResult> => {
       if (disposed) {
@@ -952,7 +956,10 @@ export async function createExecutionHostSession(
           const rawResult =
             trigger.kind === 'user'
               ? await engineSession.prompt(trigger.input, runOptions)
-              : await engineSession.continueInternal(runOptions);
+              : await engineSession.continueInternal({
+                  ...runOptions,
+                  ...(trigger.trigger !== undefined ? { trigger: trigger.trigger } : {}),
+                });
 
           const sanitizedResult = sanitizeEngineRunResult(
             rawResult,
@@ -1074,7 +1081,13 @@ export async function createExecutionHostSession(
         return executeHostRun({ kind: 'user', input }, promptOptions);
       },
       continueInternal(options?: EngineInternalContinuationOptions): Promise<EngineRunResult> {
-        return executeHostRun({ kind: 'internal_continuation' }, options);
+        return executeHostRun(
+          {
+            kind: 'internal_continuation',
+            ...(options?.trigger !== undefined ? { trigger: options.trigger } : {}),
+          },
+          options
+        );
       },
       async compact(compactOptions?: EngineCompactOptions): Promise<EngineCompactResult> {
         if (disposed) {

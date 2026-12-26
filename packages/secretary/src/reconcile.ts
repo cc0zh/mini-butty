@@ -47,6 +47,8 @@ export interface PendingDeliveryBuffer {
   goalRevision?: number;
   goalSettlementStatus?: PersistedWorkerStageRecord['goalSettlementStatus'];
   goalSettlementReason?: PersistedWorkerStageRecord['goalSettlementReason'];
+  externalWaitRequested?: boolean;
+  autoContinuationScheduled?: boolean;
   toolFailures: SecretaryToolFailureSummary[];
   settledAt?: string;
 }
@@ -147,6 +149,7 @@ export function buildStageFromBuffer(params: {
     ...(buffer?.goalSettlementReason !== undefined
       ? { goalSettlementReason: buffer.goalSettlementReason }
       : {}),
+    ...(buffer?.externalWaitRequested === true ? { externalWaitRequested: true } : {}),
     toolFailures: buffer ? [...buffer.toolFailures] : [],
     ...(buffer?.settledAt !== undefined ? { settledAt: buffer.settledAt } : {}),
   };
@@ -207,6 +210,9 @@ export function mergeStageWithBuffer(
   const goalSettlementReason = isContinuationAdvance
     ? buffer.goalSettlementReason
     : (existing.goalSettlementReason ?? buffer.goalSettlementReason);
+  const externalWaitRequested = isContinuationAdvance
+    ? buffer.externalWaitRequested
+    : (existing.externalWaitRequested ?? buffer.externalWaitRequested);
   const settledAt = isContinuationAdvance
     ? buffer.settledAt
     : (existing.settledAt ?? buffer.settledAt);
@@ -242,6 +248,7 @@ export function mergeStageWithBuffer(
     ...(goalRevision !== undefined ? { goalRevision } : {}),
     ...(goalSettlementStatus !== undefined ? { goalSettlementStatus } : {}),
     ...(goalSettlementReason !== undefined ? { goalSettlementReason } : {}),
+    ...(externalWaitRequested === true ? { externalWaitRequested: true } : {}),
     toolFailures,
     ...(settledAt !== undefined ? { settledAt } : {}),
   };
@@ -523,6 +530,26 @@ export async function resolveWorkResult(params: {
       ...(currentStage.outcome !== undefined ? { outcome: currentStage.outcome } : {}),
       ...(currentStage.stopReason !== undefined ? { stopReason: currentStage.stopReason } : {}),
       ...(currentStage.errorCode !== undefined ? { errorCode: currentStage.errorCode } : {}),
+      toolFailures: Object.freeze([...currentStage.toolFailures]),
+      usedTraceFallback: false,
+      messages: Object.freeze([]),
+      unavailableEntryIds: Object.freeze([]),
+    });
+  }
+
+  if (currentStage.externalWaitRequested === true) {
+    return Object.freeze({
+      sessionId: worker.sessionId,
+      stageVersion: currentStage.stageVersion,
+      requirementVersion,
+      lifecycleStatus,
+      available: false,
+      verificationStatus: 'waiting_answer',
+      reason: 'Worker paused execution to await an answer to a pending question.',
+      ...(currentStage.executionId !== undefined ? { executionId: currentStage.executionId } : {}),
+      deliveryId: currentStage.deliveryId,
+      outcome: currentStage.outcome,
+      ...(currentStage.stopReason !== undefined ? { stopReason: currentStage.stopReason } : {}),
       toolFailures: Object.freeze([...currentStage.toolFailures]),
       usedTraceFallback: false,
       messages: Object.freeze([]),

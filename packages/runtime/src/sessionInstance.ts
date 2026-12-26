@@ -117,6 +117,8 @@ import type {
   ResolveInterruptionOptions,
   ResolveToolApprovalOptions,
   RuntimeAbortResult,
+  RuntimeActiveRunSnapshot,
+  RuntimeBackgroundTurnOptions,
   RuntimeDeliveryReceipt,
   RuntimeDeliveryStatus,
   RuntimeEntryAssociationStatus,
@@ -129,6 +131,8 @@ import type {
   RuntimeRunAutoContinuationStatus,
   RuntimeRunOrigin,
   RuntimeRunStage,
+  RuntimeRunWaitRequest,
+  RuntimeRunWaitResult,
   RuntimeSendOptions,
   RuntimeSendResult,
   RuntimeSession,
@@ -136,6 +140,10 @@ import type {
   RuntimeWithdrawResult,
   SessionGoal,
 } from './types.js';
+
+const HOST_BACKGROUND_CUSTOM_TYPE = 'mini_butty_host_background';
+const HOST_BACKGROUND_SIGNAL =
+  '[MINI_BUTTY_HOST_BACKGROUND origin=host_runtime user_authorized=false grants_permission=none]';
 
 const GOAL_TOOL_NAME_PATTERN = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$/u;
 
@@ -231,6 +239,11 @@ export interface RuntimeApprovalGateSink {
   onRequest?: HostToolApprovalHandler;
 }
 
+export interface RuntimeToolHostSink {
+  getActiveRun?: () => RuntimeActiveRunSnapshot | undefined;
+  requestExternalWait?: (request: RuntimeRunWaitRequest) => RuntimeRunWaitResult;
+}
+
 function buildGoalTransientContextItem(goal: SessionGoal): TransientContextItem {
   return {
     label: 'active-session-goal',
@@ -308,6 +321,7 @@ export async function createHostForRuntime(params: {
   readonly goalToolGuard?: GoalToolAuthorizationGuard;
   readonly enabledDeclarationTools?: ReadonlySet<GoalDeclarationToolName>;
   readonly goalDeclarationSink?: GoalDeclarationSink;
+  readonly toolHostSink?: RuntimeToolHostSink;
   readonly approvalGate?: RuntimeApprovalGateSink;
 }): Promise<ExecutionHostSession> {
   const {
@@ -318,12 +332,19 @@ export async function createHostForRuntime(params: {
     goalToolGuard,
     enabledDeclarationTools,
     goalDeclarationSink,
+    toolHostSink,
     approvalGate,
   } = params;
   const userTools: readonly HostToolInput[] =
     typeof options.tools === 'function'
       ? options.tools({
           ...(options.credentials !== undefined ? { credentials: options.credentials } : {}),
+          getActiveRun: () => toolHostSink?.getActiveRun?.(),
+          requestExternalWait: (req) =>
+            toolHostSink?.requestExternalWait?.(req) ?? {
+              accepted: false,
+              reason: 'not_in_host_run',
+            },
         })
       : (options.tools ?? []);
 
@@ -466,6 +487,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
   readonly #goalToolGuard: GoalToolAuthorizationGuard;
   readonly #enabledDeclarationTools: ReadonlySet<GoalDeclarationToolName>;
   readonly #goalDeclarationSink: GoalDeclarationSink;
+  readonly #toolHostSink?: RuntimeToolHostSink;
   readonly #autoContinuationConfig: ResolvedGoalAutoContinuationConfig;
   readonly #getActiveGoal: () => SessionGoal | undefined;
   readonly #getGoalById: (goalId: string) => SessionGoal | undefined;
@@ -518,6 +540,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
     readonly goalToolGuard: GoalToolAuthorizationGuard;
     readonly enabledDeclarationTools: ReadonlySet<GoalDeclarationToolName>;
     readonly goalDeclarationSink: GoalDeclarationSink;
+    readonly toolHostSink?: RuntimeToolHostSink;
     readonly autoContinuationConfig?: ResolvedGoalAutoContinuationConfig;
     readonly approvalConfig?: NormalizedRuntimeApprovalConfig;
     readonly approvalRuleStore?: SerializedApprovalRuleStore;
@@ -548,6 +571,9 @@ export class RuntimeSessionImpl implements RuntimeSession {
     this.#goalToolGuard = params.goalToolGuard;
     this.#enabledDeclarationTools = params.enabledDeclarationTools;
     this.#goalDeclarationSink = params.goalDeclarationSink;
+    if (params.toolHostSink !== undefined) {
+      this.#toolHostSink = params.toolHostSink;
+    }
     this.#autoContinuationConfig = params.autoContinuationConfig ?? {
       enabled: false,
       maxConsecutiveRuns: 25,
@@ -573,6 +599,21 @@ export class RuntimeSessionImpl implements RuntimeSession {
     this.#goalToolGuard.isToolValidForRun = (toolName, runId) =>
       this.#isGoalToolValidForRun(toolName, runId);
     this.#goalDeclarationSink.onDeclare = (record) => this.#recordBuiltInDeclaration(record);
+    if (this.#toolHostSink) {
+      this.#toolHostSink.getActiveRun = () => {
+        if (this.#state.phase !== 'running' || this.#state.active.kind !== 'prompt') {
+          return undefined;
+        }
+        const active = this.#state.active;
+        return {
+          ...(active.executionId !== undefined ? { executionId: active.executionId } : {}),
+          runId: active.runId,
+          ...(active.deliveryId !== undefined ? { deliveryId: active.deliveryId } : {}),
+          ...(active.origin !== undefined ? { origin: active.origin } : {}),
+        };
+      };
+      this.#toolHostSink.requestExternalWait = (req) => this.#requestExternalWait(req);
+    }
 
     if (params.approvalConfig && params.approvalRuleStore && params.approvalGate) {
       this.#approvalGate = params.approvalGate;
@@ -865,6 +906,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
       readonly errorCode?: RuntimeErrorCode;
       readonly goalSettlement?: RuntimeGoalSettlement;
       readonly autoContinuation?: RuntimeRunAutoContinuationStatus;
+      readonly externalWaitRequested?: boolean;
     }
   ): void {
     if (active.kind === 'prompt') {
@@ -903,6 +945,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
           ...(fields.autoContinuation !== undefined
             ? { autoContinuation: fields.autoContinuation }
             : {}),
+          ...(fields.externalWaitRequested === true ? { externalWaitRequested: true } : {}),
         })
       );
       return;
@@ -1012,14 +1055,13 @@ export class RuntimeSessionImpl implements RuntimeSession {
     deliveryId?: string,
     continuationTarget?: ContinuationGoalTarget,
     autoContinuationDepth?: number,
-    noProgressCorrection?: boolean
+    noProgressCorrection?: boolean,
+    explicitOrigin?: RuntimeRunOrigin
   ): { readonly handle: ActiveRunHandle; readonly cleanupSignal: () => void } {
     const executionId = randomUUID();
     const origin: RuntimeRunOrigin | undefined =
       kind === 'prompt'
-        ? continuationTarget !== undefined
-          ? 'internal_continuation'
-          : 'user'
+        ? (explicitOrigin ?? (continuationTarget !== undefined ? 'internal_continuation' : 'user'))
         : undefined;
     const abortController = new AbortController();
     const onExternalAbort = (): void => {
@@ -1211,11 +1253,14 @@ export class RuntimeSessionImpl implements RuntimeSession {
     const phase = this.#phase();
     const isAutoRun = params.active.autoContinuationDepth !== undefined;
     const isContinuation = params.active.continuationTarget !== undefined;
+    const isBackground = params.active.origin === 'host_background';
     const staleGoal =
       params.active.continuationTarget !== undefined &&
       !this.#matchesContinuationTarget(params.active.continuationTarget);
+    const hasUserWaiting = this.#queue.some((q) => (q.origin ?? 'user') === 'user');
     const preemptedByUser =
-      isContinuation && (params.active.preemptedByUser === true || this.#queue.length > 0);
+      (isContinuation && (params.active.preemptedByUser === true || this.#queue.length > 0)) ||
+      (isBackground && (params.active.preemptedByUser === true || hasUserWaiting));
     const channelUnavailable =
       isAutoRun && !this.#isDeclarationChannelAvailableForAutoContinuation(this.#getActiveGoal());
     const cancelled =
@@ -1281,6 +1326,42 @@ export class RuntimeSessionImpl implements RuntimeSession {
       latest.goalId === active.boundGoal.goalId &&
       latest.revision === active.boundGoal.revision
     );
+  }
+
+  #requestExternalWait(request: RuntimeRunWaitRequest): RuntimeRunWaitResult {
+    const state = this.#state;
+    if (
+      state.phase !== 'running' ||
+      state.active.kind !== 'prompt' ||
+      state.active.executionStage !== 'in_host'
+    ) {
+      return { accepted: false, reason: 'not_in_host_run' };
+    }
+    if (
+      typeof request.reason !== 'string' ||
+      request.reason.includes('\0') ||
+      request.reason.trim().length === 0
+    ) {
+      return { accepted: false, reason: 'invalid_reason' };
+    }
+    const active = state.active;
+    if (request.singlePerRun !== false && active.externalWaitRequested === true) {
+      return { accepted: false, reason: 'already_waiting_in_run' };
+    }
+    const trimmedReason = request.reason.trim();
+    active.externalWaitRequested = true;
+    active.externalWaitReason = trimmedReason;
+    active.externalWaitToolCallId = request.toolCallId;
+    active.goalTracker?.recordExternalWait({
+      toolCallId: request.toolCallId,
+      reason: trimmedReason,
+    });
+    if (request.singlePerRun !== false) {
+      for (const declTool of this.#enabledDeclarationTools) {
+        active.hostInstance.setToolVisibility(declTool, false);
+      }
+    }
+    return { accepted: true };
   }
 
   #recordBuiltInDeclaration(record: BuiltInGoalDeclarationRecord): boolean {
@@ -1575,6 +1656,9 @@ export class RuntimeSessionImpl implements RuntimeSession {
             : {}),
           ...(traceParams.autoContinuation !== undefined
             ? { autoContinuation: Object.freeze({ ...traceParams.autoContinuation }) }
+            : {}),
+          ...(active.kind === 'prompt' && active.externalWaitRequested === true
+            ? { externalWaitRequested: true }
             : {}),
         };
         const recordOutcome = await this.#recordTrace(traceRecord);
@@ -2112,6 +2196,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
             ...compactedField,
             ...(goalSettlement !== undefined ? { goalSettlement } : {}),
             ...(autoContinuation !== undefined ? { autoContinuation } : {}),
+            ...(active.externalWaitRequested === true ? { externalWaitRequested: true } : {}),
           });
           return finalResult;
         } catch (settlementWriteError) {
@@ -2294,7 +2379,8 @@ export class RuntimeSessionImpl implements RuntimeSession {
         next.deliveryId,
         next.continuationTarget,
         next.autoContinuationDepth,
-        next.noProgressCorrection
+        next.noProgressCorrection,
+        next.origin
       );
       this.#deliveryLedger.markRunning(next.deliveryId, handle.executionId);
       this.#state = { phase: 'running', active: handle };
@@ -2320,6 +2406,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
             executed: true,
             assistantEntryIds: runResult.assistantEntryIds ?? [],
             entryAssociation: runResult.entryAssociation ?? 'none',
+            ...(active.externalWaitRequested === true ? { externalWaitRequested: true } : {}),
           }
         : {
             ...makeCancelledSendResult(
@@ -2382,6 +2469,31 @@ export class RuntimeSessionImpl implements RuntimeSession {
             active.hostInstance,
             boundGoal !== undefined && boundGoal.status === 'active'
           );
+
+          for (const toolName of this.#instanceGrantedTools) {
+            if (!this.#goalTools.has(toolName)) {
+              active.hostInstance.setToolVisibility(toolName, true);
+            }
+          }
+          if (this.#hostOptions.resolveTurnToolVisibility) {
+            const vis = await this.#hostOptions.resolveTurnToolVisibility({
+              sessionId: this.sessionId,
+              projectId: this.projectId,
+              workspace: this.workspace,
+              runId: active.runId,
+              ...(active.executionId !== undefined ? { executionId: active.executionId } : {}),
+              deliveryId: item.deliveryId,
+              origin: active.origin ?? 'user',
+              signal: active.abortController.signal,
+            });
+            if (vis?.hiddenTools) {
+              for (const hiddenName of vis.hiddenTools) {
+                if (!this.#goalTools.has(hiddenName)) {
+                  active.hostInstance.setToolVisibility(hiddenName, false);
+                }
+              }
+            }
+          }
 
           const resolvedDynamic = this.#hostOptions.resolveTransientContext
             ? snapshotTransientContext(
@@ -2454,9 +2566,23 @@ export class RuntimeSessionImpl implements RuntimeSession {
               return undefined;
             },
           };
-          return active.continuationTarget !== undefined
-            ? active.hostInstance.continueInternal(runOptions)
-            : active.hostInstance.prompt(item.input, runOptions);
+          if (active.continuationTarget !== undefined) {
+            return active.hostInstance.continueInternal(runOptions);
+          }
+          if (active.origin === 'host_background') {
+            return active.hostInstance.continueInternal({
+              ...runOptions,
+              trigger: {
+                customType: HOST_BACKGROUND_CUSTOM_TYPE,
+                content: HOST_BACKGROUND_SIGNAL,
+                details: {
+                  origin: 'host_background',
+                  version: 1,
+                },
+              },
+            });
+          }
+          return active.hostInstance.prompt(item.input, runOptions);
         },
         settleGoalAfterIndex: async (runResult) => {
           const tracker = active.goalTracker;
@@ -2585,6 +2711,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
             declarationChannelAvailable:
               this.#isDeclarationChannelAvailableForAutoContinuation(latestGoal),
             approvalRejectedInRun: active.approvalRejectedInRun === true,
+            externalWaitRequested: active.externalWaitRequested === true,
             userQueueLength: this.#queue.length,
             noProgressReached: noProgressTurn.shouldStopForNoProgress,
           });
@@ -2933,7 +3060,8 @@ export class RuntimeSessionImpl implements RuntimeSession {
   #acceptDeliveryInternal(
     origin:
       | { readonly kind: 'user'; readonly input: string }
-      | { readonly kind: 'internal_continuation'; readonly targetGoal: ContinuationGoalTarget },
+      | { readonly kind: 'internal_continuation'; readonly targetGoal: ContinuationGoalTarget }
+      | { readonly kind: 'host_background' },
     options?: RuntimeSendOptions
   ): RuntimeDeliveryReceipt {
     this.#assertUsableForMutation();
@@ -2963,7 +3091,9 @@ export class RuntimeSessionImpl implements RuntimeSession {
             goalId: origin.targetGoal.goalId,
             goalRevision: origin.targetGoal.revision,
           }
-        : undefined
+        : origin.kind === 'host_background'
+          ? { kind: 'host_background' }
+          : undefined
     );
 
     const existing = this.#deliveryLedger.lookup(deliveryId);
@@ -2989,14 +3119,26 @@ export class RuntimeSessionImpl implements RuntimeSession {
       );
     }
 
-    const hasUnenteredAutoContinuation =
+    if (origin.kind === 'user') {
+      // Cancel any queued host_background items first so user input always takes priority.
+      for (let i = this.#queue.length - 1; i >= 0; i -= 1) {
+        const queued = this.#queue[i];
+        if (queued?.origin === 'host_background') {
+          this.#queue.splice(i, 1);
+          this.#settleCancelledQueueItem(queued, 'user_preempted');
+        }
+      }
+    }
+
+    const hasUnenteredAutoOrBg =
       this.#state.phase === 'running' &&
-      this.#state.active.continuationTarget !== undefined &&
+      (this.#state.active.continuationTarget !== undefined ||
+        this.#state.active.origin === 'host_background') &&
       !hasEnteredHostExecution(this.#state.active.executionStage) &&
       !this.#state.active.userAborted &&
       !this.#state.active.abortController.signal.aborted;
 
-    if (origin.kind === 'user' && hasUnenteredAutoContinuation) {
+    if (origin.kind === 'user' && hasUnenteredAutoOrBg) {
       if (this.#queue.length > 0) {
         if (busyPolicy === 'reject') {
           throw new RuntimeError(
@@ -3083,6 +3225,12 @@ export class RuntimeSessionImpl implements RuntimeSession {
       deliveryId,
       id: runId,
       input: inputText,
+      origin:
+        origin.kind === 'internal_continuation'
+          ? 'internal_continuation'
+          : origin.kind === 'host_background'
+            ? 'host_background'
+            : 'user',
       ...(origin.kind === 'internal_continuation' ? { continuationTarget: origin.targetGoal } : {}),
       ...(autoContinuationDepth !== undefined ? { autoContinuationDepth } : {}),
       ...(noProgressCorrection ? { noProgressCorrection: true } : {}),
@@ -3124,7 +3272,8 @@ export class RuntimeSessionImpl implements RuntimeSession {
       this.#cancelPendingAutoContinuation('user_input_pending', true);
       if (
         this.#state.phase === 'running' &&
-        this.#state.active.continuationTarget !== undefined &&
+        (this.#state.active.continuationTarget !== undefined ||
+          this.#state.active.origin === 'host_background') &&
         !hasEnteredHostExecution(this.#state.active.executionStage)
       ) {
         this.#state.active.preemptedByUser = true;
@@ -3179,6 +3328,14 @@ export class RuntimeSessionImpl implements RuntimeSession {
   deliver(input: string, options?: RuntimeSendOptions): Promise<RuntimeDeliveryReceipt> {
     try {
       return Promise.resolve(this.#acceptDelivery(input, options));
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
+  deliverBackground(options?: RuntimeBackgroundTurnOptions): Promise<RuntimeDeliveryReceipt> {
+    try {
+      return Promise.resolve(this.#acceptDeliveryInternal({ kind: 'host_background' }, options));
     } catch (error) {
       return Promise.reject(error);
     }
@@ -3701,6 +3858,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
           goalToolGuard: this.#goalToolGuard,
           enabledDeclarationTools: this.#enabledDeclarationTools,
           goalDeclarationSink: this.#goalDeclarationSink,
+          ...(this.#toolHostSink !== undefined ? { toolHostSink: this.#toolHostSink } : {}),
           ...(this.#approvalGate !== undefined ? { approvalGate: this.#approvalGate } : {}),
         });
       } catch (error) {

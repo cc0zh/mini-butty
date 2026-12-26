@@ -50,6 +50,13 @@ export type SecretaryToolName =
   | 'stop_worker_execution'
   | 'set_work_focus';
 
+export type SharedAskUserToolName = 'ask_user';
+
+export type SecretaryM44ToolName =
+  SharedAskUserToolName | 'session_answer' | 'list_questions' | 'silence_turn';
+
+export type SecretaryAllToolName = SecretaryToolName | SecretaryM44ToolName;
+
 export type SecretaryStageSettlementStatus =
   'pending' | 'settled' | 'cancelled_pre_exec' | 'interrupted' | 'unsettled_unknown';
 
@@ -57,7 +64,8 @@ export type SecretaryWorkLifecycleStatus = 'active' | 'paused' | 'cancelled';
 
 export type SecretaryRequirementRevisionMode = 'initial' | 'append' | 'replace';
 
-export type SecretaryStageKind = 'delegate' | 'revise' | 'retry' | 'continue' | 'resume';
+export type SecretaryStageKind =
+  'delegate' | 'revise' | 'retry' | 'continue' | 'resume' | 'answer_resume';
 
 export type SecretaryWorkListSortOrder =
   'priority' | 'assignment_asc' | 'assignment_desc' | 'recent_completed';
@@ -65,6 +73,7 @@ export type SecretaryWorkListSortOrder =
 export type SecretaryVerificationStatus =
   | 'available_goal_result'
   | 'available_assistant_output'
+  | 'waiting_answer'
   | 'pending'
   | 'aborted'
   | 'failed'
@@ -119,6 +128,7 @@ export interface PersistedWorkerStageRecord {
   readonly goalRevision?: number;
   readonly goalSettlementStatus?: GoalSettlementStatus;
   readonly goalSettlementReason?: GoalSettlementRejectionReason;
+  readonly externalWaitRequested?: boolean;
   readonly toolFailures: readonly SecretaryToolFailureSummary[];
   readonly settledAt?: string;
 }
@@ -140,11 +150,131 @@ export interface PersistedManagedWorkerRecord {
   readonly originalUserRequest?: string;
   readonly effectiveRequirement?: string;
   readonly deferredExecution?: boolean;
+  readonly pendingAnswerInstruction?: string;
   readonly requirementHistory?: readonly PersistedRequirementRevision[];
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly currentStageVersion: number;
   readonly stages: readonly PersistedWorkerStageRecord[];
+}
+
+export type SecretaryFeedbackKind = 'report' | 'question';
+
+export type SecretaryFeedbackStatus =
+  | 'pending'
+  | 'processing'
+  | 'delivered_to_user'
+  | 'resolved_by_secretary'
+  | 'silenced'
+  | 'superseded'
+  | 'failed_exhausted';
+
+export type SecretaryFeedbackTriggerOutcome =
+  | 'completed'
+  | 'failed'
+  | 'aborted'
+  | 'interrupted'
+  | 'unsettled_unknown'
+  | 'cancelled_pre_exec'
+  | 'question';
+
+export interface PersistedFeedbackItem {
+  readonly feedbackId: string;
+  readonly dedupeKey: string;
+  readonly kind: SecretaryFeedbackKind;
+  readonly sourceSessionId: string;
+  readonly assignmentSeq: number;
+  readonly title: string;
+  readonly requirementVersion: number;
+  readonly stageVersion: number;
+  readonly deliveryId: string;
+  readonly executionId?: string;
+  readonly questionId?: string;
+  readonly triggerOutcome: SecretaryFeedbackTriggerOutcome;
+  readonly verificationStatus: SecretaryVerificationStatus | 'question_pending';
+  readonly summaryPreview: string;
+  readonly toolFailures: readonly SecretaryToolFailureSummary[];
+  readonly status: SecretaryFeedbackStatus;
+  readonly attempts: number;
+  readonly processingExecutionId?: string;
+  readonly userDeliveryId?: string;
+  readonly invalidationReason?: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly resolvedAt?: string;
+}
+
+export type SecretaryQuestionAskerRole = 'worker' | 'secretary';
+
+export type SecretaryQuestionStatus =
+  | 'pending_secretary'
+  | 'escalated_to_user'
+  | 'pending_user'
+  | 'answered'
+  | 'superseded'
+  | 'cancelled';
+
+export interface PersistedQuestionRecord {
+  readonly questionId: string;
+  readonly askerRole: SecretaryQuestionAskerRole;
+  readonly sourceSessionId: string;
+  readonly targetSessionId?: string;
+  readonly linkedWorkerQuestionId?: string;
+  readonly escalatedToQuestionId?: string;
+  readonly assignmentSeq?: number;
+  readonly workTitle?: string;
+  readonly requirementVersion?: number;
+  readonly stageVersion?: number;
+  readonly executionId?: string;
+  readonly deliveryId?: string;
+  readonly toolCallId: string;
+  readonly goalId?: string;
+  readonly goalRevision?: number;
+  readonly question: string;
+  readonly context?: string;
+  readonly options?: readonly string[];
+  readonly status: SecretaryQuestionStatus;
+  readonly stageSettled: boolean;
+  readonly answer?: string;
+  readonly answeredBy?: 'secretary' | 'user' | 'host';
+  readonly answeredAt?: string;
+  readonly answerSourceExecutionId?: string;
+  readonly resumedDeliveryId?: string;
+  readonly resumedExecutionId?: string;
+  readonly resumedStageVersion?: number;
+  readonly deferredWhilePaused?: boolean;
+  readonly invalidationReason?: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export type SecretaryUserDeliveryKind = 'proactive_report' | 'user_question' | 'mixed';
+
+export type SecretaryUserDeliveryState = 'pending_display' | 'presented' | 'acknowledged';
+
+export interface SecretaryUserDeliverySourceRef {
+  readonly feedbackId?: string;
+  readonly questionId?: string;
+  readonly sessionId?: string;
+  readonly assignmentSeq?: number;
+  readonly requirementVersion?: number;
+  readonly stageVersion?: number;
+}
+
+export interface PersistedUserDeliveryRecord {
+  readonly userDeliveryId: string;
+  readonly executionId: string;
+  readonly origin: 'host_background';
+  readonly kind: SecretaryUserDeliveryKind;
+  readonly text: string;
+  readonly sourceRefs: readonly SecretaryUserDeliverySourceRef[];
+  readonly questionIds: readonly string[];
+  readonly deliveryState: SecretaryUserDeliveryState;
+  readonly createdAt: string;
+  readonly presentedAt?: string;
+  readonly acknowledgedAt?: string;
+  readonly supersededNotice?: string;
+  readonly supersededSourceSessionIds?: readonly string[];
 }
 
 export interface SecretaryStoreFile {
@@ -159,6 +289,9 @@ export interface SecretaryStoreFile {
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly workers: Record<string, PersistedManagedWorkerRecord>;
+  readonly pendingFeedbacks?: readonly PersistedFeedbackItem[];
+  readonly questions?: readonly PersistedQuestionRecord[];
+  readonly userDeliveries?: readonly PersistedUserDeliveryRecord[];
 }
 
 export interface WorkerSessionBuildContext {
@@ -190,10 +323,46 @@ export interface WorkerCapabilityProfile {
   readonly queue?: SessionQueueConfig;
   readonly goalDeclarationTools?: boolean | readonly GoalDeclarationToolName[];
   readonly goalAutoContinuation?: boolean | GoalAutoContinuationConfig;
+  /**
+   * Optional per-profile toggle for shared `ask_user` when `questionRouting` is enabled on the
+   * SecretaryApp. Default: `true` when `questionRouting.enableForWorkers` is enabled.
+   */
+  readonly allowAskUser?: boolean;
   readonly disposeGracePeriodMs?: number;
 }
 
 export type WorkerProfileRegistry = Readonly<Record<string, WorkerCapabilityProfile>>;
+
+export interface SecretaryProactiveFeedbackConfig {
+  /**
+   * Enable proactive idle wakeup on the main Secretary session when workers complete, fail, or
+   * submit questions. Default: `false` (preserves M4.3 contract).
+   */
+  readonly enabled?: boolean;
+  /** Maximum consecutive background retries on gateway/model failure before backing off. Default: `2`. */
+  readonly maxBackgroundRetries?: number;
+  /** Maximum pending feedback items bundled per background wakeup turn. Default: `8`. */
+  readonly maxBatchSize?: number;
+}
+
+export interface SecretaryQuestionRoutingConfig {
+  /**
+   * Enable shared role-assembled `ask_user`, `session_answer`, and `list_questions` routing.
+   * Default: `false` (preserves M4.3 toolset).
+   */
+  readonly enabled?: boolean;
+  /** Whether authorized worker profiles receive `ask_user` by default. Default: `true`. */
+  readonly enableForWorkers?: boolean;
+}
+
+export interface SecretaryUserDelivery extends PersistedUserDeliveryRecord {
+  readonly staleSourceSessionIds: readonly string[];
+  readonly hasStaleSources: boolean;
+}
+
+export type SecretaryUserDeliveryListener = (
+  delivery: SecretaryUserDelivery
+) => void | Promise<void>;
 
 export interface SecretaryAppOptionsBase {
   readonly dataDir: string;
@@ -208,6 +377,12 @@ export interface SecretaryAppOptionsBase {
   readonly secretaryCompaction?: EngineCompactionConfig;
   readonly secretaryQueue?: SessionQueueConfig;
   readonly disposeGracePeriodMs?: number;
+  /** Optional opt-in for M4.4 proactive background feedback wakeup and `silence_turn`. */
+  readonly proactiveFeedback?: boolean | SecretaryProactiveFeedbackConfig;
+  /** Optional opt-in for M4.4 shared `ask_user` / `session_answer` / `list_questions` routing. */
+  readonly questionRouting?: boolean | SecretaryQuestionRoutingConfig;
+  /** Optional initial live host listener for user-visible proactive deliveries. */
+  readonly onUserDelivery?: SecretaryUserDeliveryListener;
 }
 
 export interface CreateSecretaryAppOptions extends SecretaryAppOptionsBase {
@@ -418,6 +593,65 @@ export interface SetWorkFocusResult {
   readonly title?: string;
 }
 
+export interface SecretaryQuestionSummary extends PersistedQuestionRecord {
+  readonly isActionable: boolean;
+  readonly targetLifecycleStatus?: SecretaryWorkLifecycleStatus;
+  readonly targetCurrentRequirementVersion?: number;
+  readonly targetCurrentStageVersion?: number;
+  readonly invalidationHint?: string;
+}
+
+export interface ListPendingQuestionsOptions {
+  readonly status?: SecretaryQuestionStatus;
+  readonly sessionId?: string;
+  readonly includeResolved?: boolean;
+}
+
+export interface AnswerQuestionOptions {
+  readonly questionId: string;
+  readonly answer: string;
+  readonly expectedSessionId?: string;
+  readonly expectedRequirementVersion?: number;
+  readonly expectedStageVersion?: number;
+}
+
+export interface AnswerQuestionResult {
+  readonly questionId: string;
+  readonly linkedWorkerQuestionId?: string;
+  readonly targetSessionId: string;
+  readonly askerRole: SecretaryQuestionAskerRole;
+  readonly status: 'answered';
+  readonly answeredBy: 'secretary' | 'user' | 'host';
+  readonly dispatched: boolean;
+  readonly deferredWhilePaused: boolean;
+  readonly deliveryId?: string;
+  readonly executionId?: string;
+  readonly stageVersion?: number;
+  readonly requirementVersion?: number;
+  readonly answeredAt: string;
+}
+
+export interface ListUserDeliveriesOptions {
+  readonly unacknowledgedOnly?: boolean;
+  readonly limit?: number;
+}
+
+export interface SecretaryFeedbackOverview {
+  readonly completedWorkersCount: number;
+  readonly pendingFeedbackCount: number;
+  readonly processingFeedbackCount: number;
+  readonly pendingSecretaryQuestionsCount: number;
+  readonly pendingUserQuestionsCount: number;
+  readonly pendingDisplayDeliveriesCount: number;
+  readonly presentedUnacknowledgedDeliveriesCount: number;
+  readonly acknowledgedDeliveriesCount: number;
+  readonly uncertainCount: number;
+  readonly pendingFeedbacks: readonly PersistedFeedbackItem[];
+  readonly pendingQuestions: readonly SecretaryQuestionSummary[];
+  readonly unacknowledgedDeliveries: readonly SecretaryUserDelivery[];
+  readonly uncertainWorkers: readonly SecretaryWorkerSummary[];
+}
+
 export interface SecretaryApp {
   readonly dataDir: string;
   readonly secretarySessionId: string;
@@ -451,5 +685,18 @@ export interface SecretaryApp {
   cancelWork(options: CancelWorkOptions): Promise<CancelWorkResult>;
   withdrawWorkDelivery(sessionId: string, deliveryId: string): Promise<WithdrawWorkDeliveryResult>;
   setWorkFocus(sessionId: string | null): Promise<SetWorkFocusResult>;
+  subscribe(listener: SecretaryUserDeliveryListener): () => void;
+  listUserDeliveries(
+    options?: ListUserDeliveriesOptions
+  ): Promise<readonly SecretaryUserDelivery[]>;
+  acknowledgeUserDelivery(userDeliveryId: string): Promise<SecretaryUserDelivery>;
+  replayUnacknowledgedDeliveries(): Promise<readonly SecretaryUserDelivery[]>;
+  listPendingQuestions(
+    options?: ListPendingQuestionsOptions
+  ): Promise<readonly SecretaryQuestionSummary[]>;
+  getQuestion(questionId: string): Promise<SecretaryQuestionSummary | undefined>;
+  answerQuestion(options: AnswerQuestionOptions): Promise<AnswerQuestionResult>;
+  getFeedbackOverview(): Promise<SecretaryFeedbackOverview>;
+  triggerBackgroundProcessing(): Promise<boolean>;
   close(): Promise<SecretaryCloseResult>;
 }

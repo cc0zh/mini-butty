@@ -23,7 +23,14 @@ export type SecretaryErrorCode =
   | 'WORK_NOT_PAUSED'
   | 'WORK_CANCELLED'
   | 'SESSION_INTERRUPTED'
-  | 'DISPATCH_FAILED';
+  | 'DISPATCH_FAILED'
+  | 'QUESTION_NOT_FOUND'
+  | 'QUESTION_NOT_PENDING'
+  | 'QUESTION_MISMATCH'
+  | 'QUESTION_CONFLICT'
+  | 'DELIVERY_NOT_FOUND'
+  | 'SILENCE_FORBIDDEN'
+  | 'BACKGROUND_FORBIDDEN';
 
 export class SecretaryError extends Error {
   readonly code: SecretaryErrorCode;
