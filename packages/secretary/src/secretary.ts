@@ -108,6 +108,14 @@ import type {
 } from './types.js';
 import { buildBoundedWorkIndexWithIncluded, sortWorkerSummaries } from './workIndex.js';
 
+interface DelegationOrderSlot {
+  readonly orderIndex: number;
+  readonly toolCallId?: string;
+  settled: boolean;
+  readonly done: Promise<void>;
+  resolveDone: () => void;
+}
+
 interface ActiveMainTurn {
   readonly deliveryId: string;
   readonly executionId?: string;
@@ -115,6 +123,8 @@ interface ActiveMainTurn {
   readonly originalUserRequest: string;
   readonly observedWorkers: Map<string, TurnObservedWorkerSnapshot>;
   readonly delegatedSessionIds: string[];
+  readonly delegationSlots: DelegationOrderSlot[];
+  readonly delegationSlotByToolCallId: Map<string, DelegationOrderSlot>;
   hadExplicitFocusBeforeTurn: boolean;
   focusUpdatedByTurn: boolean;
 }
@@ -416,12 +426,33 @@ class SecretaryAppImpl implements SecretaryApp {
             originalUserRequest,
             observedWorkers: new Map<string, TurnObservedWorkerSnapshot>(),
             delegatedSessionIds: [],
+            delegationSlots: [],
+            delegationSlotByToolCallId: new Map<string, DelegationOrderSlot>(),
             hadExplicitFocusBeforeTurn: Boolean(this.#store.getSnapshot().focusedSessionId),
             focusUpdatedByTurn: false,
           };
         }
+      } else if (
+        event.type === 'tool_started' &&
+        event.toolName === 'delegate_work' &&
+        this.#activeMainTurn &&
+        event.runId === this.#activeMainTurn.runId
+      ) {
+        this.#allocateDelegationSlot(this.#activeMainTurn, event.toolCallId);
+      } else if (
+        event.type === 'tool_finished' &&
+        event.toolName === 'delegate_work' &&
+        this.#activeMainTurn &&
+        event.runId === this.#activeMainTurn.runId
+      ) {
+        const slot = this.#activeMainTurn.delegationSlotByToolCallId.get(event.toolCallId);
+        if (slot && !slot.settled) {
+          slot.settled = true;
+          slot.resolveDone();
+        }
       } else if (event.type === 'run_settled' && event.kind === 'prompt' && event.deliveryId) {
         if (this.#activeMainTurn?.deliveryId === event.deliveryId) {
+          this.#settleTurnDelegationSlots(this.#activeMainTurn);
           this.#activeMainTurn = undefined;
         }
         this.#trustedMainTurns.delete(event.deliveryId);
@@ -430,6 +461,7 @@ class SecretaryAppImpl implements SecretaryApp {
         event.deliveryId
       ) {
         if (this.#activeMainTurn?.deliveryId === event.deliveryId) {
+          this.#settleTurnDelegationSlots(this.#activeMainTurn);
           this.#activeMainTurn = undefined;
         }
         this.#trustedMainTurns.delete(event.deliveryId);
@@ -803,6 +835,51 @@ class SecretaryAppImpl implements SecretaryApp {
     );
   }
 
+  #allocateDelegationSlot(turn: ActiveMainTurn, toolCallId?: string): DelegationOrderSlot {
+    if (toolCallId !== undefined) {
+      const existing = turn.delegationSlotByToolCallId.get(toolCallId);
+      if (existing) {
+        return existing;
+      }
+    }
+    let resolveDone = (): void => {};
+    const done = new Promise<void>((resolve) => {
+      resolveDone = resolve;
+    });
+    const slot: DelegationOrderSlot = {
+      orderIndex: turn.delegationSlots.length,
+      ...(toolCallId !== undefined ? { toolCallId } : {}),
+      settled: false,
+      done,
+      resolveDone,
+    };
+    turn.delegationSlots.push(slot);
+    if (toolCallId !== undefined) {
+      turn.delegationSlotByToolCallId.set(toolCallId, slot);
+    }
+    return slot;
+  }
+
+  #settleTurnDelegationSlots(turn: ActiveMainTurn): void {
+    for (const slot of turn.delegationSlots) {
+      if (!slot.settled) {
+        slot.settled = true;
+        slot.resolveDone();
+      }
+    }
+  }
+
+  #assertProfileAuthorized(profileRef: string): WorkerCapabilityProfile {
+    const profile = this.#workerProfiles[profileRef];
+    if (!profile) {
+      throw new SecretaryError(
+        'PROFILE_NOT_AUTHORIZED',
+        `Worker capability profile "${profileRef}" is no longer registered or authorized by host.`
+      );
+    }
+    return profile;
+  }
+
   async #ensureWorkerLoaded(worker: PersistedManagedWorkerRecord): Promise<RuntimeSession> {
     const existing = this.#openWorkers.get(worker.sessionId);
     if (existing && !existing.isUnloaded) {
@@ -813,13 +890,7 @@ class SecretaryAppImpl implements SecretaryApp {
       return inflight;
     }
 
-    const profile = this.#workerProfiles[worker.capabilityProfileRef];
-    if (!profile) {
-      throw new SecretaryError(
-        'PROFILE_NOT_AUTHORIZED',
-        `Worker capability profile "${worker.capabilityProfileRef}" is no longer registered or authorized by host.`
-      );
-    }
+    const profile = this.#assertProfileAuthorized(worker.capabilityProfileRef);
 
     const opening = (async () => {
       const hostOpts = buildWorkerRuntimeHostOptions({
@@ -1273,6 +1344,8 @@ class SecretaryAppImpl implements SecretaryApp {
         );
       }
 
+      this.#assertProfileAuthorized(worker.capabilityProfileRef);
+
       const runtimeSummary = await this.#runtime.getSession({
         projectId: this.#projectId,
         sessionId: worker.sessionId,
@@ -1297,45 +1370,63 @@ class SecretaryAppImpl implements SecretaryApp {
         currentStage.executed !== true ||
         currentStage.outcome !== 'completed';
 
+      const existingGoal =
+        worker.goalMode === 'goal' && worker.goalId
+          ? await this.#runtime.getGoal({
+              projectId: this.#projectId,
+              sessionId: worker.sessionId,
+              workspace: this.#workspace,
+              goalId: worker.goalId,
+              includeTerminal: true,
+            })
+          : undefined;
+      if (existingGoal?.status === 'cancelled') {
+        throw new SecretaryError(
+          'WORK_CANCELLED',
+          `Goal "${existingGoal.goalId}" is cancelled; cannot resume.`
+        );
+      }
+
+      // Verify worker session loadability and interruption state BEFORE any Goal mutation.
+      let workerSession: RuntimeSession | undefined;
+      if (needsDispatch) {
+        workerSession = await this.#ensureWorkerLoaded(worker);
+        if (workerSession.status === 'interrupted') {
+          throw new SecretaryError(
+            'SESSION_INTERRUPTED',
+            `Worker "${worker.sessionId}" is interrupted and requires explicit interruption resolution.`
+          );
+        }
+      }
+
       let goalStatus: SessionGoal['status'] | undefined;
       let nextGoalId = worker.goalId;
 
-      if (worker.goalMode === 'goal' && worker.goalId) {
-        const goal = await this.#runtime.getGoal({
-          projectId: this.#projectId,
-          sessionId: worker.sessionId,
-          workspace: this.#workspace,
-          goalId: worker.goalId,
-          includeTerminal: true,
-        });
-        if (goal) {
-          if (goal.status === 'cancelled') {
-            throw new SecretaryError(
-              'WORK_CANCELLED',
-              `Goal "${goal.goalId}" is cancelled; cannot resume.`
-            );
-          }
-          if (goal.status === 'paused' || goal.status === 'blocked' || goal.status === 'waiting') {
-            const resumedGoal = await this.#runtime.resumeGoal({
-              projectId: this.#projectId,
-              sessionId: worker.sessionId,
-              workspace: this.#workspace,
-              goalId: goal.goalId,
-              expectedRevision: goal.revision,
-            });
-            goalStatus = resumedGoal.status;
-          } else if (goal.status === 'completed' && needsDispatch) {
-            const createdGoal = await this.#runtime.createGoal({
-              projectId: this.#projectId,
-              sessionId: worker.sessionId,
-              workspace: this.#workspace,
-              text: effectiveRequirement,
-            });
-            nextGoalId = createdGoal.goalId;
-            goalStatus = createdGoal.status;
-          } else {
-            goalStatus = goal.status;
-          }
+      if (existingGoal) {
+        if (
+          existingGoal.status === 'paused' ||
+          existingGoal.status === 'blocked' ||
+          existingGoal.status === 'waiting'
+        ) {
+          const resumedGoal = await this.#runtime.resumeGoal({
+            projectId: this.#projectId,
+            sessionId: worker.sessionId,
+            workspace: this.#workspace,
+            goalId: existingGoal.goalId,
+            expectedRevision: existingGoal.revision,
+          });
+          goalStatus = resumedGoal.status;
+        } else if (existingGoal.status === 'completed' && needsDispatch) {
+          const createdGoal = await this.#runtime.createGoal({
+            projectId: this.#projectId,
+            sessionId: worker.sessionId,
+            workspace: this.#workspace,
+            text: effectiveRequirement,
+          });
+          nextGoalId = createdGoal.goalId;
+          goalStatus = createdGoal.status;
+        } else {
+          goalStatus = existingGoal.status;
         }
       }
 
@@ -1383,12 +1474,8 @@ class SecretaryAppImpl implements SecretaryApp {
         });
       }
 
-      const workerSession = await this.#ensureWorkerLoaded(worker);
-      if (workerSession.status === 'interrupted') {
-        throw new SecretaryError(
-          'SESSION_INTERRUPTED',
-          `Worker "${worker.sessionId}" is interrupted and requires explicit interruption resolution.`
-        );
+      if (!workerSession) {
+        workerSession = await this.#ensureWorkerLoaded(worker);
       }
 
       const brief = buildResumeDispatchBrief({
@@ -1813,187 +1900,209 @@ class SecretaryAppImpl implements SecretaryApp {
 
   createCoordinator(): SecretaryToolCoordinator {
     return {
-      delegateWork: async (params: DelegateWorkToolParams): Promise<DelegateWorkToolResult> => {
+      delegateWork: async (
+        params: DelegateWorkToolParams,
+        toolCallId?: string
+      ): Promise<DelegateWorkToolResult> => {
         this.#assertOpen();
         const originalUserRequest = this.#getActiveOriginalUserRequest();
+        const turn = this.#activeMainTurn;
+        const slot = turn ? this.#allocateDelegationSlot(turn, toolCallId) : undefined;
 
-        const availableRefs = Object.keys(this.#workerProfiles);
-        const profileRef = params.capabilityProfileRef
-          ? validateSafeId('capabilityProfileRef', params.capabilityProfileRef)
-          : (this.#defaultWorkerProfileRef ??
-            (availableRefs.length === 1 ? availableRefs[0] : undefined));
-
-        if (!profileRef) {
-          throw new SecretaryError(
-            'PROFILE_NOT_FOUND',
-            `capabilityProfileRef is required because ${availableRefs.length} profiles are configured (${availableRefs.join(', ') || 'none'}).`
-          );
-        }
-        const profile = this.#workerProfiles[profileRef];
-        if (!profile) {
-          throw new SecretaryError(
-            'PROFILE_NOT_AUTHORIZED',
-            `Unknown or unauthorized worker capability profile "${profileRef}".`
-          );
-        }
-
-        const workerSessionId = randomUUID();
-        const deliveryId = randomUUID();
-        const hostOpts = buildWorkerRuntimeHostOptions({
-          profileRef,
-          profile,
-          context: {
-            projectId: this.#projectId,
-            workspace: this.#workspace,
-            sessionId: workerSessionId,
-            mode: 'create',
-          },
-          magpie: this.#options.workerMagpie ?? this.#options.magpie,
-        });
-
-        const workerSession = await this.#runtime.createSession({
-          sessionId: workerSessionId,
-          project: { projectId: this.#projectId, workspace: this.#workspace },
-          ...hostOpts,
-        });
-        this.#openWorkers.set(workerSessionId, workerSession);
-
-        let goal: SessionGoal | undefined;
-        const goalMode: 'none' | 'goal' = params.useGoal === true ? 'goal' : 'none';
         try {
-          if (goalMode === 'goal') {
-            goal = await this.#runtime.createGoal({
-              projectId: this.#projectId,
-              sessionId: workerSessionId,
-              workspace: this.#workspace,
-              text: params.goalText ?? params.taskBrief,
-            });
+          const availableRefs = Object.keys(this.#workerProfiles);
+          const profileRef = params.capabilityProfileRef
+            ? validateSafeId('capabilityProfileRef', params.capabilityProfileRef)
+            : (this.#defaultWorkerProfileRef ??
+              (availableRefs.length === 1 ? availableRefs[0] : undefined));
+
+          if (!profileRef) {
+            throw new SecretaryError(
+              'PROFILE_NOT_FOUND',
+              `capabilityProfileRef is required because ${availableRefs.length} profiles are configured (${availableRefs.join(', ') || 'none'}).`
+            );
+          }
+          const profile = this.#workerProfiles[profileRef];
+          if (!profile) {
+            throw new SecretaryError(
+              'PROFILE_NOT_AUTHORIZED',
+              `Unknown or unauthorized worker capability profile "${profileRef}".`
+            );
           }
 
-          const now = new Date().toISOString();
-          const initialHistory: PersistedRequirementRevision = {
-            requirementVersion: 1,
-            mode: 'initial',
-            changeSummary: params.taskBrief,
-            effectiveRequirement: params.taskBrief,
-            sourceUserRequest: originalUserRequest,
-            ...(this.#activeMainTurn?.deliveryId !== undefined
-              ? { sourceDeliveryId: this.#activeMainTurn.deliveryId }
-              : {}),
-            recordedAt: now,
-          };
-
-          const assignmentSeq = await this.#store.mutate((draft) => {
-            const seq = draft.nextAssignmentSeq;
-            draft.nextAssignmentSeq = seq + 1;
-            draft.workers[workerSessionId] = {
+          const workerSessionId = randomUUID();
+          const deliveryId = randomUUID();
+          const hostOpts = buildWorkerRuntimeHostOptions({
+            profileRef,
+            profile,
+            context: {
+              projectId: this.#projectId,
+              workspace: this.#workspace,
               sessionId: workerSessionId,
-              assignmentSeq: seq,
-              title: params.title,
-              capabilityProfileRef: profileRef,
-              goalMode,
-              ...(goal !== undefined ? { goalId: goal.goalId } : {}),
-              lifecycleStatus: 'active',
-              requirementVersion: 1,
-              originalRequirement: params.taskBrief,
-              originalUserRequest,
-              effectiveRequirement: params.taskBrief,
-              deferredExecution: false,
-              requirementHistory: [initialHistory],
-              createdAt: now,
-              updatedAt: now,
-              currentStageVersion: 0,
-              stages: [],
-            };
-            return seq;
+              mode: 'create',
+            },
+            magpie: this.#options.workerMagpie ?? this.#options.magpie,
           });
 
-          this.#getOrCreatePendingBuffer(workerSessionId, deliveryId);
-          let receipt: RuntimeDeliveryReceipt;
+          const workerSession = await this.#runtime.createSession({
+            sessionId: workerSessionId,
+            project: { projectId: this.#projectId, workspace: this.#workspace },
+            ...hostOpts,
+          });
+          this.#openWorkers.set(workerSessionId, workerSession);
+
+          let goal: SessionGoal | undefined;
+          const goalMode: 'none' | 'goal' = params.useGoal === true ? 'goal' : 'none';
           try {
-            receipt = await workerSession.deliver(params.taskBrief, { deliveryId });
-          } catch (error) {
-            this.#pendingDeliveries.delete(deliveryId);
-            throw error;
-          }
-
-          this.#trackDeliveryReceipt(workerSessionId, receipt);
-
-          const stage = await this.#store.mutate((draft) => {
-            const worker = draft.workers[workerSessionId];
-            if (!worker) {
-              throw new SecretaryError(
-                'STORE_CORRUPT',
-                `Worker "${workerSessionId}" disappeared before stage commit.`
-              );
+            if (goalMode === 'goal') {
+              goal = await this.#runtime.createGoal({
+                projectId: this.#projectId,
+                sessionId: workerSessionId,
+                workspace: this.#workspace,
+                text: params.goalText ?? params.taskBrief,
+              });
             }
-            const buf = this.#pendingDeliveries.get(deliveryId);
-            const builtStage = buildStageFromBuffer({
-              stageVersion: 1,
-              requirementVersion: 1,
-              stageKind: 'delegate',
-              deliveryId,
-              originalUserRequest,
-              taskBrief: params.taskBrief,
-              acceptedAt: receipt.acceptedAt,
-              ...(receipt.executionId !== undefined
-                ? { initialExecutionId: receipt.executionId }
-                : {}),
-              initialRunId: receipt.runId,
-              ...(buf !== undefined ? { buffer: buf } : {}),
-            });
 
-            const turn = this.#activeMainTurn;
-            if (turn) {
-              turn.delegatedSessionIds.push(workerSessionId);
-              if (params.setFocus === true) {
-                draft.focusedSessionId = workerSessionId;
-                turn.focusUpdatedByTurn = true;
-              } else if (params.setFocus !== false) {
-                if (turn.delegatedSessionIds.length === 1 && !turn.hadExplicitFocusBeforeTurn) {
-                  draft.focusedSessionId = workerSessionId;
-                } else if (
-                  turn.delegatedSessionIds.length > 1 &&
-                  !turn.focusUpdatedByTurn &&
-                  !turn.hadExplicitFocusBeforeTurn
-                ) {
-                  delete draft.focusedSessionId;
+            // Preserve trusted in-turn tool call order for assignmentSeq without serializing worker execution.
+            if (turn && slot) {
+              for (let i = 0; i < slot.orderIndex; i++) {
+                const prev = turn.delegationSlots[i];
+                if (prev) {
+                  await prev.done;
                 }
               }
             }
 
-            draft.workers[workerSessionId] = {
-              ...worker,
-              updatedAt: new Date().toISOString(),
-              currentStageVersion: 1,
-              stages: appendBoundedStage(worker.stages, builtStage),
+            this.#getOrCreatePendingBuffer(workerSessionId, deliveryId);
+            let receipt: RuntimeDeliveryReceipt;
+            try {
+              receipt = await workerSession.deliver(params.taskBrief, { deliveryId });
+            } catch (error) {
+              this.#pendingDeliveries.delete(deliveryId);
+              throw error;
+            }
+
+            this.#trackDeliveryReceipt(workerSessionId, receipt);
+
+            const now = new Date().toISOString();
+            const initialHistory: PersistedRequirementRevision = {
+              requirementVersion: 1,
+              mode: 'initial',
+              changeSummary: params.taskBrief,
+              effectiveRequirement: params.taskBrief,
+              sourceUserRequest: originalUserRequest,
+              ...(turn?.deliveryId !== undefined ? { sourceDeliveryId: turn.deliveryId } : {}),
+              recordedAt: now,
             };
-            return builtStage;
-          });
 
-          const committedWorker = this.#store.getSnapshot().workers[workerSessionId];
-          if (committedWorker) {
-            this.#recordObservedWorkers([committedWorker]);
+            const { assignmentSeq, stage } = await this.#store.mutate((draft) => {
+              const seq = draft.nextAssignmentSeq;
+              draft.nextAssignmentSeq = seq + 1;
+
+              const buf = this.#pendingDeliveries.get(deliveryId);
+              const builtStage = buildStageFromBuffer({
+                stageVersion: 1,
+                requirementVersion: 1,
+                stageKind: 'delegate',
+                deliveryId,
+                originalUserRequest,
+                taskBrief: params.taskBrief,
+                acceptedAt: receipt.acceptedAt,
+                ...(receipt.executionId !== undefined
+                  ? { initialExecutionId: receipt.executionId }
+                  : {}),
+                initialRunId: receipt.runId,
+                ...(buf !== undefined ? { buffer: buf } : {}),
+              });
+
+              const activeTurn = this.#activeMainTurn;
+              if (activeTurn) {
+                activeTurn.delegatedSessionIds.push(workerSessionId);
+                if (params.setFocus === true) {
+                  draft.focusedSessionId = workerSessionId;
+                  activeTurn.focusUpdatedByTurn = true;
+                } else if (params.setFocus !== false) {
+                  if (
+                    activeTurn.delegatedSessionIds.length === 1 &&
+                    !activeTurn.hadExplicitFocusBeforeTurn
+                  ) {
+                    draft.focusedSessionId = workerSessionId;
+                  } else if (
+                    activeTurn.delegatedSessionIds.length > 1 &&
+                    !activeTurn.focusUpdatedByTurn &&
+                    !activeTurn.hadExplicitFocusBeforeTurn
+                  ) {
+                    delete draft.focusedSessionId;
+                  }
+                }
+              }
+
+              const hasVerifiedDeliverable =
+                builtStage.resultId !== undefined ||
+                (builtStage.assistantEntryIds.length > 0 &&
+                  builtStage.entryAssociation === 'associated');
+              if (
+                builtStage.settlement === 'settled' &&
+                builtStage.executed === true &&
+                builtStage.outcome === 'completed' &&
+                hasVerifiedDeliverable
+              ) {
+                draft.lastCompletedSessionId = workerSessionId;
+                draft.lastCompletedAt = builtStage.settledAt ?? now;
+              }
+
+              draft.workers[workerSessionId] = {
+                sessionId: workerSessionId,
+                assignmentSeq: seq,
+                title: params.title,
+                capabilityProfileRef: profileRef,
+                goalMode,
+                ...(goal !== undefined ? { goalId: goal.goalId } : {}),
+                lifecycleStatus: 'active',
+                requirementVersion: 1,
+                originalRequirement: params.taskBrief,
+                originalUserRequest,
+                effectiveRequirement: params.taskBrief,
+                deferredExecution: false,
+                requirementHistory: [initialHistory],
+                createdAt: now,
+                updatedAt: now,
+                currentStageVersion: 1,
+                stages: [builtStage],
+              };
+
+              return { assignmentSeq: seq, stage: builtStage };
+            });
+
+            const committedWorker = this.#store.getSnapshot().workers[workerSessionId];
+            if (committedWorker) {
+              this.#recordObservedWorkers([committedWorker]);
+            }
+
+            return {
+              sessionId: workerSessionId,
+              assignmentSeq,
+              title: params.title,
+              capabilityProfileRef: profileRef,
+              requirementVersion: 1,
+              stageVersion: 1,
+              deliveryId,
+              ...(stage.executionId !== undefined ? { executionId: stage.executionId } : {}),
+              initialStatus: receipt.initialStatus,
+              goalMode,
+              ...(goal !== undefined ? { goalId: goal.goalId } : {}),
+              acceptedAt: receipt.acceptedAt,
+            };
+          } catch (error) {
+            await workerSession.unload().catch(() => undefined);
+            this.#openWorkers.delete(workerSessionId);
+            throw error;
           }
-
-          return {
-            sessionId: workerSessionId,
-            assignmentSeq,
-            title: params.title,
-            capabilityProfileRef: profileRef,
-            requirementVersion: 1,
-            stageVersion: 1,
-            deliveryId,
-            ...(stage.executionId !== undefined ? { executionId: stage.executionId } : {}),
-            initialStatus: receipt.initialStatus,
-            goalMode,
-            ...(goal !== undefined ? { goalId: goal.goalId } : {}),
-            acceptedAt: receipt.acceptedAt,
-          };
-        } catch (error) {
-          await workerSession.unload().catch(() => undefined);
-          this.#openWorkers.delete(workerSessionId);
-          throw error;
+        } finally {
+          if (slot && !slot.settled) {
+            slot.settled = true;
+            slot.resolveDone();
+          }
         }
       },
 
@@ -2284,6 +2393,8 @@ class SecretaryAppImpl implements SecretaryApp {
             );
           }
 
+          this.#assertProfileAuthorized(worker.capabilityProfileRef);
+
           const runtimeSummary = await this.#runtime.getSession({
             projectId: this.#projectId,
             sessionId: worker.sessionId,
@@ -2306,45 +2417,59 @@ class SecretaryAppImpl implements SecretaryApp {
 
           const shouldDispatch = lifecycle === 'active' && params.dispatch !== false;
 
+          const existingGoal =
+            worker.goalMode === 'goal' && worker.goalId
+              ? await this.#runtime.getGoal({
+                  projectId: this.#projectId,
+                  sessionId: worker.sessionId,
+                  workspace: this.#workspace,
+                  goalId: worker.goalId,
+                  includeTerminal: true,
+                })
+              : undefined;
+          if (existingGoal?.status === 'cancelled') {
+            throw new SecretaryError(
+              'WORK_CANCELLED',
+              `Goal "${existingGoal.goalId}" is cancelled; cannot revise.`
+            );
+          }
+
+          // When dispatching, load worker session and check interruption BEFORE any Goal mutation or stop/withdraw.
+          let workerSession: RuntimeSession | undefined;
+          if (shouldDispatch) {
+            workerSession = await this.#ensureWorkerLoaded(worker);
+            if (workerSession.status === 'interrupted') {
+              throw new SecretaryError(
+                'SESSION_INTERRUPTED',
+                `Worker "${worker.sessionId}" is interrupted and requires explicit interruption resolution.`
+              );
+            }
+          }
+
           // Update or create Goal BEFORE stopping old execution so Goal failures never damage running state.
           let nextGoalId = worker.goalId;
           let updatedGoalRevision: number | undefined;
-          if (worker.goalMode === 'goal' && worker.goalId) {
-            const goal = await this.#runtime.getGoal({
-              projectId: this.#projectId,
-              sessionId: worker.sessionId,
-              workspace: this.#workspace,
-              goalId: worker.goalId,
-              includeTerminal: true,
-            });
+          if (existingGoal) {
             const targetGoalText = params.goalText ?? nextEffective;
-            if (goal) {
-              if (goal.status === 'cancelled') {
-                throw new SecretaryError(
-                  'WORK_CANCELLED',
-                  `Goal "${goal.goalId}" is cancelled; cannot revise.`
-                );
-              }
-              if (!isTerminalGoal(goal.status)) {
-                const updatedGoal = await this.#runtime.updateGoal({
-                  projectId: this.#projectId,
-                  sessionId: worker.sessionId,
-                  workspace: this.#workspace,
-                  goalId: goal.goalId,
-                  expectedRevision: goal.revision,
-                  text: targetGoalText,
-                });
-                updatedGoalRevision = updatedGoal.revision;
-              } else if (shouldDispatch) {
-                const newGoal = await this.#runtime.createGoal({
-                  projectId: this.#projectId,
-                  sessionId: worker.sessionId,
-                  workspace: this.#workspace,
-                  text: targetGoalText,
-                });
-                nextGoalId = newGoal.goalId;
-                updatedGoalRevision = newGoal.revision;
-              }
+            if (!isTerminalGoal(existingGoal.status)) {
+              const updatedGoal = await this.#runtime.updateGoal({
+                projectId: this.#projectId,
+                sessionId: worker.sessionId,
+                workspace: this.#workspace,
+                goalId: existingGoal.goalId,
+                expectedRevision: existingGoal.revision,
+                text: targetGoalText,
+              });
+              updatedGoalRevision = updatedGoal.revision;
+            } else if (shouldDispatch) {
+              const newGoal = await this.#runtime.createGoal({
+                projectId: this.#projectId,
+                sessionId: worker.sessionId,
+                workspace: this.#workspace,
+                text: targetGoalText,
+              });
+              nextGoalId = newGoal.goalId;
+              updatedGoalRevision = newGoal.revision;
             }
           }
 
@@ -2421,12 +2546,8 @@ class SecretaryAppImpl implements SecretaryApp {
             };
           }
 
-          const workerSession = await this.#ensureWorkerLoaded(worker);
-          if (workerSession.status === 'interrupted') {
-            throw new SecretaryError(
-              'SESSION_INTERRUPTED',
-              `Worker "${worker.sessionId}" is interrupted and requires explicit interruption resolution.`
-            );
+          if (!workerSession) {
+            workerSession = await this.#ensureWorkerLoaded(worker);
           }
 
           const dispatchBrief = buildRevisionDispatchBrief({
@@ -2578,6 +2699,8 @@ class SecretaryAppImpl implements SecretaryApp {
             );
           }
 
+          this.#assertProfileAuthorized(worker.capabilityProfileRef);
+
           const runtimeSummary = await this.#runtime.getSession({
             projectId: this.#projectId,
             sessionId: worker.sessionId,
@@ -2598,42 +2721,53 @@ class SecretaryAppImpl implements SecretaryApp {
             );
           }
 
+          const existingGoal =
+            worker.goalMode === 'goal' && worker.goalId
+              ? await this.#runtime.getGoal({
+                  projectId: this.#projectId,
+                  sessionId: worker.sessionId,
+                  workspace: this.#workspace,
+                  goalId: worker.goalId,
+                  includeTerminal: true,
+                })
+              : undefined;
+          if (existingGoal?.status === 'cancelled') {
+            throw new SecretaryError(
+              'WORK_CANCELLED',
+              `Goal "${existingGoal.goalId}" is cancelled; cannot retry.`
+            );
+          }
+
+          // Load and verify worker session BEFORE any Goal transition or stop/withdraw side effect.
+          const workerSession = await this.#ensureWorkerLoaded(worker);
+          if (workerSession.status === 'interrupted') {
+            throw new SecretaryError(
+              'SESSION_INTERRUPTED',
+              `Worker "${worker.sessionId}" is interrupted and requires explicit interruption resolution.`
+            );
+          }
+
           const reqVer = getWorkerRequirementVersion(worker);
           const effectiveRequirement = getWorkerEffectiveRequirement(worker);
 
           let nextGoalId = worker.goalId;
-          if (worker.goalMode === 'goal' && worker.goalId) {
-            const goal = await this.#runtime.getGoal({
-              projectId: this.#projectId,
-              sessionId: worker.sessionId,
-              workspace: this.#workspace,
-              goalId: worker.goalId,
-              includeTerminal: true,
-            });
-            if (goal) {
-              if (goal.status === 'cancelled') {
-                throw new SecretaryError(
-                  'WORK_CANCELLED',
-                  `Goal "${goal.goalId}" is cancelled; cannot retry.`
-                );
-              }
-              if (goal.status === 'blocked' || goal.status === 'waiting') {
-                await this.#runtime.resumeGoal({
-                  projectId: this.#projectId,
-                  sessionId: worker.sessionId,
-                  workspace: this.#workspace,
-                  goalId: goal.goalId,
-                  expectedRevision: goal.revision,
-                });
-              } else if (goal.status === 'completed') {
-                const newGoal = await this.#runtime.createGoal({
-                  projectId: this.#projectId,
-                  sessionId: worker.sessionId,
-                  workspace: this.#workspace,
-                  text: effectiveRequirement,
-                });
-                nextGoalId = newGoal.goalId;
-              }
+          if (existingGoal) {
+            if (existingGoal.status === 'blocked' || existingGoal.status === 'waiting') {
+              await this.#runtime.resumeGoal({
+                projectId: this.#projectId,
+                sessionId: worker.sessionId,
+                workspace: this.#workspace,
+                goalId: existingGoal.goalId,
+                expectedRevision: existingGoal.revision,
+              });
+            } else if (existingGoal.status === 'completed') {
+              const newGoal = await this.#runtime.createGoal({
+                projectId: this.#projectId,
+                sessionId: worker.sessionId,
+                workspace: this.#workspace,
+                text: effectiveRequirement,
+              });
+              nextGoalId = newGoal.goalId;
             }
           }
 
@@ -2641,14 +2775,6 @@ class SecretaryAppImpl implements SecretaryApp {
           if (params.replaceActive === true) {
             const stopped = await this.#stopAndWithdrawOldWorkerWork(worker);
             withdrawnDeliveryIds = stopped.withdrawnDeliveryIds;
-          }
-
-          const workerSession = await this.#ensureWorkerLoaded(worker);
-          if (workerSession.status === 'interrupted') {
-            throw new SecretaryError(
-              'SESSION_INTERRUPTED',
-              `Worker "${worker.sessionId}" is interrupted and requires explicit interruption resolution.`
-            );
           }
 
           const retryBrief = buildRetryDispatchBrief({
@@ -3078,7 +3204,7 @@ async function initializeSecretarySessionAndApp(params: {
   };
 
   const coordinatorProxy: SecretaryToolCoordinator = {
-    delegateWork: (p) => getCoordinator().delegateWork(p),
+    delegateWork: (p, toolCallId) => getCoordinator().delegateWork(p, toolCallId),
     listWorks: (p) => getCoordinator().listWorks(p),
     getWorkStatus: (id) => getCoordinator().getWorkStatus(id),
     readWorkResult: (id, opts) => getCoordinator().readWorkResult(id, opts),

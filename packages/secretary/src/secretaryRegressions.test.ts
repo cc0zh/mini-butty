@@ -6,6 +6,7 @@ import {
   createDeferred,
   getLastWireUserText,
   getWireToolOutputsSinceLastUser,
+  type MockGatewayContext,
   type MockMagpieServer,
   sendWireText,
   sendWireToolCall,
@@ -53,6 +54,121 @@ function createIsolatedEnv(prefix: string) {
       rmSync(root, { recursive: true, force: true });
     },
   };
+}
+
+function sendMultiWireToolCalls(
+  ctx: MockGatewayContext,
+  api: MagpieApi,
+  calls: ReadonlyArray<{
+    readonly id: string;
+    readonly name: string;
+    readonly args: Record<string, unknown>;
+  }>
+): Promise<void> {
+  return (async () => {
+    ctx.sendSseHeaders();
+    if (api === 'openai-responses') {
+      const responseId = `resp_multi_${ctx.request.id}`;
+      await ctx.sendSseJson(
+        { type: 'response.created', response: { id: responseId, status: 'in_progress' } },
+        { event: 'response.created' }
+      );
+      const output: unknown[] = [];
+      for (let i = 0; i < calls.length; i += 1) {
+        const c = calls[i];
+        if (!c) continue;
+        const itemId = `fc_multi_${ctx.request.id}_${i}`;
+        const argsJson = JSON.stringify(c.args);
+        await ctx.sendSseJson(
+          {
+            type: 'response.output_item.added',
+            output_index: i,
+            item: {
+              id: itemId,
+              type: 'function_call',
+              call_id: c.id,
+              name: c.name,
+              arguments: '',
+              status: 'in_progress',
+            },
+          },
+          { event: 'response.output_item.added' }
+        );
+        await ctx.sendSseJson(
+          {
+            type: 'response.function_call_arguments.delta',
+            item_id: itemId,
+            output_index: i,
+            delta: argsJson,
+          },
+          { event: 'response.function_call_arguments.delta' }
+        );
+        await ctx.sendSseJson(
+          {
+            type: 'response.function_call_arguments.done',
+            item_id: itemId,
+            output_index: i,
+            arguments: argsJson,
+          },
+          { event: 'response.function_call_arguments.done' }
+        );
+        const doneItem = {
+          id: itemId,
+          type: 'function_call',
+          call_id: c.id,
+          name: c.name,
+          arguments: argsJson,
+          status: 'completed',
+        };
+        output.push(doneItem);
+        await ctx.sendSseJson(
+          { type: 'response.output_item.done', output_index: i, item: doneItem },
+          { event: 'response.output_item.done' }
+        );
+      }
+      await ctx.sendSseJson(
+        { type: 'response.completed', response: { id: responseId, status: 'completed', output } },
+        { event: 'response.completed' }
+      );
+      ctx.rawResponse.end();
+      return;
+    }
+
+    const completionId = `chatcmpl-multi-${ctx.request.id}`;
+    const created = Math.floor(Date.now() / 1000);
+    const model = ctx.request.body.model ?? 'mock-model';
+    await ctx.sendSseJson({
+      id: completionId,
+      object: 'chat.completion.chunk',
+      created,
+      model,
+      choices: [
+        {
+          index: 0,
+          delta: {
+            role: 'assistant',
+            content: null,
+            tool_calls: calls.map((c, idx) => ({
+              index: idx,
+              id: c.id,
+              type: 'function',
+              function: { name: c.name, arguments: JSON.stringify(c.args) },
+            })),
+          },
+          finish_reason: null,
+        },
+      ],
+    });
+    await ctx.sendSseJson({
+      id: completionId,
+      object: 'chat.completion.chunk',
+      created,
+      model,
+      choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+    });
+    await ctx.sendDone();
+    ctx.rawResponse.end();
+  })();
 }
 
 function makeSimpleProfiles(): WorkerProfileRegistry {
@@ -1191,5 +1307,565 @@ describe('[M4.2 Regressions] B (DELIVERY_CONFLICT), D1 (queued fresh index), and
     const dNeg3 = await appNeg3.getWorkDetail(wid);
     expect(dNeg3.result.available).toBe(false);
     expect(dNeg3.result.verificationStatus).toBe('interrupted');
+  });
+
+  for (const api of ['openai-completions', 'openai-responses'] as const) {
+    it(`(${api}) M4.3 Regression 1: parallel delegate_work batch preserves tool-call assignmentSeq [1,2,3] with mixed useGoal, interleaved completion, failed delegation without gaps/ghosts, and reopen`, async () => {
+      const env = createIsolatedEnv(`mb-sec-reg-m43-1-${api}-`);
+      cleanups.push(() => env.cleanup());
+
+      const task1Arrived = createDeferred<void>();
+      const task1Release = createDeferred<void>();
+      const task3Arrived = createDeferred<void>();
+      const task3Release = createDeferred<void>();
+
+      const server = await startMockMagpieServer(async (ctx) => {
+        const model = ctx.request.body.model;
+        const userText = getLastWireUserText(ctx, api);
+        const toolOutputs = getWireToolOutputsSinceLastUser(ctx, api);
+
+        if (model === 'sec-r1') {
+          if (userText === 'BATCH_THREE_MIXED_GOAL') {
+            if (toolOutputs.length === 0) {
+              await sendMultiWireToolCalls(ctx, api, [
+                {
+                  id: 'del_batch_1',
+                  name: 'delegate_work',
+                  args: { title: '杭州Goal任务', taskBrief: 'TASK_1_HOLD', useGoal: true },
+                },
+                {
+                  id: 'del_batch_2',
+                  name: 'delegate_work',
+                  args: { title: '上海普通任务', taskBrief: 'TASK_2_FAST', useGoal: false },
+                },
+                {
+                  id: 'del_batch_3',
+                  name: 'delegate_work',
+                  args: { title: '简历分析任务', taskBrief: 'TASK_3_HOLD', useGoal: false },
+                },
+              ]);
+              return;
+            }
+            await sendWireText(ctx, api, [toolOutputs.join('\n')]);
+            return;
+          }
+
+          if (userText === 'BATCH_WITH_FAILURE') {
+            if (toolOutputs.length === 0) {
+              await sendMultiWireToolCalls(ctx, api, [
+                {
+                  id: 'del_fail_ok_a',
+                  name: 'delegate_work',
+                  args: { title: '有效A', taskBrief: 'TASK_FAST_A', useGoal: true },
+                },
+                {
+                  id: 'del_fail_bad_b',
+                  name: 'delegate_work',
+                  args: {
+                    title: '无效ProfileB',
+                    taskBrief: 'TASK_FAIL_B',
+                    capabilityProfileRef: 'missing-profile',
+                  },
+                },
+                {
+                  id: 'del_fail_ok_c',
+                  name: 'delegate_work',
+                  args: { title: '有效C', taskBrief: 'TASK_FAST_C', useGoal: false },
+                },
+              ]);
+              return;
+            }
+            await sendWireText(ctx, api, [toolOutputs.join('\n')]);
+            return;
+          }
+
+          if (userText === 'LIST_ASC') {
+            if (toolOutputs.length === 0) {
+              await sendWireToolCall(ctx, api, {
+                id: 'list_asc_call',
+                name: 'list_works',
+                args: { sortBy: 'assignment_asc', limit: 10 },
+              });
+              return;
+            }
+            await sendWireText(ctx, api, [toolOutputs[0] ?? '']);
+            return;
+          }
+
+          await sendWireText(ctx, api, ['ok']);
+          return;
+        }
+
+        // Worker responses
+        if (userText === 'TASK_1_HOLD') {
+          if (toolOutputs.length === 0) {
+            task1Arrived.resolve();
+            await task1Release.promise;
+            await sendWireToolCall(ctx, api, {
+              id: 'r1_gc',
+              name: 'goal_complete',
+              args: { summary: 'Task 1 goal completed' },
+            });
+            return;
+          }
+          await sendWireText(ctx, api, ['TASK_1_DONE']);
+          return;
+        }
+        if (userText === 'TASK_3_HOLD') {
+          task3Arrived.resolve();
+          await task3Release.promise;
+          await sendWireText(ctx, api, ['TASK_3_DONE']);
+          return;
+        }
+        if (userText === 'TASK_FAST_A') {
+          if (toolOutputs.length === 0) {
+            await sendWireToolCall(ctx, api, {
+              id: 'r1_a_gc',
+              name: 'goal_complete',
+              args: { summary: 'Task A goal completed' },
+            });
+            return;
+          }
+          await sendWireText(ctx, api, ['TASK_A_DONE']);
+          return;
+        }
+        await sendWireText(ctx, api, [`DONE:${userText}`]);
+      });
+      servers.push(server);
+
+      const profiles: WorkerProfileRegistry = {
+        'simple-worker': {
+          description: 'Minimal worker profile with goalDeclarationTools',
+          goalDeclarationTools: true,
+          buildSessionCapabilities: () => ({
+            tools: [],
+            policy: { allowedTools: [] },
+          }),
+        },
+      };
+
+      const app = await createSecretaryApp({
+        dataDir: env.dataDir,
+        project: { projectId: 'proj-m43-r1', workspace: env.workspace },
+        magpie: { baseUrl: server.baseUrl, api, modelId: 'sec-r1', apiKey: 'k' },
+        workerMagpie: { baseUrl: server.baseUrl, api, modelId: 'wrk-r1', apiKey: 'k' },
+        workerProfiles: profiles,
+      });
+      apps.push(app);
+
+      const batchRes = await app.send('BATCH_THREE_MIXED_GOAL');
+      const parsedResults = batchRes.text.split('\n').reduce<string[]>((acc, line) => {
+        if (line.trim().startsWith('{')) acc.push(line);
+        return acc;
+      }, []);
+      // Parse JSON objects from toolOutputs joined by \n
+      const toolJsonItems = batchRes.text
+        .split(/\n(?=\{)/u)
+        .map(
+          (chunk) => JSON.parse(chunk) as { assignmentSeq: number; title: string; goalMode: string }
+        );
+
+      expect(toolJsonItems.map((x) => x.assignmentSeq)).toEqual([1, 2, 3]);
+      expect(toolJsonItems.map((x) => x.title)).toEqual([
+        '杭州Goal任务',
+        '上海普通任务',
+        '简历分析任务',
+      ]);
+      expect(toolJsonItems.map((x) => x.goalMode)).toEqual(['goal', 'none', 'none']);
+      expect(parsedResults.length).toBeGreaterThanOrEqual(0);
+
+      await withTimeout(task1Arrived.promise, 5000, 'task 1 arrived');
+      await withTimeout(task3Arrived.promise, 5000, 'task 3 arrived');
+
+      // Interleaved completion: #2 finishes first, then #3, then #1
+      const dl2 = Date.now() + 5000;
+      while (Date.now() < dl2) {
+        const ov = await app.getWorkOverview();
+        const w2 = ov.workers.find((w) => w.assignmentSeq === 2);
+        if (w2?.settlement === 'settled') break;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect((await app.getWorkOverview()).lastCompletedSessionId).toBe(
+        (await app.getWorkOverview()).workers.find((w) => w.assignmentSeq === 2)?.sessionId
+      );
+
+      task3Release.resolve();
+      const dl3 = Date.now() + 5000;
+      while (Date.now() < dl3) {
+        const ov = await app.getWorkOverview();
+        const w3 = ov.workers.find((w) => w.assignmentSeq === 3);
+        if (w3?.settlement === 'settled') break;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      task1Release.resolve();
+      const dl1 = Date.now() + 5000;
+      while (Date.now() < dl1) {
+        const ov = await app.getWorkOverview();
+        const w1 = ov.workers.find((w) => w.assignmentSeq === 1);
+        if (w1?.settlement === 'settled') break;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      // Batch with one failing delegation: no duplicate, no gap, no ghost worker
+      await app.send('BATCH_WITH_FAILURE');
+      const dl5 = Date.now() + 5000;
+      while (Date.now() < dl5) {
+        const ov = await app.getWorkOverview();
+        if (ov.workers.length === 5 && ov.workers.every((w) => w.settlement === 'settled')) break;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      const listRes = await app.send('LIST_ASC');
+      const listed = JSON.parse(listRes.text) as {
+        totalManaged: number;
+        items: Array<{ assignmentSeq: number; title: string; goalMode: string }>;
+      };
+      expect(listed.totalManaged).toBe(5);
+      expect(listed.items.map((w) => w.assignmentSeq)).toEqual([1, 2, 3, 4, 5]);
+      expect(listed.items.map((w) => w.title)).toEqual([
+        '杭州Goal任务',
+        '上海普通任务',
+        '简历分析任务',
+        '有效A',
+        '有效C',
+      ]);
+      expect(listed.items.map((w) => w.goalMode)).toEqual(['goal', 'none', 'none', 'goal', 'none']);
+
+      await app.close();
+      const reopened = await openSecretaryApp({
+        dataDir: env.dataDir,
+        project: { projectId: 'proj-m43-r1', workspace: env.workspace },
+        magpie: { baseUrl: server.baseUrl, api, modelId: 'sec-r1', apiKey: 'k' },
+        workerMagpie: { baseUrl: server.baseUrl, api, modelId: 'wrk-r1', apiKey: 'k' },
+        workerProfiles: profiles,
+      });
+      apps.push(reopened);
+
+      const ovReopen = await reopened.getWorkOverview();
+      expect(ovReopen.workers).toHaveLength(5);
+      const seqSorted = [...ovReopen.workers].sort((a, b) => a.assignmentSeq - b.assignmentSeq);
+      expect(seqSorted.map((w) => [w.assignmentSeq, w.title, w.goalMode])).toEqual([
+        [1, '杭州Goal任务', 'goal'],
+        [2, '上海普通任务', 'none'],
+        [3, '简历分析任务', 'none'],
+        [4, '有效A', 'goal'],
+        [5, '有效C', 'none'],
+      ]);
+    });
+  }
+
+  it('M4.3 Regression 2: unauthorized profile rejection on retry_work, revise_work, and resume_work leaves goals.json, requirements, and results intact and recovers cleanly when profile is restored', async () => {
+    const env = createIsolatedEnv('mb-sec-reg-m43-2-');
+    cleanups.push(() => env.cleanup());
+
+    let wCompletedId = '';
+    let wActiveId = '';
+    let wPausedId = '';
+    const pauseWorkerArrived = createDeferred<void>();
+    const pauseWorkerRelease = createDeferred<void>();
+    cleanups.push(() => pauseWorkerRelease.resolve());
+
+    const server = await startMockMagpieServer(async (ctx) => {
+      const api: MagpieApi = 'openai-completions';
+      const model = ctx.request.body.model;
+      const userText = getLastWireUserText(ctx, api);
+      const toolOutputs = getWireToolOutputsSinceLastUser(ctx, api);
+
+      if (model === 'sec-r2') {
+        if (userText === 'CREATE_THREE_GOAL_WORKS') {
+          if (toolOutputs.length === 0) {
+            await sendMultiWireToolCalls(ctx, api, [
+              {
+                id: 'r2_del_1',
+                name: 'delegate_work',
+                args: { title: 'CompletedGoalWork', taskBrief: 'COMPLETE_ME', useGoal: true },
+              },
+              {
+                id: 'r2_del_2',
+                name: 'delegate_work',
+                args: { title: 'ActiveGoalWork', taskBrief: 'KEEP_ACTIVE', useGoal: true },
+              },
+              {
+                id: 'r2_del_3',
+                name: 'delegate_work',
+                args: { title: 'PausedGoalWork', taskBrief: 'PAUSE_ME', useGoal: true },
+              },
+            ]);
+            return;
+          }
+          const items = toolOutputs.map(
+            (o) => JSON.parse(o) as { sessionId: string; title: string }
+          );
+          wCompletedId = items[0]?.sessionId ?? '';
+          wActiveId = items[1]?.sessionId ?? '';
+          wPausedId = items[2]?.sessionId ?? '';
+          await sendWireText(ctx, api, ['created_three']);
+          return;
+        }
+
+        if (userText === 'RETRY_COMPLETED') {
+          if (toolOutputs.length === 0) {
+            await sendWireToolCall(ctx, api, {
+              id: 'r2_retry',
+              name: 'retry_work',
+              args: { sessionId: wCompletedId, note: 'retry check' },
+            });
+            return;
+          }
+          await sendWireText(ctx, api, [toolOutputs[0] ?? '']);
+          return;
+        }
+
+        if (userText === 'REVISE_COMPLETED') {
+          if (toolOutputs.length === 0) {
+            await sendWireToolCall(ctx, api, {
+              id: 'r2_revise_comp',
+              name: 'revise_work',
+              args: {
+                sessionId: wCompletedId,
+                mode: 'append',
+                instruction: 'extra constraint after profile restored',
+              },
+            });
+            return;
+          }
+          await sendWireText(ctx, api, [toolOutputs[0] ?? '']);
+          return;
+        }
+
+        if (userText === 'REVISE_ACTIVE') {
+          if (toolOutputs.length === 0) {
+            await sendWireToolCall(ctx, api, {
+              id: 'r2_revise_act',
+              name: 'revise_work',
+              args: {
+                sessionId: wActiveId,
+                mode: 'replace',
+                instruction: 'unauthorized revise attempt',
+                updatedRequirement: 'SHOULD_NOT_UPDATE_GOAL',
+              },
+            });
+            return;
+          }
+          await sendWireText(ctx, api, [toolOutputs[0] ?? '']);
+          return;
+        }
+
+        if (userText === 'RESUME_PAUSED') {
+          if (toolOutputs.length === 0) {
+            await sendWireToolCall(ctx, api, {
+              id: 'r2_resume',
+              name: 'resume_work',
+              args: { sessionId: wPausedId },
+            });
+            return;
+          }
+          await sendWireText(ctx, api, [toolOutputs[0] ?? '']);
+          return;
+        }
+
+        await sendWireText(ctx, api, ['ok']);
+        return;
+      }
+
+      // Worker
+      if (userText === 'COMPLETE_ME' || userText.includes('extra constraint')) {
+        if (toolOutputs.length === 0) {
+          await sendWireToolCall(ctx, api, {
+            id: `gc_${ctx.request.id}`,
+            name: 'goal_complete',
+            args: { summary: `Done:${userText}` },
+          });
+          return;
+        }
+        await sendWireText(ctx, api, [`OUT:${userText}`]);
+        return;
+      }
+
+      if (userText.includes('[Resume Execution')) {
+        if (toolOutputs.length === 0) {
+          await sendWireToolCall(ctx, api, {
+            id: `gc_res_${ctx.request.id}`,
+            name: 'goal_complete',
+            args: { summary: 'Resumed and completed' },
+          });
+          return;
+        }
+        await sendWireText(ctx, api, ['RESUMED_DONE']);
+        return;
+      }
+
+      if (userText === 'PAUSE_ME') {
+        pauseWorkerArrived.resolve();
+        await pauseWorkerRelease.promise;
+        await sendWireText(ctx, api, ['step_pending:PAUSE_ME']);
+        return;
+      }
+
+      await sendWireText(ctx, api, [`step_pending:${userText}`]);
+    });
+    servers.push(server);
+
+    const fullProfiles: WorkerProfileRegistry = {
+      'goal-analyst': {
+        description: 'Authorized Goal worker profile',
+        goalDeclarationTools: true,
+        buildSessionCapabilities: () => ({
+          tools: [],
+          policy: { allowedTools: [] },
+        }),
+      },
+    };
+
+    const app1 = await createSecretaryApp({
+      dataDir: env.dataDir,
+      project: { projectId: 'proj-m43-r2', workspace: env.workspace },
+      magpie: {
+        baseUrl: server.baseUrl,
+        api: 'openai-completions',
+        modelId: 'sec-r2',
+        apiKey: 'k',
+      },
+      workerMagpie: {
+        baseUrl: server.baseUrl,
+        api: 'openai-completions',
+        modelId: 'wrk-r2',
+        apiKey: 'k',
+      },
+      workerProfiles: fullProfiles,
+    });
+    apps.push(app1);
+
+    await app1.send('CREATE_THREE_GOAL_WORKS');
+    await withTimeout(pauseWorkerArrived.promise, 5000, 'pause worker arrived');
+    const dlSetup = Date.now() + 5000;
+    while (Date.now() < dlSetup) {
+      const ov = await app1.getWorkOverview();
+      const dComp = ov.workers.find((w) => w.sessionId === wCompletedId);
+      const dAct = ov.workers.find((w) => w.sessionId === wActiveId);
+      if (dComp?.settlement === 'settled' && dAct?.settlement === 'settled') break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    await app1.pauseWork({ sessionId: wPausedId, reason: 'pause before removing profile' });
+    pauseWorkerRelease.resolve();
+    const dlPaused = Date.now() + 5000;
+    while (Date.now() < dlPaused) {
+      const ov = await app1.getWorkOverview();
+      const dPaused = ov.workers.find((w) => w.sessionId === wPausedId);
+      if (dPaused?.settlement === 'settled') break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    const goalsPath = join(env.dataDir, 'runtime', 'goals.json');
+    const readGoalsSnapshot = () =>
+      JSON.parse(readFileSync(goalsPath, 'utf8')) as {
+        sessions: Record<
+          string,
+          Array<{ goalId: string; status: string; revision: number; text: string }>
+        >;
+      };
+
+    const goalsBefore = readGoalsSnapshot();
+    expect(goalsBefore.sessions[wCompletedId]).toHaveLength(1);
+    expect(goalsBefore.sessions[wCompletedId]?.[0]?.status).toBe('completed');
+    expect(goalsBefore.sessions[wActiveId]).toHaveLength(1);
+    expect(goalsBefore.sessions[wActiveId]?.[0]?.status).toBe('active');
+    expect(goalsBefore.sessions[wPausedId]).toHaveLength(1);
+    expect(goalsBefore.sessions[wPausedId]?.[0]?.status).toBe('paused');
+
+    await app1.close();
+
+    // Reopen WITHOUT 'goal-analyst' profile
+    const appNoProfile = await openSecretaryApp({
+      dataDir: env.dataDir,
+      project: { projectId: 'proj-m43-r2', workspace: env.workspace },
+      magpie: {
+        baseUrl: server.baseUrl,
+        api: 'openai-completions',
+        modelId: 'sec-r2',
+        apiKey: 'k',
+      },
+      workerMagpie: {
+        baseUrl: server.baseUrl,
+        api: 'openai-completions',
+        modelId: 'wrk-r2',
+        apiKey: 'k',
+      },
+      workerProfiles: {},
+    });
+    apps.push(appNoProfile);
+
+    // 1. retry_work on completed Goal work rejects with PROFILE_NOT_AUTHORIZED AND creates ZERO extra Goals
+    const retryErrRes = await appNoProfile.send('RETRY_COMPLETED');
+    expect(retryErrRes.text).toContain('PROFILE_NOT_AUTHORIZED');
+    const goalsAfterRetry = readGoalsSnapshot();
+    expect(goalsAfterRetry.sessions[wCompletedId]).toHaveLength(1);
+    expect(goalsAfterRetry.sessions[wCompletedId]?.[0]?.goalId).toBe(
+      goalsBefore.sessions[wCompletedId]?.[0]?.goalId
+    );
+    expect(goalsAfterRetry.sessions[wCompletedId]?.[0]?.status).toBe('completed');
+    const compDetailAfterErr = await appNoProfile.getWorkDetail(wCompletedId);
+    expect(compDetailAfterErr.result.available).toBe(true);
+    expect(compDetailAfterErr.result.verificationStatus).toBe('available_goal_result');
+
+    // 2. revise_work on active Goal work rejects with PROFILE_NOT_AUTHORIZED AND leaves Goal untouched
+    const reviseErrRes = await appNoProfile.send('REVISE_ACTIVE');
+    expect(reviseErrRes.text).toContain('PROFILE_NOT_AUTHORIZED');
+    const goalsAfterRevise = readGoalsSnapshot();
+    expect(goalsAfterRevise.sessions[wActiveId]).toEqual(goalsBefore.sessions[wActiveId]);
+    expect((await appNoProfile.getWorkDetail(wActiveId)).summary.effectiveRequirement).toBe(
+      'KEEP_ACTIVE'
+    );
+
+    // 3. resume_work on paused Goal work rejects with PROFILE_NOT_AUTHORIZED AND leaves Goal paused
+    const resumeErrRes = await appNoProfile.send('RESUME_PAUSED');
+    expect(resumeErrRes.text).toContain('PROFILE_NOT_AUTHORIZED');
+    const goalsAfterResume = readGoalsSnapshot();
+    expect(goalsAfterResume.sessions[wPausedId]).toEqual(goalsBefore.sessions[wPausedId]);
+    expect((await appNoProfile.getWorkDetail(wPausedId)).summary.lifecycleStatus).toBe('paused');
+
+    await appNoProfile.close();
+
+    // Restore profile & reopen -> revise_work and resume_work succeed cleanly without GOAL_ALREADY_EXISTS!
+    const appRestored = await openSecretaryApp({
+      dataDir: env.dataDir,
+      project: { projectId: 'proj-m43-r2', workspace: env.workspace },
+      magpie: {
+        baseUrl: server.baseUrl,
+        api: 'openai-completions',
+        modelId: 'sec-r2',
+        apiKey: 'k',
+      },
+      workerMagpie: {
+        baseUrl: server.baseUrl,
+        api: 'openai-completions',
+        modelId: 'wrk-r2',
+        apiKey: 'k',
+      },
+      workerProfiles: fullProfiles,
+    });
+    apps.push(appRestored);
+
+    const revOk = await appRestored.send('REVISE_COMPLETED');
+    expect(revOk.text).not.toContain('GOAL_ALREADY_EXISTS');
+    expect(revOk.text).toContain('"requirementVersion": 2');
+
+    const resOk = await appRestored.send('RESUME_PAUSED');
+    expect(resOk.text).toContain('"dispatched": true');
+
+    const dlRestored = Date.now() + 5000;
+    while (Date.now() < dlRestored) {
+      const d1 = await appRestored.getWorkDetail(wCompletedId);
+      const d3 = await appRestored.getWorkDetail(wPausedId);
+      if (d1.summary.requirementVersion === 2 && d1.result.available && d3.result.available) break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    expect(
+      (await appRestored.getWorkDetail(wCompletedId)).result.goalResult?.claim.summary
+    ).toContain('extra constraint after profile restored');
+    expect((await appRestored.getWorkDetail(wPausedId)).result.goalResult?.claim.summary).toBe(
+      'Resumed and completed'
+    );
   });
 });

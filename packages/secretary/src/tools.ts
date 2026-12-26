@@ -143,7 +143,10 @@ export interface ListWorksToolResult {
 }
 
 export interface SecretaryToolCoordinator {
-  delegateWork(params: DelegateWorkToolParams): Promise<DelegateWorkToolResult>;
+  delegateWork(
+    params: DelegateWorkToolParams,
+    toolCallId?: string
+  ): Promise<DelegateWorkToolResult>;
   listWorks(params: ListWorksToolParams): Promise<ListWorksToolResult>;
   getWorkStatus(sessionId: string): Promise<SecretaryWorkerSummary>;
   readWorkResult(
@@ -780,12 +783,14 @@ export function createSecretaryTools(
       prepareArguments(rawArgs: unknown) {
         return validateDelegateArgs(rawArgs);
       },
-      async execute(_toolCallId, rawParams, signal) {
+      async execute(toolCallId, rawParams, signal) {
         if (signal?.aborted) {
           throw new Error('Tool "delegate_work" aborted.');
         }
         const validated = validateDelegateArgs(rawParams);
-        const result = await runCoordinatorCall(() => coordinator.delegateWork(validated));
+        const result = await runCoordinatorCall(() =>
+          coordinator.delegateWork(validated, toolCallId)
+        );
         return formatJsonResult(result, {
           sessionId: result.sessionId,
           stageVersion: result.stageVersion,
