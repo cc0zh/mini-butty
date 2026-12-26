@@ -1,7 +1,6 @@
 export const MEMORY_STORE_FILENAME = 'memory.json';
 export const MEMORY_STORE_FORMAT_VERSION = 1 as const;
 
-export const MAX_MEMORY_NOTES = 1_000;
 export const MAX_MEMORY_TITLE_CODE_POINTS = 200;
 export const MAX_MEMORY_SUMMARY_CODE_POINTS = 400;
 export const MAX_MEMORY_CONTENT_CODE_POINTS = 65_536;

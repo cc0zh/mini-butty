@@ -1585,4 +1585,118 @@ describe('[Unit / M5.1] Host personal long-term memory store (M51-01..12, bounda
     expect(reloaded?.content).toBe(unicodeContent);
     expect(reloaded?.revision).toBe(2);
   });
+
+  it('allows creating beyond 1000 notes, reopening valid >1000-note stores, and still rejecting genuinely corrupt records in large stores', async () => {
+    const { dataDir, workspace, memoryPath } = createIsolatedPaths('mb-m51-scale-');
+    const appInit = await createSecretaryApp({
+      dataDir,
+      project: { projectId: 'proj-m51', workspace },
+      magpie: DUMMY_MAGPIE,
+      workerProfiles: makeProfiles(),
+    });
+    await appInit.close();
+
+    const now = new Date().toISOString();
+    const buildSyntheticNotes = (count: number) =>
+      Array.from({ length: count }, (_, i) => ({
+        memoryId: `mem-syn-${i}`,
+        revision: 1,
+        status: 'active',
+        title: 't',
+        summary: 's',
+        content: 'c',
+        category: 'rule',
+        scope: { kind: 'general' },
+        aliases: [],
+        source: 'user_explicit',
+        evidence: [],
+        createdAt: now,
+        updatedAt: now,
+      }));
+
+    // 1. Seed a valid 1000-note store in one shot, create #1001 via public API, reopen and read back by ID
+    writeFileSync(
+      memoryPath,
+      JSON.stringify({
+        formatVersion: 1,
+        storeVersion: 1000,
+        createdAt: now,
+        updatedAt: now,
+        notes: buildSyntheticNotes(1000),
+      }),
+      'utf8'
+    );
+
+    const app1000 = await openSecretaryApp({
+      dataDir,
+      project: { projectId: 'proj-m51', workspace },
+      magpie: DUMMY_MAGPIE,
+      workerProfiles: makeProfiles(),
+      memory: true,
+    });
+    apps.push(app1000);
+    expect((await app1000.memory.status()).noteCount).toBe(1000);
+
+    const created1001 = await app1000.memory.create({
+      title: 'Note 1001',
+      summary: 'Beyond 1000',
+      content: 'Valid note #1001 body',
+      category: 'decision',
+      scope: { kind: 'topic', topic: 'large-store' },
+      source: 'user_explicit',
+    });
+    expect(created1001.revision).toBe(1);
+    expect(created1001.storeVersion).toBe(1001);
+    await app1000.close();
+
+    // 2. Reopen valid 1001-note store and read #1001 by ID
+    const reopened1001 = await openSecretaryApp({
+      dataDir,
+      project: { projectId: 'proj-m51', workspace },
+      magpie: DUMMY_MAGPIE,
+      workerProfiles: makeProfiles(),
+      memory: true,
+    });
+    apps.push(reopened1001);
+
+    const st1001 = await reopened1001.memory.status();
+    expect(st1001.available).toBe(true);
+    expect(st1001.noteCount).toBe(1001);
+    const read1001 = await reopened1001.memory.read(created1001.memoryId);
+    expect(read1001?.content).toBe('Valid note #1001 body');
+    await reopened1001.close();
+
+    // 3. Large >1000-note store with a genuinely corrupt record (#1001 invalid category) still rejects without mutating file
+    const corruptNotes: Array<Record<string, unknown>> = buildSyntheticNotes(1001);
+    const lastEntry = corruptNotes[1000];
+    if (lastEntry) {
+      lastEntry.category = 'bogus-category';
+    }
+    const corruptRaw = JSON.stringify({
+      formatVersion: 1,
+      storeVersion: 1001,
+      createdAt: now,
+      updatedAt: now,
+      notes: corruptNotes,
+    });
+    writeFileSync(memoryPath, corruptRaw, 'utf8');
+
+    const reopenedCorrupt = await openSecretaryApp({
+      dataDir,
+      project: { projectId: 'proj-m51', workspace },
+      magpie: DUMMY_MAGPIE,
+      workerProfiles: makeProfiles(),
+      memory: true,
+    });
+    apps.push(reopenedCorrupt);
+    const stCorrupt = await reopenedCorrupt.memory.status();
+    expect(stCorrupt.available).toBe(false);
+    expect(stCorrupt.unavailableReasonCode).toBe('MEMORY_UNAVAILABLE');
+    expect(stCorrupt.unavailableCause).toBe('STORE_CORRUPT');
+    await expect(reopenedCorrupt.memory.query()).rejects.toMatchObject({
+      code: 'MEMORY_UNAVAILABLE',
+    });
+    expect(readFileSync(memoryPath, 'utf8')).toBe(corruptRaw);
+    await reopenedCorrupt.close();
+  });
 });

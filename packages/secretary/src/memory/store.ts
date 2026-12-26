@@ -13,7 +13,6 @@ import {
   MAX_MEMORY_EVIDENCE_ID_CODE_POINTS,
   MAX_MEMORY_EVIDENCE_LABEL_CODE_POINTS,
   MAX_MEMORY_EVIDENCE_REFS,
-  MAX_MEMORY_NOTES,
   MAX_MEMORY_QUERY_LIMIT,
   MAX_MEMORY_SUMMARY_CODE_POINTS,
   MAX_MEMORY_TITLE_CODE_POINTS,
@@ -539,12 +538,6 @@ export function validateMemoryStoreFile(raw: unknown): MemoryStoreFile {
   const updatedAt = validateIsoTimestamp(raw.updatedAt, 'updatedAt');
   if (!Array.isArray(raw.notes)) {
     throw new SecretaryError('STORE_CORRUPT', 'memory.json notes must be an array.');
-  }
-  if (raw.notes.length > MAX_MEMORY_NOTES) {
-    throw new SecretaryError(
-      'STORE_CORRUPT',
-      `memory.json notes exceed maximum count of ${MAX_MEMORY_NOTES}.`
-    );
   }
   if (raw.notes.length > 0 && storeVersion < 1) {
     throw new SecretaryError(
@@ -1334,12 +1327,6 @@ export class MemoryStore {
         throw new SecretaryError(
           'MEMORY_CONFLICT',
           `Memory store is at storeVersion ${draft.storeVersion}, expected ${payload.expectedStoreVersion}.`
-        );
-      }
-      if (draft.notes.length >= MAX_MEMORY_NOTES) {
-        throw new SecretaryError(
-          'MEMORY_INVALID_INPUT',
-          `Memory store has reached the maximum capacity of ${MAX_MEMORY_NOTES} notes.`
         );
       }
 
