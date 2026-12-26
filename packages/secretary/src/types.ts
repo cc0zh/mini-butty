@@ -55,7 +55,12 @@ export type SharedAskUserToolName = 'ask_user';
 export type SecretaryM44ToolName =
   SharedAskUserToolName | 'session_answer' | 'list_questions' | 'silence_turn';
 
-export type SecretaryAllToolName = SecretaryToolName | SecretaryM44ToolName;
+export type SecretaryM45ToolName =
+  'follow_up_create' | 'follow_up_update' | 'follow_up_cancel' | 'follow_up_list';
+
+export type ReviewerInternalToolName = 'submit_review_verdict';
+
+export type SecretaryAllToolName = SecretaryToolName | SecretaryM44ToolName | SecretaryM45ToolName;
 
 export type SecretaryStageSettlementStatus =
   'pending' | 'settled' | 'cancelled_pre_exec' | 'interrupted' | 'unsettled_unknown';
@@ -65,7 +70,14 @@ export type SecretaryWorkLifecycleStatus = 'active' | 'paused' | 'cancelled';
 export type SecretaryRequirementRevisionMode = 'initial' | 'append' | 'replace';
 
 export type SecretaryStageKind =
-  'delegate' | 'revise' | 'retry' | 'continue' | 'resume' | 'answer_resume';
+  | 'delegate'
+  | 'revise'
+  | 'retry'
+  | 'continue'
+  | 'resume'
+  | 'answer_resume'
+  | 'follow_up'
+  | 'rework';
 
 export type SecretaryWorkListSortOrder =
   'priority' | 'assignment_asc' | 'assignment_desc' | 'recent_completed';
@@ -158,7 +170,7 @@ export interface PersistedManagedWorkerRecord {
   readonly stages: readonly PersistedWorkerStageRecord[];
 }
 
-export type SecretaryFeedbackKind = 'report' | 'question';
+export type SecretaryFeedbackKind = 'report' | 'question' | 'follow_up';
 
 export type SecretaryFeedbackStatus =
   | 'pending'
@@ -176,7 +188,9 @@ export type SecretaryFeedbackTriggerOutcome =
   | 'interrupted'
   | 'unsettled_unknown'
   | 'cancelled_pre_exec'
-  | 'question';
+  | 'question'
+  | 'follow_up_completed'
+  | 'follow_up_blocked';
 
 export interface PersistedFeedbackItem {
   readonly feedbackId: string;
@@ -190,6 +204,9 @@ export interface PersistedFeedbackItem {
   readonly deliveryId: string;
   readonly executionId?: string;
   readonly questionId?: string;
+  readonly followUpId?: string;
+  readonly followUpVersion?: number;
+  readonly followUpStatus?: SecretaryFollowUpStatus;
   readonly triggerOutcome: SecretaryFeedbackTriggerOutcome;
   readonly verificationStatus: SecretaryVerificationStatus | 'question_pending';
   readonly summaryPreview: string;
@@ -255,6 +272,8 @@ export type SecretaryUserDeliveryState = 'pending_display' | 'presented' | 'ackn
 export interface SecretaryUserDeliverySourceRef {
   readonly feedbackId?: string;
   readonly questionId?: string;
+  readonly followUpId?: string;
+  readonly followUpVersion?: number;
   readonly sessionId?: string;
   readonly assignmentSeq?: number;
   readonly requirementVersion?: number;
@@ -277,12 +296,166 @@ export interface PersistedUserDeliveryRecord {
   readonly supersededSourceSessionIds?: readonly string[];
 }
 
+export type SecretaryFollowUpAction = 'delegate_worker' | 'continue_worker' | 'review_work';
+
+export type SecretaryFollowUpStatus =
+  | 'waiting'
+  | 'ready'
+  | 'dispatched'
+  | 'reviewing'
+  | 'rework_dispatched'
+  | 'completed'
+  | 'blocked'
+  | 'cancelled';
+
+export type SecretaryFollowUpReviewVerdict = 'pass' | 'revise' | 'blocked';
+
+export interface PersistedFollowUpDependency {
+  readonly kind: 'work' | 'follow_up';
+  readonly sessionId?: string;
+  readonly followUpId?: string;
+  readonly pinnedRequirementVersion?: number;
+  readonly pinnedFollowUpVersion?: number;
+}
+
+export interface PersistedFollowUpSourceSnapshot {
+  readonly kind: 'work' | 'follow_up';
+  readonly sourceId: string;
+  readonly sessionId: string;
+  readonly assignmentSeq?: number;
+  readonly title: string;
+  readonly requirementVersion: number;
+  readonly stageVersion: number;
+  readonly executionId?: string;
+  readonly deliveryId: string;
+  readonly resultId?: string;
+  readonly assistantEntryIds: readonly string[];
+  readonly contentFingerprint: string;
+  readonly reviewPassed?: boolean;
+}
+
+export interface PersistedFollowUpReviewPolicy {
+  readonly reviewerProfileRef: string;
+  readonly criteria: string;
+  readonly maxReworkRounds: number;
+  readonly useGoal?: boolean;
+}
+
+export interface PersistedFollowUpCandidateRef {
+  readonly sessionId: string;
+  readonly requirementVersion: number;
+  readonly stageVersion: number;
+  readonly executionId?: string;
+  readonly deliveryId: string;
+  readonly resultId?: string;
+  readonly assistantEntryIds: readonly string[];
+  readonly contentFingerprint: string;
+  readonly candidateId: string;
+}
+
+export interface PersistedFollowUpReviewAttempt {
+  readonly round: number;
+  readonly candidateId: string;
+  readonly candidateFingerprint: string;
+  readonly candidateStageVersion: number;
+  readonly candidateRequirementVersion: number;
+  readonly reviewerSessionId: string;
+  readonly reviewerDeliveryId: string;
+  readonly reviewerExecutionId?: string;
+  readonly status: 'pending' | 'passed' | 'revise' | 'blocked' | 'failed' | 'stale';
+  readonly verdict?: SecretaryFollowUpReviewVerdict;
+  readonly summary?: string;
+  readonly issues?: readonly string[];
+  readonly startedAt: string;
+  readonly settledAt?: string;
+}
+
+export interface PersistedFollowUpPendingVerdict {
+  readonly reviewerSessionId: string;
+  readonly reviewerExecutionId?: string;
+  readonly reviewerDeliveryId?: string;
+  readonly candidateId: string;
+  readonly candidateFingerprint: string;
+  readonly verdict: SecretaryFollowUpReviewVerdict;
+  readonly summary: string;
+  readonly issues?: readonly string[];
+  readonly recordedAt: string;
+}
+
+export interface PersistedFollowUpReviewState {
+  readonly status:
+    | 'not_started'
+    | 'reviewing'
+    | 'reworking'
+    | 'passed'
+    | 'blocked'
+    | 'exhausted'
+    | 'no_progress'
+    | 'failed';
+  readonly reworkCount: number;
+  readonly totalReworkCount: number;
+  readonly currentRound: number;
+  readonly activeCandidate?: PersistedFollowUpCandidateRef;
+  readonly activeReviewerSessionId?: string;
+  readonly activeReviewerDeliveryId?: string;
+  readonly activeReviewerExecutionId?: string;
+  readonly pendingVerdict?: PersistedFollowUpPendingVerdict;
+  readonly rejectedFingerprints: readonly string[];
+  readonly lastIssueSignature?: string;
+  readonly attempts: readonly PersistedFollowUpReviewAttempt[];
+}
+
+export interface PersistedFollowUpPendingDispatch {
+  readonly kind: 'worker' | 'rework' | 'review';
+  readonly sessionId: string;
+  readonly deliveryId: string;
+  readonly stageVersion?: number;
+  readonly candidateId?: string;
+  readonly createdAt: string;
+}
+
+export interface PersistedFollowUpRecord {
+  readonly followUpId: string;
+  readonly seq: number;
+  readonly version: number;
+  readonly title: string;
+  readonly action: SecretaryFollowUpAction;
+  readonly status: SecretaryFollowUpStatus;
+  readonly taskBrief?: string;
+  readonly capabilityProfileRef?: string;
+  readonly targetSessionId?: string;
+  readonly useGoal: boolean;
+  readonly goalText?: string;
+  readonly setFocus?: boolean;
+  readonly sourceUserRequest: string;
+  readonly dependsOn: readonly PersistedFollowUpDependency[];
+  readonly targetStageVersion?: number;
+  readonly targetDeliveryId?: string;
+  readonly targetExecutionId?: string;
+  readonly sourceSnapshots?: readonly PersistedFollowUpSourceSnapshot[];
+  readonly pendingDispatch?: PersistedFollowUpPendingDispatch;
+  readonly reviewPolicy?: PersistedFollowUpReviewPolicy;
+  readonly reviewState?: PersistedFollowUpReviewState;
+  readonly completedCandidate?: PersistedFollowUpCandidateRef;
+  readonly stale?: boolean;
+  readonly blockedReasonCode?: string;
+  readonly blockedReason?: string;
+  readonly cancelReason?: string;
+  readonly readyAt?: string;
+  readonly dispatchedAt?: string;
+  readonly completedAt?: string;
+  readonly cancelledAt?: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
 export interface SecretaryStoreFile {
   readonly schemaVersion: 1;
   readonly secretarySessionId: string;
   readonly projectId: string;
   readonly workspace: string;
   readonly nextAssignmentSeq: number;
+  readonly nextFollowUpSeq?: number;
   readonly focusedSessionId?: string;
   readonly lastCompletedSessionId?: string;
   readonly lastCompletedAt?: string;
@@ -292,6 +465,7 @@ export interface SecretaryStoreFile {
   readonly pendingFeedbacks?: readonly PersistedFeedbackItem[];
   readonly questions?: readonly PersistedQuestionRecord[];
   readonly userDeliveries?: readonly PersistedUserDeliveryRecord[];
+  readonly followUps?: readonly PersistedFollowUpRecord[];
 }
 
 export interface WorkerSessionBuildContext {
@@ -355,6 +529,18 @@ export interface SecretaryQuestionRoutingConfig {
   readonly enableForWorkers?: boolean;
 }
 
+export interface SecretaryFollowUpConfig {
+  /**
+   * Enable M4.5 authorized follow-up orchestration, dependency convergence, and bounded
+   * independent review. Default: `false` (preserves M4.3/M4.4 toolset and behavior).
+   */
+  readonly enabled?: boolean;
+  /** Default max rework rounds for reviewed follow-ups when omitted. Default: `2`. */
+  readonly defaultMaxReworkRounds?: number;
+  /** Maximum active non-terminal follow-up commitments retained at once. Default: `32`. */
+  readonly maxActiveFollowUps?: number;
+}
+
 export interface SecretaryUserDelivery extends PersistedUserDeliveryRecord {
   readonly staleSourceSessionIds: readonly string[];
   readonly hasStaleSources: boolean;
@@ -381,6 +567,8 @@ export interface SecretaryAppOptionsBase {
   readonly proactiveFeedback?: boolean | SecretaryProactiveFeedbackConfig;
   /** Optional opt-in for M4.4 shared `ask_user` / `session_answer` / `list_questions` routing. */
   readonly questionRouting?: boolean | SecretaryQuestionRoutingConfig;
+  /** Optional opt-in for M4.5 authorized follow-ups, convergence, and bounded independent review. */
+  readonly followUps?: boolean | SecretaryFollowUpConfig;
   /** Optional initial live host listener for user-visible proactive deliveries. */
   readonly onUserDelivery?: SecretaryUserDeliveryListener;
 }
@@ -652,6 +840,44 @@ export interface SecretaryFeedbackOverview {
   readonly uncertainWorkers: readonly SecretaryWorkerSummary[];
 }
 
+export interface SecretaryFollowUpDependencyStatus {
+  readonly kind: 'work' | 'follow_up';
+  readonly sourceId: string;
+  readonly satisfied: boolean;
+  readonly terminalFailure: boolean;
+  readonly reasonCode: string;
+  readonly reason: string;
+  readonly requirementVersion?: number;
+  readonly stageVersion?: number;
+  readonly executionId?: string;
+}
+
+export interface SecretaryFollowUpSummary extends PersistedFollowUpRecord {
+  readonly dependencyStatuses: readonly SecretaryFollowUpDependencyStatus[];
+}
+
+export interface ListFollowUpsOptions {
+  readonly status?: SecretaryFollowUpStatus;
+  readonly includeTerminal?: boolean;
+  readonly limit?: number;
+}
+
+export interface CancelFollowUpOptions {
+  readonly followUpId: string;
+  readonly reason?: string;
+  readonly expectedVersion?: number;
+}
+
+export interface CancelFollowUpResult {
+  readonly followUpId: string;
+  readonly version: number;
+  readonly status: 'cancelled';
+  readonly alreadyCancelled: boolean;
+  readonly stoppedExecution: boolean;
+  readonly withdrawnDeliveryIds: readonly string[];
+  readonly cancelledAt: string;
+}
+
 export interface SecretaryApp {
   readonly dataDir: string;
   readonly secretarySessionId: string;
@@ -698,5 +924,12 @@ export interface SecretaryApp {
   answerQuestion(options: AnswerQuestionOptions): Promise<AnswerQuestionResult>;
   getFeedbackOverview(): Promise<SecretaryFeedbackOverview>;
   triggerBackgroundProcessing(): Promise<boolean>;
+  listFollowUps(options?: ListFollowUpsOptions): Promise<readonly SecretaryFollowUpSummary[]>;
+  getFollowUp(followUpId: string): Promise<SecretaryFollowUpSummary | undefined>;
+  cancelFollowUp(options: CancelFollowUpOptions): Promise<CancelFollowUpResult>;
+  readFollowUpReviewProcess(
+    followUpId: string,
+    options?: ReadWorkProcessOptions
+  ): Promise<SecretaryWorkProcessView | undefined>;
   close(): Promise<SecretaryCloseResult>;
 }

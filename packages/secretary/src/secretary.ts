@@ -39,8 +39,21 @@ import {
   validateFeedbackForCurrentStore,
 } from './feedback.js';
 import {
+  createFollowUpTools,
+  createSubmitReviewVerdictTool,
+  type FollowUpHostAdapter,
+  FollowUpManager,
+  type FollowUpToolCoordinator,
+  type ResolvedFollowUpConfig,
+  reconcileFollowUpsOnOpen,
+  resolveFollowUpConfig,
+  type TurnObservedFollowUpSnapshot,
+  toTurnObservedFollowUpSnapshot,
+} from './followUps.js';
+import {
   buildSecretaryHostPrompt,
   buildWorkerRuntimeHostOptions,
+  SECRETARY_M45_TOOL_NAMES,
   SECRETARY_TOOL_NAMES,
 } from './prompts.js';
 import {
@@ -114,9 +127,12 @@ import {
 import type {
   AnswerQuestionOptions,
   AnswerQuestionResult,
+  CancelFollowUpOptions,
+  CancelFollowUpResult,
   CancelWorkOptions,
   CancelWorkResult,
   CreateSecretaryAppOptions,
+  ListFollowUpsOptions,
   ListPendingQuestionsOptions,
   ListUserDeliveriesOptions,
   OpenSecretaryAppOptions,
@@ -136,9 +152,9 @@ import type {
   SecretaryAppOptionsBase,
   SecretaryCloseResult,
   SecretaryFeedbackOverview,
+  SecretaryFollowUpSummary,
   SecretaryQuestionSummary,
   SecretaryToolFailureSummary,
-  SecretaryToolName,
   SecretaryUserDelivery,
   SecretaryUserDeliveryListener,
   SecretaryUserDeliverySourceRef,
@@ -154,7 +170,7 @@ import type {
 } from './types.js';
 import { buildBoundedWorkIndexWithIncluded, sortWorkerSummaries } from './workIndex.js';
 
-const BACKGROUND_FORBIDDEN_TOOLS = new Set<SecretaryToolName>([
+const BACKGROUND_FORBIDDEN_TOOLS = new Set<string>([
   'delegate_work',
   'continue_work',
   'revise_work',
@@ -165,6 +181,9 @@ const BACKGROUND_FORBIDDEN_TOOLS = new Set<SecretaryToolName>([
   'withdraw_work_delivery',
   'stop_worker_execution',
   'set_work_focus',
+  'follow_up_create',
+  'follow_up_update',
+  'follow_up_cancel',
 ]);
 
 interface ActiveBackgroundTurn {
@@ -172,6 +191,7 @@ interface ActiveBackgroundTurn {
   readonly deliveryId: string;
   readonly runId: string;
   readonly observedWorkers: Map<string, TurnObservedWorkerSnapshot>;
+  readonly observedFollowUps: Map<string, TurnObservedFollowUpSnapshot>;
   readonly batchFeedbackIds: string[];
   readonly askedQuestionIds: string[];
   readonly answeredQuestionIds: string[];
@@ -192,6 +212,7 @@ interface ActiveMainTurn {
   readonly runId: string;
   readonly originalUserRequest: string;
   readonly observedWorkers: Map<string, TurnObservedWorkerSnapshot>;
+  readonly observedFollowUps: Map<string, TurnObservedFollowUpSnapshot>;
   readonly delegatedSessionIds: string[];
   readonly delegationSlots: DelegationOrderSlot[];
   readonly delegationSlotByToolCallId: Map<string, DelegationOrderSlot>;
@@ -225,6 +246,7 @@ function validateBaseOptions(options: SecretaryAppOptionsBase): {
   readonly defaultWorkerProfileRef?: string;
   readonly proactiveConfig: ResolvedProactiveFeedbackConfig;
   readonly questionConfig: ResolvedQuestionRoutingConfig;
+  readonly followUpsConfig: ResolvedFollowUpConfig;
 } {
   if (!isPlainObject(options)) {
     throw new SecretaryError('INVALID_CONFIG', 'Secretary app options object is required.');
@@ -257,6 +279,7 @@ function validateBaseOptions(options: SecretaryAppOptionsBase): {
   }
   const proactiveConfig = resolveProactiveFeedbackConfig(options.proactiveFeedback);
   const questionConfig = resolveQuestionRoutingConfig(options.questionRouting);
+  const followUpsConfig = resolveFollowUpConfig(options.followUps);
   return {
     dataDir,
     projectId,
@@ -264,6 +287,7 @@ function validateBaseOptions(options: SecretaryAppOptionsBase): {
     workerProfiles,
     proactiveConfig,
     questionConfig,
+    followUpsConfig,
     ...(defaultWorkerProfileRef !== undefined ? { defaultWorkerProfileRef } : {}),
   };
 }
@@ -296,6 +320,8 @@ class SecretaryAppImpl implements SecretaryApp {
   readonly #defaultWorkerProfileRef?: string;
   readonly #proactiveConfig: ResolvedProactiveFeedbackConfig;
   readonly #questionConfig: ResolvedQuestionRoutingConfig;
+  readonly #followUpsConfig: ResolvedFollowUpConfig;
+  readonly #followUpManager: FollowUpManager;
 
   #mainSession: RuntimeSession;
   readonly #openWorkers = new Map<string, RuntimeSession>();
@@ -348,6 +374,7 @@ class SecretaryAppImpl implements SecretaryApp {
     readonly defaultWorkerProfileRef?: string;
     readonly proactiveConfig: ResolvedProactiveFeedbackConfig;
     readonly questionConfig: ResolvedQuestionRoutingConfig;
+    readonly followUpsConfig: ResolvedFollowUpConfig;
     readonly subscribeFirst: (handler: (event: RuntimeEvent) => void) => () => void;
   }) {
     this.#dataDir = params.dataDir;
@@ -362,17 +389,161 @@ class SecretaryAppImpl implements SecretaryApp {
     this.#workerProfiles = params.workerProfiles;
     this.#proactiveConfig = params.proactiveConfig;
     this.#questionConfig = params.questionConfig;
+    this.#followUpsConfig = params.followUpsConfig;
     if (params.options.onUserDelivery) {
       this.#userDeliveryListeners.add(params.options.onUserDelivery);
     }
     if (params.defaultWorkerProfileRef !== undefined) {
       this.#defaultWorkerProfileRef = params.defaultWorkerProfileRef;
     }
+    this.#followUpManager = new FollowUpManager(
+      this.#createFollowUpHostAdapter(),
+      this.#followUpsConfig
+    );
     this.#unsubscribe = params.subscribeFirst((event) => this.#onRuntimeEvent(event));
   }
 
   onAppInitialized(): void {
+    this.#followUpManager.scheduleEvaluation();
     this.#maybeScheduleBackgroundWakeup();
+  }
+
+  #createFollowUpHostAdapter(): FollowUpHostAdapter {
+    return {
+      projectId: this.#projectId,
+      workspace: this.#workspace,
+      store: this.#store,
+      runtime: this.#runtime,
+      workerProfiles: this.#workerProfiles,
+      ...(this.#defaultWorkerProfileRef !== undefined
+        ? { defaultWorkerProfileRef: this.#defaultWorkerProfileRef }
+        : {}),
+      proactiveEnabled: this.#proactiveConfig.enabled,
+      isClosed: () => this.#closed,
+      isBackgroundTurn: () => this.#activeMainOrigin === 'host_background',
+      getActiveUserRequest: () => this.#getActiveOriginalUserRequest(),
+      getObservedFollowUpsMap: () =>
+        this.#activeMainTurn?.observedFollowUps ?? this.#activeBackgroundTurn?.observedFollowUps,
+      recordObservedFollowUps: (items) => {
+        const targetMap =
+          this.#activeMainTurn?.observedFollowUps ?? this.#activeBackgroundTurn?.observedFollowUps;
+        if (!targetMap) return;
+        for (const item of items) {
+          targetMap.set(item.followUpId, toTurnObservedFollowUpSnapshot(item));
+        }
+      },
+      requireOwnedWorker: (sid) => this.#requireOwnedWorker(sid),
+      ensureWorkerLoaded: (w) => this.#ensureWorkerLoaded(w),
+      withWorkerLock: (sid, fn) => this.#withWorkerLock(sid, fn),
+      resolveWorkResult: (w, opts) => this.#resolveWorkResult(w, opts),
+      isAutoContinuationPending: (sid) => this.#pendingAutoContinuation.has(sid),
+      clearAutoContinuationPending: (sid) => {
+        this.#pendingAutoContinuation.delete(sid);
+      },
+      trackWorkerDeliveryReceipt: (sid, receipt) => this.#trackDeliveryReceipt(sid, receipt),
+      createAndRegisterWorkerSession: async (p) => {
+        const profile = this.#assertProfileAuthorized(p.profileRef);
+        const enableAskUser =
+          this.#questionConfig.enabled &&
+          this.#questionConfig.enableForWorkers &&
+          profile.allowAskUser !== false;
+        const hostOpts = buildWorkerRuntimeHostOptions({
+          profileRef: p.profileRef,
+          profile,
+          context: {
+            projectId: this.#projectId,
+            workspace: this.#workspace,
+            sessionId: p.workerSessionId,
+            mode: 'create',
+          },
+          magpie: this.#options.workerMagpie ?? this.#options.magpie,
+          ...(enableAskUser
+            ? { askUserToolFactory: this.#createWorkerAskUserFactory(p.workerSessionId) }
+            : {}),
+        });
+        const session = await this.#runtime.createSession({
+          sessionId: p.workerSessionId,
+          project: { projectId: this.#projectId, workspace: this.#workspace },
+          ...hostOpts,
+        });
+        this.#openWorkers.set(p.workerSessionId, session);
+        if (p.useGoal) {
+          const goal = await this.#runtime.createGoal({
+            projectId: this.#projectId,
+            sessionId: p.workerSessionId,
+            workspace: this.#workspace,
+            text: p.goalText ?? 'Complete follow-up task',
+          });
+          return { session, goalId: goal.goalId };
+        }
+        return { session };
+      },
+      deliverWorkerBrief: async (p) => {
+        this.#getOrCreatePendingBuffer(p.sessionId, p.deliveryId);
+        try {
+          return await p.workerSession.deliver(p.brief, { deliveryId: p.deliveryId });
+        } catch (err) {
+          this.#pendingDeliveries.delete(p.deliveryId);
+          throw err;
+        }
+      },
+      createReviewerSession: async (p) => {
+        const profile = this.#assertProfileAuthorized(p.profileRef);
+        const hostOpts = buildWorkerRuntimeHostOptions({
+          profileRef: p.profileRef,
+          profile,
+          context: {
+            projectId: this.#projectId,
+            workspace: this.#workspace,
+            sessionId: p.reviewerSessionId,
+            mode: 'create',
+          },
+          magpie: this.#options.workerMagpie ?? this.#options.magpie,
+          reviewerVerdictToolFactory: (toolCtx, getSecretValues) =>
+            createSubmitReviewVerdictTool({
+              followUpId: p.followUpId,
+              reviewerSessionId: p.reviewerSessionId,
+              expectedCandidateId: p.candidateId,
+              expectedCandidateFingerprint: p.candidateFingerprint,
+              toolContext: toolCtx,
+              onRecordVerdict: (verdict) => this.#followUpManager.recordReviewerVerdict(verdict),
+              ...(getSecretValues !== undefined ? { getSecretValues } : {}),
+            }),
+        });
+        return this.#runtime.createSession({
+          sessionId: p.reviewerSessionId,
+          project: { projectId: this.#projectId, workspace: this.#workspace },
+          ...hostOpts,
+        });
+      },
+      getProfileSecretValues: (profileRef) => {
+        const profile = this.#workerProfiles[profileRef];
+        if (!profile) return [];
+        const caps = profile.buildSessionCapabilities({
+          projectId: this.#projectId,
+          workspace: this.#workspace,
+          sessionId: 'secret-inspect',
+          mode: 'open',
+        });
+        const out = new Set<string>();
+        if (caps.credentials) {
+          for (const v of caps.credentials.getSecretValues()) out.add(v);
+        }
+        if (caps.redaction?.secretValues) {
+          const vals =
+            typeof caps.redaction.secretValues === 'function'
+              ? caps.redaction.secretValues()
+              : caps.redaction.secretValues;
+          for (const v of vals) out.add(v);
+        }
+        return out;
+      },
+      scheduleBackgroundWakeup: () => this.#maybeScheduleBackgroundWakeup(),
+    };
+  }
+
+  createFollowUpCoordinator(): FollowUpToolCoordinator {
+    return this.#followUpManager.createToolCoordinator();
   }
 
   get dataDir(): string {
@@ -661,6 +832,12 @@ class SecretaryAppImpl implements SecretaryApp {
 
       const triggerOutcome = deriveTriggerOutcomeFromStage(worker);
       if (!triggerOutcome || triggerOutcome === 'question') {
+        return;
+      }
+      if (
+        triggerOutcome === 'completed' &&
+        this.#followUpManager.isWorkerManagedByActiveFollowUp(worker.sessionId)
+      ) {
         return;
       }
 
@@ -1234,7 +1411,9 @@ class SecretaryAppImpl implements SecretaryApp {
           this.#maybeScheduleBackgroundWakeup();
           return;
         }
-        this.#scheduleReportFeedbackEnqueue(sessionId, deliveryId);
+        void this.#followUpManager.onWorkerStageSettled(sessionId, deliveryId).finally(() => {
+          this.#scheduleReportFeedbackEnqueue(sessionId, deliveryId);
+        });
       })
       .catch(() => {
         // Store closed or write error; surfaces on flush/query via reconciliation.
@@ -1259,6 +1438,7 @@ class SecretaryAppImpl implements SecretaryApp {
               deliveryId: event.deliveryId,
               runId: event.runId,
               observedWorkers: new Map<string, TurnObservedWorkerSnapshot>(),
+              observedFollowUps: new Map<string, TurnObservedFollowUpSnapshot>(),
               batchFeedbackIds: [],
               askedQuestionIds: [],
               answeredQuestionIds: [],
@@ -1275,6 +1455,7 @@ class SecretaryAppImpl implements SecretaryApp {
             runId: event.runId,
             originalUserRequest,
             observedWorkers: new Map<string, TurnObservedWorkerSnapshot>(),
+            observedFollowUps: new Map<string, TurnObservedFollowUpSnapshot>(),
             delegatedSessionIds: [],
             delegationSlots: [],
             delegationSlotByToolCallId: new Map<string, DelegationOrderSlot>(),
@@ -1360,6 +1541,11 @@ class SecretaryAppImpl implements SecretaryApp {
         this.#trustedMainTurns.delete(event.deliveryId);
         this.#maybeScheduleBackgroundWakeup();
       }
+      return;
+    }
+
+    if (this.#followUpManager.isActiveReviewerSession(event.sessionId)) {
+      this.#followUpManager.onReviewerRuntimeEvent(event);
       return;
     }
 
@@ -2228,6 +2414,7 @@ class SecretaryAppImpl implements SecretaryApp {
       if (updated) {
         this.#recordObservedWorkers([updated]);
       }
+      this.#followUpManager.onWorkerOrStoreChanged();
 
       const stoppedExecution = stopResult?.stopRequested === true;
       const alreadyEnteredHostPossible =
@@ -2412,6 +2599,7 @@ class SecretaryAppImpl implements SecretaryApp {
         if (updated) {
           this.#recordObservedWorkers([updated]);
         }
+        this.#followUpManager.onWorkerOrStoreChanged();
 
         return Object.freeze({
           sessionId: worker.sessionId,
@@ -2496,6 +2684,15 @@ class SecretaryAppImpl implements SecretaryApp {
             currentStageVersion: stageVer,
             stages: appendBoundedStage(latest.stages, builtStage),
           };
+          this.#followUpManager.rebindTargetStageOnDraft(draft, {
+            sessionId: worker.sessionId,
+            stageVersion: stageVer,
+            deliveryId,
+            ...(builtStage.executionId !== undefined
+              ? { executionId: builtStage.executionId }
+              : {}),
+            now,
+          });
           return builtStage;
         });
       } catch (storeError) {
@@ -2633,7 +2830,9 @@ class SecretaryAppImpl implements SecretaryApp {
           ...(options.reason !== undefined ? { cancelReason: options.reason } : {}),
           updatedAt: now,
         };
+        this.#followUpManager.runSyncPropagation(draft, now);
       });
+      this.#followUpManager.onWorkerOrStoreChanged();
 
       const updated = this.#store.getSnapshot().workers[worker.sessionId];
       if (updated) {
@@ -3506,7 +3705,9 @@ class SecretaryAppImpl implements SecretaryApp {
                 requirementHistory: appendBoundedRequirementHistory(existingHistory, revRecord),
                 updatedAt: now,
               };
+              this.#followUpManager.runSyncPropagation(draft, now);
             });
+            this.#followUpManager.onWorkerOrStoreChanged();
 
             const updated = this.#store.getSnapshot().workers[worker.sessionId];
             if (updated) {
@@ -3612,8 +3813,10 @@ class SecretaryAppImpl implements SecretaryApp {
                 currentStageVersion: stageVer,
                 stages: appendBoundedStage(withWithdrawn.stages, builtStage),
               };
+              this.#followUpManager.runSyncPropagation(draft, now);
               return builtStage;
             });
+            this.#followUpManager.onWorkerOrStoreChanged();
           } catch (storeError) {
             this.#unreconciledStageErrors.set(worker.sessionId, {
               deliveryId,
@@ -3836,8 +4039,10 @@ class SecretaryAppImpl implements SecretaryApp {
                 currentStageVersion: stageVer,
                 stages: appendBoundedStage(withWithdrawn.stages, builtStage),
               };
+              this.#followUpManager.runSyncPropagation(draft, now);
               return builtStage;
             });
+            this.#followUpManager.onWorkerOrStoreChanged();
           } catch (storeError) {
             this.#unreconciledStageErrors.set(worker.sessionId, {
               deliveryId,
@@ -4630,6 +4835,13 @@ class SecretaryAppImpl implements SecretaryApp {
           currentStageVersion: stageVer,
           stages: appendBoundedStage(latestWorker.stages, builtStage),
         };
+        this.#followUpManager.rebindTargetStageOnDraft(draft, {
+          sessionId: workerSessionId,
+          stageVersion: stageVer,
+          deliveryId,
+          ...(builtStage.executionId !== undefined ? { executionId: builtStage.executionId } : {}),
+          now,
+        });
         return builtStage;
       });
 
@@ -4679,7 +4891,7 @@ class SecretaryAppImpl implements SecretaryApp {
     }
     if (
       this.#activeMainOrigin === 'host_background' &&
-      BACKGROUND_FORBIDDEN_TOOLS.has(ctx.toolName as SecretaryToolName)
+      BACKGROUND_FORBIDDEN_TOOLS.has(ctx.toolName)
     ) {
       return { allowed: false, code: 'BACKGROUND_FORBIDDEN' };
     }
@@ -4713,6 +4925,10 @@ class SecretaryAppImpl implements SecretaryApp {
         items.push(qCtx);
       }
     }
+    const fuCtx = this.#followUpManager.buildTransientContext();
+    if (fuCtx) {
+      items.push(fuCtx);
+    }
 
     if (ctx.origin === 'host_background') {
       const bgTurn: ActiveBackgroundTurn = {
@@ -4720,6 +4936,7 @@ class SecretaryAppImpl implements SecretaryApp {
         deliveryId: ctx.deliveryId,
         runId: ctx.runId,
         observedWorkers: new Map<string, TurnObservedWorkerSnapshot>(),
+        observedFollowUps: new Map<string, TurnObservedFollowUpSnapshot>(),
         batchFeedbackIds: [],
         askedQuestionIds: [],
         answeredQuestionIds: [],
@@ -4730,6 +4947,9 @@ class SecretaryAppImpl implements SecretaryApp {
         if (rec) {
           bgTurn.observedWorkers.set(summary.sessionId, toTurnObservedSnapshot(rec));
         }
+      }
+      for (const fu of snap.followUps ?? []) {
+        bgTurn.observedFollowUps.set(fu.followUpId, toTurnObservedFollowUpSnapshot(fu));
       }
 
       const selectedBatch: PersistedFeedbackItem[] = [];
@@ -4790,6 +5010,13 @@ class SecretaryAppImpl implements SecretaryApp {
         if (rec) {
           this.#activeMainTurn.observedWorkers.set(summary.sessionId, toTurnObservedSnapshot(rec));
         }
+      }
+      this.#activeMainTurn.observedFollowUps.clear();
+      for (const fu of snap.followUps ?? []) {
+        this.#activeMainTurn.observedFollowUps.set(
+          fu.followUpId,
+          toTurnObservedFollowUpSnapshot(fu)
+        );
       }
     }
 
@@ -4925,9 +5152,11 @@ class SecretaryAppImpl implements SecretaryApp {
               updatedAt: nowIso,
               stages: nextStages,
             };
+            this.#followUpManager.runSyncPropagation(draft, nowIso);
           }
         });
         this.#unreconciledStageErrors.delete(worker.sessionId);
+        this.#followUpManager.onWorkerOrStoreChanged();
       }
       return summary;
     });
@@ -5240,6 +5469,58 @@ class SecretaryAppImpl implements SecretaryApp {
     return true;
   }
 
+  async listFollowUps(
+    options?: ListFollowUpsOptions
+  ): Promise<readonly SecretaryFollowUpSummary[]> {
+    this.#assertOpen();
+    return this.#followUpManager.listFollowUps(options);
+  }
+
+  async getFollowUp(followUpId: string): Promise<SecretaryFollowUpSummary | undefined> {
+    this.#assertOpen();
+    return this.#followUpManager.getFollowUp(followUpId);
+  }
+
+  cancelFollowUp(options: CancelFollowUpOptions): Promise<CancelFollowUpResult> {
+    this.#assertOpen();
+    return this.#followUpManager.cancelFollowUp(options, false);
+  }
+
+  async readFollowUpReviewProcess(
+    followUpId: string,
+    options?: ReadWorkProcessOptions
+  ): Promise<SecretaryWorkProcessView | undefined> {
+    this.#assertOpen();
+    const fu = (this.#store.getSnapshot().followUps ?? []).find((f) => f.followUpId === followUpId);
+    const revSessionId =
+      fu?.reviewState?.attempts.at(-1)?.reviewerSessionId ??
+      fu?.reviewState?.activeReviewerSessionId;
+    if (!revSessionId) {
+      return undefined;
+    }
+    const page = await this.#runtime.readSessionMessages({
+      projectId: this.#projectId,
+      sessionId: revSessionId,
+      workspace: this.#workspace,
+      ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+      ...(options?.beforeEntryId !== undefined ? { beforeEntryId: options.beforeEntryId } : {}),
+    });
+    const tracesRes = await this.#runtime.listExecutionTraces({
+      projectId: this.#projectId,
+      sessionId: revSessionId,
+      workspace: this.#workspace,
+      ...(options?.traceLimit !== undefined ? { limit: options.traceLimit } : {}),
+    });
+    return Object.freeze({
+      sessionId: revSessionId,
+      projectId: this.#projectId,
+      workspace: this.#workspace,
+      page,
+      traces: tracesRes.traces,
+      ...(tracesRes.reason !== undefined ? { tracesUnavailableReason: tracesRes.reason } : {}),
+    });
+  }
+
   async close(): Promise<SecretaryCloseResult> {
     if (this.#closePromise) {
       return this.#closePromise;
@@ -5252,6 +5533,7 @@ class SecretaryAppImpl implements SecretaryApp {
 
     this.#closePromise = (async (): Promise<SecretaryCloseResult> => {
       try {
+        await this.#followUpManager.close();
         const runtimeClose = await this.#runtime.close();
         if (this.#pendingResultPromises.size > 0) {
           await Promise.allSettled([...this.#pendingResultPromises]);
@@ -5348,13 +5630,33 @@ async function initializeSecretarySessionAndApp(params: {
     silenceCurrentTurn: (p) => getQuestionCoordinator().silenceCurrentTurn(p),
   };
 
+  const getFollowUpCoordinator = (): FollowUpToolCoordinator => {
+    if (!appRef) {
+      throw new SecretaryError('SECRETARY_CLOSED', 'Secretary not initialized.');
+    }
+    return appRef.createFollowUpCoordinator();
+  };
+
+  const followUpCoordinatorProxy: FollowUpToolCoordinator = {
+    createFollowUp: (p) => getFollowUpCoordinator().createFollowUp(p),
+    updateFollowUp: (p) => getFollowUpCoordinator().updateFollowUp(p),
+    cancelFollowUp: (o) => getFollowUpCoordinator().cancelFollowUp(o),
+    listFollowUps: (o) => getFollowUpCoordinator().listFollowUps(o),
+  };
+
   const secretaryTools = createSecretaryTools(coordinatorProxy);
+  const followUpTools = base.followUpsConfig.enabled
+    ? createFollowUpTools(followUpCoordinatorProxy)
+    : [];
   const allowedMainTools: string[] = [...SECRETARY_TOOL_NAMES];
   if (base.questionConfig.enabled) {
     allowedMainTools.push('ask_user', 'session_answer', 'list_questions');
   }
   if (base.proactiveConfig.enabled) {
     allowedMainTools.push('silence_turn');
+  }
+  if (base.followUpsConfig.enabled) {
+    allowedMainTools.push(...SECRETARY_M45_TOOL_NAMES);
   }
 
   const buildMainTools = (toolContext: RuntimeToolContext): readonly HostToolInput[] => {
@@ -5383,6 +5685,9 @@ async function initializeSecretarySessionAndApp(params: {
         })
       );
     }
+    if (base.followUpsConfig.enabled) {
+      tools.push(...followUpTools);
+    }
     return tools;
   };
 
@@ -5396,6 +5701,7 @@ async function initializeSecretarySessionAndApp(params: {
       : {}),
     enableProactiveFeedback: base.proactiveConfig.enabled,
     enableQuestionRouting: base.questionConfig.enabled,
+    enableFollowUps: base.followUpsConfig.enabled,
   });
 
   const sessionOptions = {
@@ -5443,6 +5749,7 @@ async function initializeSecretarySessionAndApp(params: {
     workerProfiles: base.workerProfiles,
     proactiveConfig: base.proactiveConfig,
     questionConfig: base.questionConfig,
+    followUpsConfig: base.followUpsConfig,
     ...(base.defaultWorkerProfileRef !== undefined
       ? { defaultWorkerProfileRef: base.defaultWorkerProfileRef }
       : {}),
@@ -5543,6 +5850,26 @@ export async function openSecretaryApp(options: OpenSecretaryAppOptions): Promis
           store: activeStore,
           projectId: base.projectId,
           workspace: base.workspace,
+        });
+        await reconcileFollowUpsOnOpen({
+          runtime: activeRuntime,
+          store: activeStore,
+          projectId: base.projectId,
+          workspace: base.workspace,
+          workerProfiles: base.workerProfiles,
+          ...(base.defaultWorkerProfileRef !== undefined
+            ? { defaultWorkerProfileRef: base.defaultWorkerProfileRef }
+            : {}),
+          proactiveEnabled: base.proactiveConfig.enabled,
+          followUpsConfig: base.followUpsConfig,
+          resolveWorkResult: (worker, opts) =>
+            resolveWorkResult({
+              runtime: activeRuntime,
+              projectId: base.projectId,
+              workspace: base.workspace,
+              worker,
+              ...(opts !== undefined ? { options: opts } : {}),
+            }),
         });
         await reconcileFeedbackAndQuestionsOnOpen({
           runtime: activeRuntime,

@@ -1,4 +1,4 @@
-# @mini-butty/secretary (Stage M4.4)
+# @mini-butty/secretary (Stage M4.5)
 
 `@mini-butty/secretary` sits above `@mini-butty/runtime` and `@mini-butty/engine` public entrypoints to provide a minimal, recoverable Secretary-to-Worker coordination layer without duplicating Runtime's agent loop, memory FIFO queue, context projection, or introducing an independent Work state machine or message bus.
 
@@ -19,6 +19,8 @@ M4.4 capabilities are **explicitly opt-in** so existing M4.3 callers and legacy 
      proactiveFeedback: true, // or { enabled: true, maxBackgroundRetries: 2, maxBatchSize: 8 }
      // Enable shared ask_user / session_answer / list_questions routing
      questionRouting: true,
+     // Enable M4.5 authorized follow-ups, multi-source convergence & bounded independent review
+     followUps: true, // or { enabled: true, defaultMaxReworkRounds: 2, maxActiveFollowUps: 32 }
      // Host-facing push delivery sink (or subscribe later via app.subscribe)
      onUserDelivery: (delivery) => {
        // Display delivery.text (verified live against worker lifecycle/versions),
@@ -82,6 +84,7 @@ M4.4 capabilities are **explicitly opt-in** so existing M4.3 callers and legacy 
 - `app.subscribe(listener)` / `app.listUserDeliveries(options?)` / `app.acknowledgeUserDelivery(userDeliveryId)` / `app.replayUnacknowledgedDeliveries()`: Host push-delivery and confirmation boundary (`pending_display` → `presented` → `acknowledged`). Viewing deliveries, querying overviews, model compaction/reads, or ordinary chat NEVER marks a delivery `acknowledged`. Each delivery is re-verified live (`hasStaleSources`, `staleSourceSessionIds`, `supersededNotice`) before display and before replay, and partial invalidation inside a batch preserves valid sibling items.
 - `app.listPendingQuestions(options?)` / `app.getQuestion(questionId)` / `app.answerQuestion(options)`: Programmatic inspection (with live `isActionable` and `invalidationHint`) and consumption-verified answering.
 - `app.getFeedbackOverview()` / `app.triggerBackgroundProcessing()`: Consolidated overview of workers, pending/processing/exhausted feedback, pending questions, unacknowledged deliveries, and uncertain states, plus explicit manual wakeup after bounded retry exhaustion.
+- `app.listFollowUps(options?)` / `app.getFollowUp(followUpId)` / `app.cancelFollowUp(options)` / `app.readFollowUpReviewProcess(followUpId, options?)`: Inspect or cancel persisted follow-up commitments and audit independent reviewer transcripts/traces.
 - `app.getWorkOverview()` / `app.getWorkDetail(sessionId, options?)` / `app.readWorkProcess(sessionId, options?)`: Read-only inspection without waking unloaded workers or calling `session.getMessages()`.
 - `app.stopWorkerExecution(...)` / `app.pauseWork(...)` / `app.resumeWork(...)` / `app.cancelWork(...)` / `app.withdrawWorkDelivery(...)` / `app.setWorkFocus(...)` / `app.resolveMainInterruption(...)` / `app.resolveWorkerInterruption(...)` / `app.close()`.
 
@@ -94,7 +97,21 @@ M4.4 capabilities are **explicitly opt-in** so existing M4.3 callers and legacy 
   - **Enforced deterministically by the host**: trusted `origin`, tool visibility (`silence_turn` and `BACKGROUND_FORBIDDEN`), secret redaction, dedupe keys, batch pre-delivery & live pre-display verification, bounded retries (`maxBackgroundRetries`), Goal `waiting` / `waiting_answer` enforcement against same-batch/trailing completion bypass, non-blocking `ask_user`, pause/cancel/version conflict rejection on answer consumption, and explicit `acknowledgeUserDelivery` boundary.
   - **Dependent on real LLM semantic judgment (not replaced by regex heuristics)**: deciding whether a worker's technical question is already answered by requirements (`session_answer` + `silence_turn`) vs. needing escalation (`ask_user`), summarizing batched reports faithfully, or recognizing when natural-language user phrasing is ambiguous across similar pending questions.
 
-## M4.4 Scope Boundary (Out of Scope)
+## M4.5 Follow-Up Commitments, Validity & Recovery Boundaries
 
-- Follow-up orchestration & dependency graphs (M4.5)
-- Long-term Memory / Skills, Steer, BTW, web tool expansion, GUI/TUI, external IM/notification channels, and live real-LLM behavioral benchmarks
+M4.5 is **opt-in** via `followUps: true` (or `{ enabled, defaultMaxReworkRounds, maxActiveFollowUps }`). When disabled, Secretary exposes only the M4.3/M4.4 toolset and preserves full backward compatibility with legacy `secretary.json` stores. Enable `proactiveFeedback: true` alongside `followUps: true` so terminal follow-up completions and blocks proactively deliver to the user via M4.4.
+
+- **Foreground-Only Registration & In-Place Guards**:
+  - Foreground turns expose `follow_up_create`, `follow_up_update`, `follow_up_cancel`, and read-only `follow_up_list`. In `host_background` turns, mutating follow-up tools (`follow_up_create`, `follow_up_update`, `follow_up_cancel`) are hidden and hard-rejected (`BACKGROUND_FORBIDDEN`); only registered commitments advance deterministically.
+  - `follow_up_update` mutates `waiting`, `ready`, or `blocked` commitments in place (`version += 1`, preserving `followUpId`), enforcing `expectedVersion`, `expectedTargetSessionId`, current-turn observation (`STALE_REFERENCE`), cycle detection (`FOLLOW_UP_CYCLE`), and profile authorization before writing.
+- **Lifecycle & Strict Dependency Validity**:
+  - Follow-up states: `waiting` -> `ready` -> `dispatched` -> (`reviewing` -> `rework_dispatched`)* -> `completed` / `blocked` / `cancelled`.
+  - Execution settlement (`settled`), verified deliverable (`available_goal_result` / `available_assistant_output` with non-empty content), independent review pass (`reviewState.status === 'passed'`), and M4.4 user delivery (`UserDelivery`) are strictly distinct. Empty, failed, aborted, interrupted, `unsettled_unknown`, `waiting_answer`, `paused`, `cancelled`, or `stale_requirement` outputs never satisfy dependencies; M4.4 merged delivery text is never fed back as upstream input.
+  - Pre-completed dependencies evaluate immediately after `follow_up_create` / `follow_up_update`. Upstream `revise_work` or `cancel_work` marks dependent waiting follow-ups `blocked` and marks already-dispatched/completed follow-ups `stale: true` + `blocked`, preserving real execution history without pretending to undo Host side effects and stopping stale downstream propagation.
+  - Downstream briefs separate untrusted per-source `<DATA_BEGIN>..<DATA_END>` blocks with exact `(sessionId, requirementVersion, stageVersion, executionId, resultId, assistantEntryIds, contentFingerprint)` provenance, scrub registered secrets, and independently authorize receiver profiles without cross-session permission leakage or M3 approval bypass.
+- **Independent Review & Bounded Rework**:
+  - Configured reviews (`review` on `delegate_worker` / `continue_worker`, or `action: 'review_work'`) run in an independent ordinary `RuntimeSession` (`rev-...`) with the reviewer profile's own permissions and a Host-bound `submit_review_verdict` tool tied to `(candidateId, contentFingerprint)`.
+  - Rework forwards exact reviewer issues back to the producer; identical deliverable fingerprints trigger immediate `review_no_progress`, exceeding `maxReworkRounds` stops at `review_exhausted`, and missing verdicts or permission errors stop as `review_missing_verdict` / `review_permission_denied` / `review_blocked`. Rework counters persist across `ask_user` / `session_answer`, `pause_work` / `resume_work`, and restarts, and late verdicts for superseded candidates are rejected (`STALE_REFERENCE`).
+- **Crash Recovery & Scope**:
+  - `openSecretaryApp()` reconciles `pendingDispatch` conservatively against Runtime `traces.json` (promoting already-accepted dispatches without replaying, reverting never-dispatched `ready` commitments for clean single dispatch, and failing closed on interrupted sessions) and processes pre-crash settled worker/reviewer runs idempotently without promising cross-file `exactly-once`.
+  - **Out of Scope**: M4.6 end-to-end acceptance, general DAG/Workflow engines, independent Work/Reviewer platforms, BTW, long-term Memory, scheduled timers/todos, UI/TUI, and real-LLM behavioral benchmarks.

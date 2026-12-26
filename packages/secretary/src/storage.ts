@@ -18,6 +18,15 @@ import { isAbsolute, join, resolve, sep, win32 } from 'node:path';
 import { SecretaryError } from './errors.js';
 import type {
   PersistedFeedbackItem,
+  PersistedFollowUpCandidateRef,
+  PersistedFollowUpDependency,
+  PersistedFollowUpPendingDispatch,
+  PersistedFollowUpPendingVerdict,
+  PersistedFollowUpRecord,
+  PersistedFollowUpReviewAttempt,
+  PersistedFollowUpReviewPolicy,
+  PersistedFollowUpReviewState,
+  PersistedFollowUpSourceSnapshot,
   PersistedManagedWorkerRecord,
   PersistedQuestionRecord,
   PersistedRequirementRevision,
@@ -26,6 +35,9 @@ import type {
   SecretaryFeedbackKind,
   SecretaryFeedbackStatus,
   SecretaryFeedbackTriggerOutcome,
+  SecretaryFollowUpAction,
+  SecretaryFollowUpReviewVerdict,
+  SecretaryFollowUpStatus,
   SecretaryQuestionAskerRole,
   SecretaryQuestionStatus,
   SecretaryRequirementRevisionMode,
@@ -47,6 +59,8 @@ export const MAX_RETAINED_STAGES_PER_WORKER = 16;
 export const MAX_RETAINED_FEEDBACKS = 64;
 export const MAX_RETAINED_QUESTIONS = 64;
 export const MAX_RETAINED_USER_DELIVERIES = 64;
+export const MAX_RETAINED_FOLLOW_UPS = 64;
+export const MAX_RETAINED_REVIEW_ATTEMPTS = 16;
 
 const SAFE_ID_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9])?$/u;
 const ACTIVE_SECRETARY_DIRS = new Set<string>();
@@ -78,9 +92,11 @@ const VALID_STAGE_KINDS = new Set<SecretaryStageKind>([
   'continue',
   'resume',
   'answer_resume',
+  'follow_up',
+  'rework',
 ]);
 
-const VALID_FEEDBACK_KINDS = new Set<SecretaryFeedbackKind>(['report', 'question']);
+const VALID_FEEDBACK_KINDS = new Set<SecretaryFeedbackKind>(['report', 'question', 'follow_up']);
 const VALID_FEEDBACK_STATUSES = new Set<SecretaryFeedbackStatus>([
   'pending',
   'processing',
@@ -98,6 +114,46 @@ const VALID_FEEDBACK_OUTCOMES = new Set<SecretaryFeedbackTriggerOutcome>([
   'unsettled_unknown',
   'cancelled_pre_exec',
   'question',
+  'follow_up_completed',
+  'follow_up_blocked',
+]);
+const VALID_FOLLOW_UP_ACTIONS = new Set<SecretaryFollowUpAction>([
+  'delegate_worker',
+  'continue_worker',
+  'review_work',
+]);
+const VALID_FOLLOW_UP_STATUSES = new Set<SecretaryFollowUpStatus>([
+  'waiting',
+  'ready',
+  'dispatched',
+  'reviewing',
+  'rework_dispatched',
+  'completed',
+  'blocked',
+  'cancelled',
+]);
+const VALID_REVIEW_VERDICTS = new Set<SecretaryFollowUpReviewVerdict>([
+  'pass',
+  'revise',
+  'blocked',
+]);
+const VALID_REVIEW_STATE_STATUSES = new Set<PersistedFollowUpReviewState['status']>([
+  'not_started',
+  'reviewing',
+  'reworking',
+  'passed',
+  'blocked',
+  'exhausted',
+  'no_progress',
+  'failed',
+]);
+const VALID_REVIEW_ATTEMPT_STATUSES = new Set<PersistedFollowUpReviewAttempt['status']>([
+  'pending',
+  'passed',
+  'revise',
+  'blocked',
+  'failed',
+  'stale',
 ]);
 const VALID_QUESTION_ROLES = new Set<SecretaryQuestionAskerRole>(['worker', 'secretary']);
 const VALID_QUESTION_STATUSES = new Set<SecretaryQuestionStatus>([
@@ -857,12 +913,44 @@ export function validateSecretaryStoreFile(raw: unknown): SecretaryStoreFile {
     userDeliveries = raw.userDeliveries.map((item, idx) => validateUserDeliveryRecord(item, idx));
   }
 
+  let followUps: PersistedFollowUpRecord[] | undefined;
+  let maxFollowUpSeq = 0;
+  if (raw.followUps !== undefined) {
+    if (!Array.isArray(raw.followUps)) {
+      throw new SecretaryError('STORE_CORRUPT', 'Malformed secretary.json followUps array.');
+    }
+    followUps = raw.followUps.map((item, idx) => {
+      const validated = validateFollowUpRecord(item, idx, secretarySessionId);
+      if (validated.seq > maxFollowUpSeq) {
+        maxFollowUpSeq = validated.seq;
+      }
+      return validated;
+    });
+  }
+
+  let nextFollowUpSeq: number | undefined;
+  if (raw.nextFollowUpSeq !== undefined) {
+    if (
+      typeof raw.nextFollowUpSeq !== 'number' ||
+      !Number.isSafeInteger(raw.nextFollowUpSeq) ||
+      raw.nextFollowUpSeq < 1 ||
+      raw.nextFollowUpSeq <= maxFollowUpSeq
+    ) {
+      throw new SecretaryError(
+        'STORE_CORRUPT',
+        `secretary.json nextFollowUpSeq (${String(raw.nextFollowUpSeq)}) must exceed max followUp seq (${maxFollowUpSeq}).`
+      );
+    }
+    nextFollowUpSeq = raw.nextFollowUpSeq;
+  }
+
   return {
     schemaVersion: 1,
     secretarySessionId,
     projectId,
     workspace,
     nextAssignmentSeq: raw.nextAssignmentSeq,
+    ...(nextFollowUpSeq !== undefined ? { nextFollowUpSeq } : {}),
     ...(focusedSessionId !== undefined ? { focusedSessionId } : {}),
     ...(lastCompletedSessionId !== undefined ? { lastCompletedSessionId } : {}),
     ...(typeof raw.lastCompletedAt === 'string' ? { lastCompletedAt: raw.lastCompletedAt } : {}),
@@ -872,6 +960,7 @@ export function validateSecretaryStoreFile(raw: unknown): SecretaryStoreFile {
     ...(pendingFeedbacks !== undefined ? { pendingFeedbacks } : {}),
     ...(questions !== undefined ? { questions } : {}),
     ...(userDeliveries !== undefined ? { userDeliveries } : {}),
+    ...(followUps !== undefined ? { followUps } : {}),
   };
 }
 
@@ -919,6 +1008,24 @@ function validateFeedbackItem(raw: unknown, index: number): PersistedFeedbackIte
   if (raw.questionId !== undefined && !isNonEmptySafeString(raw.questionId)) {
     throw new SecretaryError('STORE_CORRUPT', `Invalid questionId in ${ctx}.`);
   }
+  if (raw.followUpId !== undefined && !isNonEmptySafeString(raw.followUpId)) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid followUpId in ${ctx}.`);
+  }
+  if (
+    raw.followUpVersion !== undefined &&
+    (typeof raw.followUpVersion !== 'number' ||
+      !Number.isSafeInteger(raw.followUpVersion) ||
+      raw.followUpVersion < 1)
+  ) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid followUpVersion in ${ctx}.`);
+  }
+  if (
+    raw.followUpStatus !== undefined &&
+    (typeof raw.followUpStatus !== 'string' ||
+      !VALID_FOLLOW_UP_STATUSES.has(raw.followUpStatus as SecretaryFollowUpStatus))
+  ) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid followUpStatus in ${ctx}.`);
+  }
   if (raw.processingExecutionId !== undefined && !isNonEmptySafeString(raw.processingExecutionId)) {
     throw new SecretaryError('STORE_CORRUPT', `Invalid processingExecutionId in ${ctx}.`);
   }
@@ -944,6 +1051,11 @@ function validateFeedbackItem(raw: unknown, index: number): PersistedFeedbackIte
     deliveryId: raw.deliveryId,
     ...(raw.executionId !== undefined ? { executionId: raw.executionId } : {}),
     ...(raw.questionId !== undefined ? { questionId: raw.questionId } : {}),
+    ...(raw.followUpId !== undefined ? { followUpId: raw.followUpId } : {}),
+    ...(raw.followUpVersion !== undefined ? { followUpVersion: raw.followUpVersion } : {}),
+    ...(raw.followUpStatus !== undefined
+      ? { followUpStatus: raw.followUpStatus as SecretaryFollowUpStatus }
+      : {}),
     triggerOutcome: raw.triggerOutcome as SecretaryFeedbackTriggerOutcome,
     verificationStatus: raw.verificationStatus as SecretaryVerificationStatus | 'question_pending',
     summaryPreview: raw.summaryPreview,
@@ -1082,6 +1194,10 @@ function validateUserDeliveryRecord(raw: unknown, index: number): PersistedUserD
     return {
       ...(isNonEmptySafeString(ref.feedbackId) ? { feedbackId: ref.feedbackId } : {}),
       ...(isNonEmptySafeString(ref.questionId) ? { questionId: ref.questionId } : {}),
+      ...(isNonEmptySafeString(ref.followUpId) ? { followUpId: ref.followUpId } : {}),
+      ...(typeof ref.followUpVersion === 'number' && Number.isSafeInteger(ref.followUpVersion)
+        ? { followUpVersion: ref.followUpVersion }
+        : {}),
       ...(isNonEmptySafeString(ref.sessionId) ? { sessionId: ref.sessionId } : {}),
       ...(typeof ref.assignmentSeq === 'number' && Number.isSafeInteger(ref.assignmentSeq)
         ? { assignmentSeq: ref.assignmentSeq }
@@ -1185,6 +1301,399 @@ export function appendBoundedUserDelivery(
   return [...acked.slice(acked.length - keepAcked), ...unacked];
 }
 
+function validateCandidateRef(raw: unknown, ctx: string): PersistedFollowUpCandidateRef {
+  if (
+    !isPlainObject(raw) ||
+    !isNonEmptySafeString(raw.sessionId) ||
+    typeof raw.requirementVersion !== 'number' ||
+    !Number.isSafeInteger(raw.requirementVersion) ||
+    raw.requirementVersion < 1 ||
+    typeof raw.stageVersion !== 'number' ||
+    !Number.isSafeInteger(raw.stageVersion) ||
+    raw.stageVersion < 1 ||
+    !isNonEmptySafeString(raw.deliveryId) ||
+    !Array.isArray(raw.assistantEntryIds) ||
+    !raw.assistantEntryIds.every((id) => isNonEmptySafeString(id)) ||
+    !isNonEmptySafeString(raw.contentFingerprint) ||
+    !isNonEmptySafeString(raw.candidateId)
+  ) {
+    throw new SecretaryError('STORE_CORRUPT', `Malformed candidateRef in ${ctx}.`);
+  }
+  return {
+    sessionId: raw.sessionId,
+    requirementVersion: raw.requirementVersion,
+    stageVersion: raw.stageVersion,
+    ...(isNonEmptySafeString(raw.executionId) ? { executionId: raw.executionId } : {}),
+    deliveryId: raw.deliveryId,
+    ...(isNonEmptySafeString(raw.resultId) ? { resultId: raw.resultId } : {}),
+    assistantEntryIds: [...(raw.assistantEntryIds as string[])],
+    contentFingerprint: raw.contentFingerprint,
+    candidateId: raw.candidateId,
+  };
+}
+
+function validateFollowUpRecord(
+  raw: unknown,
+  index: number,
+  secretarySessionId: string
+): PersistedFollowUpRecord {
+  const ctx = `followUps[${index}]`;
+  if (!isPlainObject(raw)) {
+    throw new SecretaryError('STORE_CORRUPT', `Corrupt ${ctx}.`);
+  }
+  if (
+    !isNonEmptySafeString(raw.followUpId) ||
+    typeof raw.seq !== 'number' ||
+    !Number.isSafeInteger(raw.seq) ||
+    raw.seq < 1 ||
+    typeof raw.version !== 'number' ||
+    !Number.isSafeInteger(raw.version) ||
+    raw.version < 1 ||
+    !isNonEmptySafeString(raw.title) ||
+    typeof raw.action !== 'string' ||
+    !VALID_FOLLOW_UP_ACTIONS.has(raw.action as SecretaryFollowUpAction) ||
+    typeof raw.status !== 'string' ||
+    !VALID_FOLLOW_UP_STATUSES.has(raw.status as SecretaryFollowUpStatus) ||
+    typeof raw.useGoal !== 'boolean' ||
+    typeof raw.sourceUserRequest !== 'string' ||
+    raw.sourceUserRequest.includes('\0') ||
+    !Array.isArray(raw.dependsOn) ||
+    raw.dependsOn.length === 0 ||
+    !isNonEmptySafeString(raw.createdAt) ||
+    !isNonEmptySafeString(raw.updatedAt)
+  ) {
+    throw new SecretaryError('STORE_CORRUPT', `Malformed fields in ${ctx}.`);
+  }
+  if (raw.targetSessionId !== undefined) {
+    const tid = validateSafeId('sessionId', raw.targetSessionId);
+    if (tid === secretarySessionId) {
+      throw new SecretaryError(
+        'STORE_CORRUPT',
+        `${ctx}.targetSessionId cannot point to main secretary session.`
+      );
+    }
+  }
+  if (raw.capabilityProfileRef !== undefined) {
+    validateSafeId('capabilityProfileRef', raw.capabilityProfileRef);
+  }
+  const dependsOn: PersistedFollowUpDependency[] = raw.dependsOn.map((dep, depIdx) => {
+    if (!isPlainObject(dep) || (dep.kind !== 'work' && dep.kind !== 'follow_up')) {
+      throw new SecretaryError('STORE_CORRUPT', `Invalid dependsOn[${depIdx}] in ${ctx}.`);
+    }
+    if (dep.kind === 'work') {
+      const sessionId = validateSafeId('sessionId', dep.sessionId);
+      return {
+        kind: 'work',
+        sessionId,
+        ...(typeof dep.pinnedRequirementVersion === 'number' &&
+        Number.isSafeInteger(dep.pinnedRequirementVersion) &&
+        dep.pinnedRequirementVersion >= 1
+          ? { pinnedRequirementVersion: dep.pinnedRequirementVersion }
+          : {}),
+      };
+    }
+    if (!isNonEmptySafeString(dep.followUpId)) {
+      throw new SecretaryError(
+        'STORE_CORRUPT',
+        `Invalid followUpId in ${ctx}.dependsOn[${depIdx}].`
+      );
+    }
+    return {
+      kind: 'follow_up',
+      followUpId: dep.followUpId,
+      ...(typeof dep.pinnedFollowUpVersion === 'number' &&
+      Number.isSafeInteger(dep.pinnedFollowUpVersion) &&
+      dep.pinnedFollowUpVersion >= 1
+        ? { pinnedFollowUpVersion: dep.pinnedFollowUpVersion }
+        : {}),
+    };
+  });
+
+  let sourceSnapshots: PersistedFollowUpSourceSnapshot[] | undefined;
+  if (raw.sourceSnapshots !== undefined) {
+    if (!Array.isArray(raw.sourceSnapshots)) {
+      throw new SecretaryError('STORE_CORRUPT', `Invalid sourceSnapshots in ${ctx}.`);
+    }
+    sourceSnapshots = raw.sourceSnapshots.map((s, sIdx) => {
+      if (
+        !isPlainObject(s) ||
+        (s.kind !== 'work' && s.kind !== 'follow_up') ||
+        !isNonEmptySafeString(s.sourceId) ||
+        !isNonEmptySafeString(s.sessionId) ||
+        !isNonEmptySafeString(s.title) ||
+        typeof s.requirementVersion !== 'number' ||
+        typeof s.stageVersion !== 'number' ||
+        !isNonEmptySafeString(s.deliveryId) ||
+        !Array.isArray(s.assistantEntryIds) ||
+        !isNonEmptySafeString(s.contentFingerprint)
+      ) {
+        throw new SecretaryError('STORE_CORRUPT', `Invalid sourceSnapshots[${sIdx}] in ${ctx}.`);
+      }
+      return {
+        kind: s.kind,
+        sourceId: s.sourceId,
+        sessionId: s.sessionId,
+        ...(typeof s.assignmentSeq === 'number' ? { assignmentSeq: s.assignmentSeq } : {}),
+        title: s.title,
+        requirementVersion: s.requirementVersion,
+        stageVersion: s.stageVersion,
+        ...(isNonEmptySafeString(s.executionId) ? { executionId: s.executionId } : {}),
+        deliveryId: s.deliveryId,
+        ...(isNonEmptySafeString(s.resultId) ? { resultId: s.resultId } : {}),
+        assistantEntryIds: [...(s.assistantEntryIds as string[])],
+        contentFingerprint: s.contentFingerprint,
+        ...(typeof s.reviewPassed === 'boolean' ? { reviewPassed: s.reviewPassed } : {}),
+      };
+    });
+  }
+
+  let pendingDispatch: PersistedFollowUpPendingDispatch | undefined;
+  if (raw.pendingDispatch !== undefined) {
+    if (
+      !isPlainObject(raw.pendingDispatch) ||
+      (raw.pendingDispatch.kind !== 'worker' &&
+        raw.pendingDispatch.kind !== 'rework' &&
+        raw.pendingDispatch.kind !== 'review') ||
+      !isNonEmptySafeString(raw.pendingDispatch.sessionId) ||
+      !isNonEmptySafeString(raw.pendingDispatch.deliveryId) ||
+      !isNonEmptySafeString(raw.pendingDispatch.createdAt)
+    ) {
+      throw new SecretaryError('STORE_CORRUPT', `Invalid pendingDispatch in ${ctx}.`);
+    }
+    pendingDispatch = {
+      kind: raw.pendingDispatch.kind,
+      sessionId: raw.pendingDispatch.sessionId,
+      deliveryId: raw.pendingDispatch.deliveryId,
+      ...(typeof raw.pendingDispatch.stageVersion === 'number'
+        ? { stageVersion: raw.pendingDispatch.stageVersion }
+        : {}),
+      ...(isNonEmptySafeString(raw.pendingDispatch.candidateId)
+        ? { candidateId: raw.pendingDispatch.candidateId }
+        : {}),
+      createdAt: raw.pendingDispatch.createdAt,
+    };
+  }
+
+  let reviewPolicy: PersistedFollowUpReviewPolicy | undefined;
+  if (raw.reviewPolicy !== undefined) {
+    if (
+      !isPlainObject(raw.reviewPolicy) ||
+      !isNonEmptySafeString(raw.reviewPolicy.reviewerProfileRef) ||
+      !isNonEmptySafeString(raw.reviewPolicy.criteria) ||
+      typeof raw.reviewPolicy.maxReworkRounds !== 'number' ||
+      !Number.isSafeInteger(raw.reviewPolicy.maxReworkRounds) ||
+      raw.reviewPolicy.maxReworkRounds < 0 ||
+      raw.reviewPolicy.maxReworkRounds > 10
+    ) {
+      throw new SecretaryError('STORE_CORRUPT', `Invalid reviewPolicy in ${ctx}.`);
+    }
+    validateSafeId('capabilityProfileRef', raw.reviewPolicy.reviewerProfileRef);
+    reviewPolicy = {
+      reviewerProfileRef: raw.reviewPolicy.reviewerProfileRef,
+      criteria: raw.reviewPolicy.criteria,
+      maxReworkRounds: raw.reviewPolicy.maxReworkRounds,
+      ...(typeof raw.reviewPolicy.useGoal === 'boolean'
+        ? { useGoal: raw.reviewPolicy.useGoal }
+        : {}),
+    };
+  }
+
+  let reviewState: PersistedFollowUpReviewState | undefined;
+  if (raw.reviewState !== undefined) {
+    if (
+      !isPlainObject(raw.reviewState) ||
+      typeof raw.reviewState.status !== 'string' ||
+      !VALID_REVIEW_STATE_STATUSES.has(
+        raw.reviewState.status as PersistedFollowUpReviewState['status']
+      ) ||
+      typeof raw.reviewState.reworkCount !== 'number' ||
+      !Number.isSafeInteger(raw.reviewState.reworkCount) ||
+      raw.reviewState.reworkCount < 0 ||
+      typeof raw.reviewState.totalReworkCount !== 'number' ||
+      !Number.isSafeInteger(raw.reviewState.totalReworkCount) ||
+      raw.reviewState.totalReworkCount < 0 ||
+      typeof raw.reviewState.currentRound !== 'number' ||
+      !Number.isSafeInteger(raw.reviewState.currentRound) ||
+      raw.reviewState.currentRound < 0 ||
+      !Array.isArray(raw.reviewState.rejectedFingerprints) ||
+      !Array.isArray(raw.reviewState.attempts)
+    ) {
+      throw new SecretaryError('STORE_CORRUPT', `Invalid reviewState in ${ctx}.`);
+    }
+    let pendingVerdict: PersistedFollowUpPendingVerdict | undefined;
+    if (raw.reviewState.pendingVerdict !== undefined) {
+      const pv = raw.reviewState.pendingVerdict;
+      if (
+        !isPlainObject(pv) ||
+        !isNonEmptySafeString(pv.reviewerSessionId) ||
+        !isNonEmptySafeString(pv.candidateId) ||
+        !isNonEmptySafeString(pv.candidateFingerprint) ||
+        typeof pv.verdict !== 'string' ||
+        !VALID_REVIEW_VERDICTS.has(pv.verdict as SecretaryFollowUpReviewVerdict) ||
+        !isNonEmptySafeString(pv.summary) ||
+        !isNonEmptySafeString(pv.recordedAt)
+      ) {
+        throw new SecretaryError('STORE_CORRUPT', `Invalid pendingVerdict in ${ctx}.`);
+      }
+      pendingVerdict = {
+        reviewerSessionId: pv.reviewerSessionId,
+        ...(isNonEmptySafeString(pv.reviewerExecutionId)
+          ? { reviewerExecutionId: pv.reviewerExecutionId }
+          : {}),
+        ...(isNonEmptySafeString(pv.reviewerDeliveryId)
+          ? { reviewerDeliveryId: pv.reviewerDeliveryId }
+          : {}),
+        candidateId: pv.candidateId,
+        candidateFingerprint: pv.candidateFingerprint,
+        verdict: pv.verdict as SecretaryFollowUpReviewVerdict,
+        summary: pv.summary,
+        ...(Array.isArray(pv.issues) ? { issues: pv.issues.map(String) } : {}),
+        recordedAt: pv.recordedAt,
+      };
+    }
+    const attempts: PersistedFollowUpReviewAttempt[] = raw.reviewState.attempts.map((a, aIdx) => {
+      if (
+        !isPlainObject(a) ||
+        typeof a.round !== 'number' ||
+        !isNonEmptySafeString(a.candidateId) ||
+        !isNonEmptySafeString(a.candidateFingerprint) ||
+        typeof a.candidateStageVersion !== 'number' ||
+        typeof a.candidateRequirementVersion !== 'number' ||
+        !isNonEmptySafeString(a.reviewerSessionId) ||
+        !isNonEmptySafeString(a.reviewerDeliveryId) ||
+        typeof a.status !== 'string' ||
+        !VALID_REVIEW_ATTEMPT_STATUSES.has(a.status as PersistedFollowUpReviewAttempt['status']) ||
+        !isNonEmptySafeString(a.startedAt)
+      ) {
+        throw new SecretaryError(
+          'STORE_CORRUPT',
+          `Invalid reviewState.attempts[${aIdx}] in ${ctx}.`
+        );
+      }
+      return {
+        round: a.round,
+        candidateId: a.candidateId,
+        candidateFingerprint: a.candidateFingerprint,
+        candidateStageVersion: a.candidateStageVersion,
+        candidateRequirementVersion: a.candidateRequirementVersion,
+        reviewerSessionId: a.reviewerSessionId,
+        reviewerDeliveryId: a.reviewerDeliveryId,
+        ...(isNonEmptySafeString(a.reviewerExecutionId)
+          ? { reviewerExecutionId: a.reviewerExecutionId }
+          : {}),
+        status: a.status as PersistedFollowUpReviewAttempt['status'],
+        ...(typeof a.verdict === 'string' &&
+        VALID_REVIEW_VERDICTS.has(a.verdict as SecretaryFollowUpReviewVerdict)
+          ? { verdict: a.verdict as SecretaryFollowUpReviewVerdict }
+          : {}),
+        ...(isNonEmptySafeString(a.summary) ? { summary: a.summary } : {}),
+        ...(Array.isArray(a.issues) ? { issues: a.issues.map(String) } : {}),
+        startedAt: a.startedAt,
+        ...(isNonEmptySafeString(a.settledAt) ? { settledAt: a.settledAt } : {}),
+      };
+    });
+    reviewState = {
+      status: raw.reviewState.status as PersistedFollowUpReviewState['status'],
+      reworkCount: raw.reviewState.reworkCount,
+      totalReworkCount: raw.reviewState.totalReworkCount,
+      currentRound: raw.reviewState.currentRound,
+      ...(raw.reviewState.activeCandidate !== undefined
+        ? {
+            activeCandidate: validateCandidateRef(
+              raw.reviewState.activeCandidate,
+              `${ctx}.activeCandidate`
+            ),
+          }
+        : {}),
+      ...(isNonEmptySafeString(raw.reviewState.activeReviewerSessionId)
+        ? { activeReviewerSessionId: raw.reviewState.activeReviewerSessionId }
+        : {}),
+      ...(isNonEmptySafeString(raw.reviewState.activeReviewerDeliveryId)
+        ? { activeReviewerDeliveryId: raw.reviewState.activeReviewerDeliveryId }
+        : {}),
+      ...(isNonEmptySafeString(raw.reviewState.activeReviewerExecutionId)
+        ? { activeReviewerExecutionId: raw.reviewState.activeReviewerExecutionId }
+        : {}),
+      ...(pendingVerdict !== undefined ? { pendingVerdict } : {}),
+      rejectedFingerprints: raw.reviewState.rejectedFingerprints.map(String),
+      ...(isNonEmptySafeString(raw.reviewState.lastIssueSignature)
+        ? { lastIssueSignature: raw.reviewState.lastIssueSignature }
+        : {}),
+      attempts,
+    };
+  }
+
+  return {
+    followUpId: raw.followUpId,
+    seq: raw.seq,
+    version: raw.version,
+    title: raw.title,
+    action: raw.action as SecretaryFollowUpAction,
+    status: raw.status as SecretaryFollowUpStatus,
+    ...(isNonEmptySafeString(raw.taskBrief) ? { taskBrief: raw.taskBrief } : {}),
+    ...(isNonEmptySafeString(raw.capabilityProfileRef)
+      ? { capabilityProfileRef: raw.capabilityProfileRef }
+      : {}),
+    ...(isNonEmptySafeString(raw.targetSessionId) ? { targetSessionId: raw.targetSessionId } : {}),
+    useGoal: raw.useGoal,
+    ...(isNonEmptySafeString(raw.goalText) ? { goalText: raw.goalText } : {}),
+    ...(typeof raw.setFocus === 'boolean' ? { setFocus: raw.setFocus } : {}),
+    sourceUserRequest: raw.sourceUserRequest,
+    dependsOn,
+    ...(typeof raw.targetStageVersion === 'number'
+      ? { targetStageVersion: raw.targetStageVersion }
+      : {}),
+    ...(isNonEmptySafeString(raw.targetDeliveryId)
+      ? { targetDeliveryId: raw.targetDeliveryId }
+      : {}),
+    ...(isNonEmptySafeString(raw.targetExecutionId)
+      ? { targetExecutionId: raw.targetExecutionId }
+      : {}),
+    ...(sourceSnapshots !== undefined ? { sourceSnapshots } : {}),
+    ...(pendingDispatch !== undefined ? { pendingDispatch } : {}),
+    ...(reviewPolicy !== undefined ? { reviewPolicy } : {}),
+    ...(reviewState !== undefined ? { reviewState } : {}),
+    ...(raw.completedCandidate !== undefined
+      ? {
+          completedCandidate: validateCandidateRef(
+            raw.completedCandidate,
+            `${ctx}.completedCandidate`
+          ),
+        }
+      : {}),
+    ...(typeof raw.stale === 'boolean' ? { stale: raw.stale } : {}),
+    ...(isNonEmptySafeString(raw.blockedReasonCode)
+      ? { blockedReasonCode: raw.blockedReasonCode }
+      : {}),
+    ...(typeof raw.blockedReason === 'string' && !raw.blockedReason.includes('\0')
+      ? { blockedReason: raw.blockedReason }
+      : {}),
+    ...(typeof raw.cancelReason === 'string' && !raw.cancelReason.includes('\0')
+      ? { cancelReason: raw.cancelReason }
+      : {}),
+    ...(isNonEmptySafeString(raw.readyAt) ? { readyAt: raw.readyAt } : {}),
+    ...(isNonEmptySafeString(raw.dispatchedAt) ? { dispatchedAt: raw.dispatchedAt } : {}),
+    ...(isNonEmptySafeString(raw.completedAt) ? { completedAt: raw.completedAt } : {}),
+    ...(isNonEmptySafeString(raw.cancelledAt) ? { cancelledAt: raw.cancelledAt } : {}),
+    createdAt: raw.createdAt,
+    updatedAt: raw.updatedAt,
+  };
+}
+
+export function appendBoundedFollowUp(
+  existing: readonly PersistedFollowUpRecord[] | undefined,
+  nextItem: PersistedFollowUpRecord
+): PersistedFollowUpRecord[] {
+  const list = [...(existing ?? []).filter((f) => f.followUpId !== nextItem.followUpId), nextItem];
+  if (list.length <= MAX_RETAINED_FOLLOW_UPS) {
+    return list;
+  }
+  const active = list.filter((f) => f.status !== 'completed' && f.status !== 'cancelled');
+  const terminal = list.filter((f) => f.status === 'completed' || f.status === 'cancelled');
+  const keepTerminal = Math.max(0, MAX_RETAINED_FOLLOW_UPS - active.length);
+  return [...terminal.slice(terminal.length - keepTerminal), ...active];
+}
+
 export function hasNonEmptyRuntimeDir(dataDir: string): boolean {
   const runtimeDir = join(dataDir, SECRETARY_RUNTIME_SUBDIR);
   if (!existsSync(runtimeDir)) {
@@ -1284,6 +1793,7 @@ export class SerializedSecretaryStore {
       projectId: string;
       workspace: string;
       nextAssignmentSeq: number;
+      nextFollowUpSeq?: number;
       focusedSessionId?: string;
       lastCompletedSessionId?: string;
       lastCompletedAt?: string;
@@ -1293,6 +1803,7 @@ export class SerializedSecretaryStore {
       pendingFeedbacks?: PersistedFeedbackItem[];
       questions?: PersistedQuestionRecord[];
       userDeliveries?: PersistedUserDeliveryRecord[];
+      followUps?: PersistedFollowUpRecord[];
     }) => T
   ): Promise<T> {
     if (this.#closed) {
@@ -1308,6 +1819,7 @@ export class SerializedSecretaryStore {
         projectId: string;
         workspace: string;
         nextAssignmentSeq: number;
+        nextFollowUpSeq?: number;
         focusedSessionId?: string;
         lastCompletedSessionId?: string;
         lastCompletedAt?: string;
@@ -1317,6 +1829,7 @@ export class SerializedSecretaryStore {
         pendingFeedbacks?: PersistedFeedbackItem[];
         questions?: PersistedQuestionRecord[];
         userDeliveries?: PersistedUserDeliveryRecord[];
+        followUps?: PersistedFollowUpRecord[];
       };
       const result = mutator(draft);
       const next: SecretaryStoreFile = {

@@ -119,6 +119,25 @@ export function validateFeedbackForCurrentStore(
   feedback: PersistedFeedbackItem,
   store: SecretaryStoreFile
 ): { readonly valid: true } | { readonly valid: false; readonly reason: string } {
+  if (feedback.kind === 'follow_up') {
+    const fu = (store.followUps ?? []).find((f) => f.followUpId === feedback.followUpId);
+    if (!fu) {
+      return { valid: false, reason: 'follow_up_missing' };
+    }
+    if (fu.status === 'cancelled') {
+      return { valid: false, reason: 'follow_up_cancelled' };
+    }
+    if (feedback.followUpVersion !== undefined && fu.version !== feedback.followUpVersion) {
+      return { valid: false, reason: 'stale_follow_up_version' };
+    }
+    if (
+      feedback.triggerOutcome === 'follow_up_completed' &&
+      (fu.status !== 'completed' || fu.stale)
+    ) {
+      return { valid: false, reason: 'follow_up_no_longer_completed' };
+    }
+    return { valid: true };
+  }
   const worker = store.workers[feedback.sourceSessionId];
   if (!worker) {
     return { valid: false, reason: 'worker_missing' };
@@ -193,7 +212,9 @@ export function buildBackgroundWakeupTransientContext(params: {
     const detail =
       item.kind === 'question' && q
         ? `questionId=${q.questionId} status=${q.status} question="${truncatePreview(q.question, 320)}"${q.options && q.options.length > 0 ? ` options=${JSON.stringify(q.options)}` : ''}${q.context ? ` context="${truncatePreview(q.context, 200)}"` : ''}`
-        : `outcome=${item.triggerOutcome} verify=${item.verificationStatus}${failuresText} summary="${truncatePreview(item.summaryPreview, 420)}"`;
+        : item.kind === 'follow_up' && item.followUpId
+          ? `followUpId=${item.followUpId} status=${item.followUpStatus ?? item.triggerOutcome} outcome=${item.triggerOutcome} verify=${item.verificationStatus} summary="${truncatePreview(item.summaryPreview, 420)}"`
+          : `outcome=${item.triggerOutcome} verify=${item.verificationStatus}${failuresText} summary="${truncatePreview(item.summaryPreview, 420)}"`;
     const entryLine = `- feedbackId=${item.feedbackId} kind=${item.kind} [#${item.assignmentSeq}] "${truncatePreview(item.title, 48)}" sessionId=${item.sourceSessionId} reqVer=v${item.requirementVersion} stage=v${item.stageVersion} ${detail}`;
     if (totalChars + entryLine.length + 1 > MAX_BACKGROUND_WAKEUP_CHARS) {
       lines.push('... (additional feedback truncated to budget; call list_works / list_questions)');
@@ -204,7 +225,7 @@ export function buildBackgroundWakeupTransientContext(params: {
   }
 
   lines.push(
-    'Action guidance: Use read_work_result / get_work_status / list_questions as needed. Answer technical worker questions directly via session_answer when known facts suffice; escalate user decisions via ask_user(relatedQuestionId=...); summarize valid results and honest failures/unknowns for the user; call silence_turn ONLY if nothing requires disturbing the user.'
+    'Action guidance: Use read_work_result / get_work_status / list_questions / follow_up_list as needed. Answer technical worker questions directly via session_answer when known facts suffice; escalate user decisions via ask_user(relatedQuestionId=...); summarize valid results and honest failures/blocks/unknowns for the user; call silence_turn ONLY if nothing requires disturbing the user (e.g., an intermediate worker completed while its downstream follow-up is still progressing).'
   );
 
   return {
@@ -220,7 +241,24 @@ export function buildUserDeliveryWithLiveVerification(
   const staleSessionIds = new Set<string>(record.supersededSourceSessionIds ?? []);
   const questionsById = new Map((store.questions ?? []).map((q) => [q.questionId, q]));
 
+  const followUpsById = new Map((store.followUps ?? []).map((f) => [f.followUpId, f]));
+
   for (const ref of record.sourceRefs) {
+    if (ref.followUpId) {
+      const fu = followUpsById.get(ref.followUpId);
+      if (
+        !fu ||
+        fu.status === 'cancelled' ||
+        fu.stale === true ||
+        (ref.followUpVersion !== undefined && fu.version !== ref.followUpVersion)
+      ) {
+        if (ref.sessionId) {
+          staleSessionIds.add(ref.sessionId);
+        } else {
+          staleSessionIds.add(ref.followUpId);
+        }
+      }
+    }
     if (ref.sessionId && ref.sessionId !== store.secretarySessionId) {
       const worker = store.workers[ref.sessionId];
       if (!worker) {
@@ -639,6 +677,25 @@ export async function reconcileFeedbackAndQuestionsOnOpen(params: {
         if (
           getWorkerLifecycleStatus(worker) === 'paused' &&
           triggerOutcome === 'cancelled_pre_exec'
+        ) {
+          continue;
+        }
+        if (
+          triggerOutcome === 'completed' &&
+          (draft.followUps ?? []).some((fu) => {
+            if (
+              fu.status === 'cancelled' ||
+              fu.status === 'completed' ||
+              fu.status === 'blocked' ||
+              fu.stale === true
+            ) {
+              return false;
+            }
+            return (
+              fu.targetSessionId === worker.sessionId ||
+              fu.dependsOn.some((d) => d.kind === 'work' && d.sessionId === worker.sessionId)
+            );
+          })
         ) {
           continue;
         }

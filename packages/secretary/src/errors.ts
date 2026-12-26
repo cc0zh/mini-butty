@@ -30,7 +30,12 @@ export type SecretaryErrorCode =
   | 'QUESTION_CONFLICT'
   | 'DELIVERY_NOT_FOUND'
   | 'SILENCE_FORBIDDEN'
-  | 'BACKGROUND_FORBIDDEN';
+  | 'BACKGROUND_FORBIDDEN'
+  | 'FOLLOW_UP_NOT_FOUND'
+  | 'FOLLOW_UP_CONFLICT'
+  | 'FOLLOW_UP_CANCELLED'
+  | 'FOLLOW_UP_CYCLE'
+  | 'REVIEW_CONFLICT';
 
 export class SecretaryError extends Error {
   readonly code: SecretaryErrorCode;
