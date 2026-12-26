@@ -234,10 +234,8 @@ describe('[Module Unit & Contract] isolated_compute QuickJS-WASM tool', () => {
     });
   });
 
-  it('enforces memory, timeout (with clamped @options), output bounds, and abort recovery cleanly', async () => {
+  it('enforces memory and output bounds with normal product timeout and recovers cleanly', async () => {
     const tool = createIsolatedComputeTool({
-      defaultTimeoutMs: 200,
-      maxTimeoutMs: 300,
       memoryLimitBytes: 4 * 1024 * 1024,
       maxOutputBytes: 512,
       maxLogItems: 3,
@@ -256,27 +254,44 @@ describe('[Module Unit & Contract] isolated_compute QuickJS-WASM tool', () => {
       })
     ).rejects.toThrow('[UNSUPPORTED_OUTPUT]');
 
-    // 2. QuickJS heap memory limit enforcement
+    // 2. QuickJS heap memory limit enforcement (decoupled from 200ms timeout)
     await expect(
       execTool(tool, 'b4', {
         code: 'const arr = []; for (let i = 0; i < 100000; i++) arr.push("mem_" + i); return arr.length;',
       })
     ).rejects.toThrow('[COMPUTE_SCRIPT_ERROR]');
 
-    // 3. Timeout enforcement even when script requests huge timeout_ms via @options
+    // 3. Subsequent valid execution succeeds cleanly after output-bound and OOM failures
+    const recoveredAfterOom = await execTool(tool, 'b4_recover', {
+      code: 'return input.nums.reduce((acc, n) => acc + n, 0);',
+      input: { nums: [10, 20, 12] },
+    });
+    expect(parseTextPayload(recoveredAfterOom)).toEqual({ ok: true, value: 42 });
+  });
+
+  it('enforces timeout (with clamped @options) and abort recovery cleanly', async () => {
+    const tool = createIsolatedComputeTool({
+      defaultTimeoutMs: 200,
+      maxTimeoutMs: 300,
+      memoryLimitBytes: 4 * 1024 * 1024,
+      maxOutputBytes: 512,
+      maxLogItems: 3,
+    });
+
+    // 1. Timeout enforcement even when script requests huge timeout_ms via @options
     await expect(
       execTool(tool, 'b5', {
         code: '// @options: {"timeout_ms": 999999}\nwhile (true) {}',
       })
     ).rejects.toThrow('[COMPUTE_TIMEOUT]');
 
-    // 4. AbortSignal cancellation
+    // 2. AbortSignal cancellation
     const ac = new AbortController();
     const pendingAbort = execTool(tool, 'b6', { code: 'while (true) {}' }, ac.signal);
     setTimeout(() => ac.abort(), 30);
     await expect(pendingAbort).rejects.toThrow('[EXECUTION_ABORTED]');
 
-    // 5. Subsequent valid execution succeeds cleanly after OOM, timeout, and abort
+    // 3. Subsequent valid execution succeeds cleanly after timeout and abort
     const recovered = await execTool(tool, 'b7', {
       code: 'return input.nums.reduce((acc, n) => acc + n, 0);',
       input: { nums: [10, 20, 12] },
