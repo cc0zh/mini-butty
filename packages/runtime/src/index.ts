@@ -6,35 +6,6 @@ export {
 export { RuntimeError, type RuntimeErrorCode } from './errors.js';
 export { GOAL_DECLARATION_TOOL_NAMES } from './goalTools.js';
 export { createSessionRuntime } from './runtime.js';
-export {
-  type CreateSecretaryCoordinatorOptions,
-  createSecretaryCoordinator,
-  DEFAULT_MAX_ACTIVE_SECRETARY_WORKS,
-  DEFAULT_MAX_RETAINED_SECRETARY_WORKS,
-  DEFAULT_SECRETARY_RESULT_MAX_CHARS,
-  MAX_ACTIVE_SECRETARY_WORKS_LIMIT,
-  MAX_RETAINED_SECRETARY_WORKS_LIMIT,
-  MAX_SECRETARY_RESULT_MAX_CHARS,
-  MAX_SECRETARY_TASK_CHARS,
-  MAX_SECRETARY_TITLE_CHARS,
-  MAX_SECRETARY_TOOL_FAILURES,
-  SECRETARY_TOOL_NAMES,
-  type SecretaryCoordinator,
-  type SecretaryDelegateWorkInput,
-  type SecretaryOwnerIdentity,
-  type SecretaryReadWorkOptions,
-  type SecretaryReadWorkResult,
-  type SecretaryStopWorkResult,
-  type SecretaryToolName,
-  type SecretaryWorkerProfile,
-  type SecretaryWorkerProfileContext,
-  type SecretaryWorkNotification,
-  type SecretaryWorkSnapshot,
-  type SecretaryWorkStatus,
-  type SecretaryWorkToolFailure,
-  type SecretaryWorkToolSummary,
-  type SecretaryWorkVerificationStatus,
-} from './secretary.js';
 export type {
   AgentMessage,
   ApprovalDecisionChoice,
