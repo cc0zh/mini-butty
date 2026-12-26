@@ -294,3 +294,41 @@ if (sendRes.executed && sendRes.executionId) {
     - `listExecutionTraces({ projectId, sessionId, runId?, deliveryId?, limit? })` 明确仅作**最近 64 条窗口内的候选筛选**，而非全历史唯一定位；
     - **零条正文 vs 歧义（`ambiguous`）**：该次执行已结算且证明无可见助手回复（`entryAssociation: 'none'`）时 `readExecutionMessages` 正常返回 `{ status: 'resolved', items: [], unavailableEntries: [] }`；仅当多条记录意外共享同一 `executionId` 时才返回 `status: 'ambiguous'`（`getExecutionTrace` 同理）；被 `discard-unsettled-turn` / `context_edit(null)` 舍弃、落入旁支、无边界证据（`boundary_unprovable`）或未结算超时（`execution_unsettled`）均明确报告，绝不虚报。
   - 兼容无 `traces.json` 的旧版 `dataDir`；`traces.json` 写失败或历史文件损坏绝不阻止运行时启动、绝不中断会话或错标 `interrupted`、绝不重放工具或影响 Goal 结算（损坏文件保留原样并在 Trace 查询时显式返回 `trace_store_corrupt`）。不包含全量事件持久化、回放引擎、监控面板、Eval 框架或数据库。
+
+19. **M4.1 进程内秘书最小协作（`src/secretary.ts`）**
+
+- **最小公开入口与复用边界**：
+  - `createSecretaryCoordinator({ runtime, workerProfiles, maxActiveWorks?, maxRetainedWorks?, onWorkSettled? })` 仅在进程内组合公开 `SessionRuntime` / `RuntimeSession` API（`createSession`、`deliver`、`withdrawDelivery`、`abort`、`unloadSession`、`subscribe`、`getSession`、`readExecutionMessages`、`readSessionMessage`），不修改 `sessionInstance.ts`、不建独立服务、不持久化任务表、不重复自建队列或状态机。
+  - `coordinator.createSecretaryTools(owner)` 为绑定了唯一可信 `owner`（`projectId`、`sessionId`、`workspace`）的秘书主会话生成 4 个受控工具：`secretary_delegate_work`、`secretary_get_work_status`、`secretary_stop_work`、`secretary_read_work_result`。
+- **最小用法示例**：
+
+```ts
+const readScope = createReadResourceScope({ directories: [docsDir] });
+const coordinator = createSecretaryCoordinator({
+  runtime,
+  workerProfiles: {
+    budget_extractor: {
+      description: 'Read authorized budget file and summarize totals',
+      createWorkerOptions: () => ({
+        magpie,
+        tools: [createReadTextFileTool({ scope: readScope })],
+        policy: { allowedTools: [READ_TEXT_FILE_TOOL_NAME] },
+      }),
+    },
+  },
+});
+
+const owner = { projectId: 'proj-1', sessionId: 'secretary-main', workspace };
+const secretary = await runtime.createSession({
+  sessionId: owner.sessionId,
+  project: { projectId: owner.projectId, workspace: owner.workspace },
+  magpie,
+  tools: coordinator.createSecretaryTools(owner),
+  policy: { allowedTools: [...SECRETARY_TOOL_NAMES] },
+});
+```
+
+- **权限、归属与无句柄读取契约**：
+  - **可信范围与零隐式特权**：Worker 能力与资源范围严格由宿主 `workerProfiles` 决定，模型仅能选择白名单 profile 与任务正文，不可选任意会话、跨项目/跨 workspace 访问或覆盖权限。秘书默认无直接文件读写或 Shell 能力，秘书与 Worker 均无审批权；若 Worker 触发 M3 审批策略，任务进入 `waiting_approval`（不绕过、不自动批准、不虚报完成），主会话与并发 Worker 不阻塞且仍可通过 `secretary_stop_work` 停止；M3 撤权边界保持不变。常规只读任务在无 `approval` 门控下零审批打扰运行。
+  - **状态区分与无句柄读取**：通过 `deliveryId` 与 `executionId` 区分排队（`queued`）与实际执行（`running`），不依赖可重复的 `runId`；工作完成、停止或失败后立即卸载 Worker 会话并丢弃句柄，结果读取通过 `readExecutionMessages` + `readSessionMessage`（支持 `offsetUnit: 'codePoint'` 码点分页与已核实 `entryId`）执行，禁止使用销毁后 `getMessages()`。`secretary_stop_work` 严格区分已停止与已完成（含停止与结算竞争时的 `settled_before_stop`），互不误伤；查询/控制与最小完成通知（`peekNotifications` / `consumeNotifications` / `buildTransientContext` / `subscribe` / `onWorkSettled`）不额外开启模型会话、不轮询触发推理；`owner` 卸载或 `coordinator.close()` 清理全部活动工作与订阅。
+- **范围与验证边界**：M4.1 离线验收基于真实 Pi SDK + 本机 HTTP/SSE 模拟网关，可证明秘书工具调度、并发非阻塞、屏障停止、乱序防串错、零审批正路、M3 审批/撤权边界与清理契约；**不替代真实模型在线意图识别评测**。本阶段不包含集中审批、请示管理、任务持久化、Workflow、Scheduler、递归 Subagent、Skills、Memory 或 UI。
