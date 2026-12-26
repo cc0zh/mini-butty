@@ -1409,7 +1409,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
     readonly cleanupSignal: () => void;
     readonly isItemCancelled?: () => boolean;
     readonly callerSignalAborted?: () => boolean;
-    readonly prepareBeforeHost?: () => TPrepared;
+    readonly prepareBeforeHost?: () => TPrepared | Promise<TPrepared>;
     readonly runOnHost: (prepared: TPrepared) => Promise<TResult>;
     readonly settleGoalAfterIndex?: (result: TResult) => Promise<RuntimeGoalSettlement | undefined>;
     readonly finalizeNonCommittedGoal?: (
@@ -1727,6 +1727,102 @@ export class RuntimeSessionImpl implements RuntimeSession {
       return cancelledResult;
     };
 
+    const settlePreHostFailed = async (prepareError: unknown): Promise<TResult> => {
+      if (this.#phase() === 'unloaded' || this.#eventsClosed) {
+        throw prepareError;
+      }
+      const failErrorCode = sanitizeRuntimeErrorCode(prepareError);
+      const failReasonCode = failErrorCode ?? 'TRANSIENT_CONTEXT_FAILED';
+      this.#emit(
+        buildRunFinishedPayload({
+          ...baseRun,
+          outcome: 'failed',
+          hostSettled: true,
+          durationMs: 0,
+          ...compactFallbackFlag,
+          ...(failErrorCode !== undefined ? { errorCode: failErrorCode } : {}),
+        })
+      );
+      const transcriptCreated = this.#record.transcriptCreated || existsSync(resolvedFile);
+      try {
+        await this.#mutateRecord((current) => buildIdleSessionRecord(current, transcriptCreated));
+        const phaseNow = this.#phase();
+        if (phaseNow === 'running' || phaseNow === 'aborting') {
+          this.#state = { phase: 'idle' };
+          this.syncIdleGoalToolVisibility();
+        }
+      } catch (revertError) {
+        const info = this.#enterInterruptedInMemory(
+          active.executionId,
+          active.runId,
+          'unknown_state',
+          active.baseline
+        );
+        this.#record = buildInterruptedSessionRecord(this.#record, transcriptCreated, info);
+        const errorCode = sanitizeRuntimeErrorCode(revertError) ?? 'WRITE_FAILED';
+        const autoContinuation =
+          params.buildPreHostStoppedAutoContinuation?.('pre_exec_write_failed');
+        const traceInfo = await persistRunTrace({
+          executed: false,
+          outcome: 'failed',
+          settled: false,
+          interrupted: true,
+          stage: 'run_started',
+          reasonCode: errorCode,
+          durationMs: 0,
+          ...compactFallbackFlag,
+          errorCode,
+          ...(autoContinuation !== undefined ? { autoContinuation } : {}),
+        });
+        onDeliverySettled?.({ kind: 'rejected', error: revertError });
+        this.#emitRunSettled(active, {
+          outcome: 'failed',
+          settled: false,
+          sessionStatus: 'interrupted',
+          interrupted: true,
+          stage: 'run_started',
+          reasonCode: errorCode,
+          durationMs: 0,
+          assistantEntryIds: traceInfo.assistantEntryIds,
+          entryAssociation: traceInfo.entryAssociation,
+          ...(traceInfo.traceRecorded === false ? { traceRecorded: false } : {}),
+          ...compactFallbackFlag,
+          errorCode,
+          ...(autoContinuation !== undefined ? { autoContinuation } : {}),
+        });
+        this.#emitSessionInterrupted('unknown_state', active.executionId, active.runId, deliveryId);
+        throw revertError;
+      }
+
+      const traceInfo = await persistRunTrace({
+        executed: false,
+        outcome: 'failed',
+        settled: true,
+        interrupted: false,
+        stage: 'run_started',
+        reasonCode: failReasonCode,
+        durationMs: 0,
+        ...compactFallbackFlag,
+        ...(failErrorCode !== undefined ? { errorCode: failErrorCode } : {}),
+      });
+      onDeliverySettled?.({ kind: 'rejected', error: prepareError });
+      this.#emitRunSettled(active, {
+        outcome: 'failed',
+        settled: true,
+        sessionStatus: 'idle',
+        interrupted: false,
+        stage: 'run_started',
+        reasonCode: failReasonCode,
+        durationMs: 0,
+        assistantEntryIds: traceInfo.assistantEntryIds,
+        entryAssociation: traceInfo.entryAssociation,
+        ...(traceInfo.traceRecorded === false ? { traceRecorded: false } : {}),
+        ...compactFallbackFlag,
+        ...(failErrorCode !== undefined ? { errorCode: failErrorCode } : {}),
+      });
+      throw prepareError;
+    };
+
     try {
       // 1. Capture pre-run persisted branch baseline and record in_flight before any Host execution.
       try {
@@ -1815,8 +1911,59 @@ export class RuntimeSessionImpl implements RuntimeSession {
         return await settlePreHostCancelled(postStartCancel);
       }
 
-      // 4. Bind Goal snapshot (if provided) and execute on Host.
-      const prepared = params.prepareBeforeHost?.() as TPrepared;
+      // 4. Bind Goal snapshot / dynamic host transient context (if provided) and execute on Host.
+      // Race async preparation against active.abortController.signal so abort/stopExecution/unload
+      // never blocks on an uncooperative resolveTransientContext callback.
+      let prepared: TPrepared;
+      try {
+        const preparedMaybe = params.prepareBeforeHost?.();
+        if (isPromiseLike(preparedMaybe)) {
+          preparedMaybe.then(undefined, () => undefined);
+          let cleanupPrepareAbort: (() => void) | undefined;
+          try {
+            const abortRace = new Promise<never>((_resolve, reject) => {
+              if (active.abortController.signal.aborted) {
+                reject(new Error('PREPARATION_ABORTED'));
+                return;
+              }
+              const onAbort = (): void => {
+                reject(new Error('PREPARATION_ABORTED'));
+              };
+              active.abortController.signal.addEventListener('abort', onAbort, { once: true });
+              cleanupPrepareAbort = () => {
+                active.abortController.signal.removeEventListener('abort', onAbort);
+              };
+            });
+            prepared = (await Promise.race([preparedMaybe, abortRace])) as TPrepared;
+          } finally {
+            cleanupPrepareAbort?.();
+          }
+        } else {
+          prepared = preparedMaybe as TPrepared;
+        }
+      } catch (prepareError) {
+        const prepareCancel = this.#getPreHostCancellationReason({
+          active,
+          ...(params.isItemCancelled ? { isItemCancelled: params.isItemCancelled } : {}),
+          ...(params.callerSignalAborted
+            ? { callerSignalAborted: params.callerSignalAborted }
+            : {}),
+        });
+        if (prepareCancel !== undefined) {
+          return await settlePreHostCancelled(prepareCancel);
+        }
+        return await settlePreHostFailed(prepareError);
+      }
+
+      const postPrepareCancel = this.#getPreHostCancellationReason({
+        active,
+        ...(params.isItemCancelled ? { isItemCancelled: params.isItemCancelled } : {}),
+        ...(params.callerSignalAborted ? { callerSignalAborted: params.callerSignalAborted } : {}),
+      });
+      if (postPrepareCancel !== undefined) {
+        return await settlePreHostCancelled(postPrepareCancel);
+      }
+
       active.executionStage = 'in_host';
       let result: TResult | undefined;
       let hostError: unknown;
@@ -2220,7 +2367,7 @@ export class RuntimeSessionImpl implements RuntimeSession {
         cleanupSignal,
         isItemCancelled: () => item.cancelled,
         callerSignalAborted: () => item.signal?.aborted === true,
-        prepareBeforeHost: () => {
+        prepareBeforeHost: async () => {
           const boundGoal = this.#getActiveGoal();
           active.boundGoal = boundGoal;
           active.goalInvalidated = false;
@@ -2236,30 +2383,48 @@ export class RuntimeSessionImpl implements RuntimeSession {
             boundGoal !== undefined && boundGoal.status === 'active'
           );
 
-          if (boundGoal === undefined) {
-            return item.transientContext;
+          const resolvedDynamic = this.#hostOptions.resolveTransientContext
+            ? snapshotTransientContext(
+                await this.#hostOptions.resolveTransientContext({
+                  sessionId: this.sessionId,
+                  projectId: this.projectId,
+                  workspace: this.workspace,
+                  runId: active.runId,
+                  ...(active.executionId !== undefined ? { executionId: active.executionId } : {}),
+                  deliveryId: item.deliveryId,
+                  origin: active.origin ?? 'user',
+                  signal: active.abortController.signal,
+                })
+              )
+            : undefined;
+
+          const contextItems: TransientContextItem[] = [];
+          if (boundGoal !== undefined) {
+            contextItems.push(buildGoalTransientContextItem(boundGoal));
+            const usableDeclarationTools = GOAL_DECLARATION_TOOL_NAMES.filter(
+              (name) =>
+                this.#enabledDeclarationTools.has(name) && this.#instanceGrantedTools.has(name)
+            );
+            if (usableDeclarationTools.length > 0) {
+              contextItems.push({
+                label: 'goal-declaration-rules',
+                content: buildGoalDeclarationRulesContent(usableDeclarationTools),
+              });
+            }
+            if (active.noProgressCorrection === true) {
+              contextItems.push({
+                label: NO_PROGRESS_CORRECTION_LABEL,
+                content: NO_PROGRESS_CORRECTION_CONTENT,
+              });
+            }
           }
-          const contextItems: TransientContextItem[] = [buildGoalTransientContextItem(boundGoal)];
-          const usableDeclarationTools = GOAL_DECLARATION_TOOL_NAMES.filter(
-            (name) =>
-              this.#enabledDeclarationTools.has(name) && this.#instanceGrantedTools.has(name)
-          );
-          if (usableDeclarationTools.length > 0) {
-            contextItems.push({
-              label: 'goal-declaration-rules',
-              content: buildGoalDeclarationRulesContent(usableDeclarationTools),
-            });
-          }
-          if (active.noProgressCorrection === true) {
-            contextItems.push({
-              label: NO_PROGRESS_CORRECTION_LABEL,
-              content: NO_PROGRESS_CORRECTION_CONTENT,
-            });
+          if (resolvedDynamic !== undefined) {
+            contextItems.push(...resolvedDynamic);
           }
           if (item.transientContext !== undefined) {
             contextItems.push(...item.transientContext);
           }
-          return contextItems;
+          return contextItems.length > 0 ? contextItems : undefined;
         },
         runOnHost: (transientContext) => {
           const runOptions = {

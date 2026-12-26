@@ -23,6 +23,7 @@ import type {
   PersistedTurnBaseline,
   RunInputCacheStats,
   ToolExecutionStage,
+  TransientContextInput,
   UnpairedToolCallInfo,
 } from '@mini-butty/engine';
 import type { RuntimeErrorCode } from './errors.js';
@@ -491,6 +492,17 @@ export interface RevokeApprovalRuleOptions extends RuntimeSessionLookup {
   readonly ruleId: string;
 }
 
+export interface RuntimeTransientContextResolveContext {
+  readonly sessionId: string;
+  readonly projectId: string;
+  readonly workspace: string;
+  readonly runId: string;
+  readonly executionId?: string;
+  readonly deliveryId: string;
+  readonly origin: RuntimeRunOrigin;
+  readonly signal: AbortSignal;
+}
+
 export interface RuntimeHostSessionOptions {
   readonly project: RuntimeProjectContext;
   readonly magpie: MagpieConfig;
@@ -531,6 +543,15 @@ export interface RuntimeHostSessionOptions {
   readonly compaction?: EngineCompactionConfig;
   readonly queue?: SessionQueueConfig;
   readonly disposeGracePeriodMs?: number;
+  /**
+   * Optional trusted host callback invoked right before an accepted prompt run enters Host
+   * execution (after prior queued runs settle and `in_flight` state is persisted).
+   * Returned items are appended only to this run's transient in-memory request view without
+   * entering `DeliveryLedger` payload digests or persisted session history.
+   */
+  readonly resolveTransientContext?: (
+    context: RuntimeTransientContextResolveContext
+  ) => TransientContextInput | undefined | Promise<TransientContextInput | undefined>;
 }
 
 export interface CreateRuntimeSessionOptions extends RuntimeHostSessionOptions {

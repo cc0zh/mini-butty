@@ -329,6 +329,15 @@ export async function createSessionRuntime(
         createOptions.sessionId !== undefined
           ? validateIdentifier('sessionId', createOptions.sessionId)
           : randomUUID();
+      if (
+        createOptions.resolveTransientContext !== undefined &&
+        typeof createOptions.resolveTransientContext !== 'function'
+      ) {
+        throw new RuntimeError(
+          'INVALID_CONFIG',
+          'resolveTransientContext must be a function when provided.'
+        );
+      }
       const queueConfig = resolveQueueConfig(createOptions.queue, defaultQueue);
       const userGoalTools = normalizeGoalTools(createOptions.goalTools);
       const enabledDeclarationTools = normalizeGoalDeclarationTools(
@@ -494,6 +503,15 @@ export async function createSessionRuntime(
       const projectId = validateIdentifier('projectId', openOptions.project?.projectId);
       const workspace = validateWorkspace(openOptions.project?.workspace);
       const sessionId = validateIdentifier('sessionId', openOptions.sessionId);
+      if (
+        openOptions.resolveTransientContext !== undefined &&
+        typeof openOptions.resolveTransientContext !== 'function'
+      ) {
+        throw new RuntimeError(
+          'INVALID_CONFIG',
+          'resolveTransientContext must be a function when provided.'
+        );
+      }
       const queueConfig = resolveQueueConfig(openOptions.queue, defaultQueue);
       const userGoalTools = normalizeGoalTools(openOptions.goalTools);
       const enabledDeclarationTools = normalizeGoalDeclarationTools(

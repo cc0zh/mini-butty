@@ -106,6 +106,7 @@ export type {
   RuntimeSubscribeOptions,
   RuntimeToolsInput,
   RuntimeTracesFile,
+  RuntimeTransientContextResolveContext,
   RuntimeUnsubscribe,
   RuntimeWithdrawOutcome,
   RuntimeWithdrawResult,
