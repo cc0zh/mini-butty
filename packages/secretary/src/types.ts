@@ -64,6 +64,8 @@ export interface SecretaryToolFailureSummary {
 export interface PersistedWorkerStageRecord {
   readonly stageVersion: number;
   readonly deliveryId: string;
+  readonly latestDeliveryId?: string;
+  readonly originExecutionId?: string;
   readonly executionId?: string;
   readonly runId?: string;
   readonly originalUserRequest: string;

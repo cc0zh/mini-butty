@@ -71,6 +71,8 @@ const MAX_TOOL_FAILURES_PER_STAGE = 32;
 interface PendingDeliveryBuffer {
   readonly sessionId: string;
   readonly deliveryId: string;
+  latestDeliveryId?: string;
+  originExecutionId?: string;
   executionId?: string;
   runId?: string;
   settlement: SecretaryStageSettlementStatus;
@@ -199,6 +201,7 @@ function buildStageFromBuffer(params: {
     buffer,
   } = params;
 
+  const originExecutionId = buffer?.originExecutionId ?? buffer?.executionId ?? initialExecutionId;
   const executionId = buffer?.executionId ?? initialExecutionId;
   const runId = buffer?.runId ?? initialRunId;
   const settlement = buffer?.settlement ?? 'pending';
@@ -206,6 +209,10 @@ function buildStageFromBuffer(params: {
   return {
     stageVersion,
     deliveryId,
+    ...(buffer?.latestDeliveryId !== undefined
+      ? { latestDeliveryId: buffer.latestDeliveryId }
+      : {}),
+    ...(originExecutionId !== undefined ? { originExecutionId } : {}),
     ...(executionId !== undefined ? { executionId } : {}),
     ...(runId !== undefined ? { runId } : {}),
     originalUserRequest,
@@ -239,34 +246,67 @@ function mergeStageWithBuffer(
   existing: PersistedWorkerStageRecord,
   buffer: PendingDeliveryBuffer
 ): PersistedWorkerStageRecord {
-  const keepTerminal = existing.settlement !== 'pending' && buffer.settlement === 'pending';
+  const isContinuationAdvance =
+    buffer.latestDeliveryId !== undefined && buffer.latestDeliveryId !== existing.latestDeliveryId;
+  const keepTerminal =
+    !isContinuationAdvance && existing.settlement !== 'pending' && buffer.settlement === 'pending';
   const nextSettlement = keepTerminal
     ? existing.settlement
-    : buffer.settlement !== 'pending'
+    : isContinuationAdvance
       ? buffer.settlement
-      : existing.settlement;
+      : buffer.settlement !== 'pending'
+        ? buffer.settlement
+        : existing.settlement;
 
-  const executionId = existing.executionId ?? buffer.executionId;
-  const runId = existing.runId ?? buffer.runId;
-  const executed = existing.executed ?? buffer.executed;
-  const outcome = existing.outcome ?? buffer.outcome;
-  const stopReason = existing.stopReason ?? buffer.stopReason;
-  const errorCode = existing.errorCode ?? buffer.errorCode;
-  const reasonCode = existing.reasonCode ?? buffer.reasonCode;
-  const assistantEntryIds =
-    existing.assistantEntryIds.length > 0 ? existing.assistantEntryIds : buffer.assistantEntryIds;
-  const entryAssociation = existing.entryAssociation ?? buffer.entryAssociation;
-  const resultId = existing.resultId ?? buffer.resultId;
-  const goalId = existing.goalId ?? buffer.goalId;
-  const goalRevision = existing.goalRevision ?? buffer.goalRevision;
-  const goalSettlementStatus = existing.goalSettlementStatus ?? buffer.goalSettlementStatus;
-  const goalSettlementReason = existing.goalSettlementReason ?? buffer.goalSettlementReason;
-  const settledAt = existing.settledAt ?? buffer.settledAt;
+  const originExecutionId =
+    existing.originExecutionId ?? buffer.originExecutionId ?? existing.executionId;
+  const latestDeliveryId = isContinuationAdvance
+    ? buffer.latestDeliveryId
+    : (existing.latestDeliveryId ?? buffer.latestDeliveryId);
+  const executionId = isContinuationAdvance
+    ? buffer.executionId
+    : (existing.executionId ?? buffer.executionId);
+  const runId = isContinuationAdvance ? buffer.runId : (existing.runId ?? buffer.runId);
+  const executed = isContinuationAdvance ? buffer.executed : (existing.executed ?? buffer.executed);
+  const outcome = isContinuationAdvance ? buffer.outcome : (existing.outcome ?? buffer.outcome);
+  const stopReason = isContinuationAdvance
+    ? buffer.stopReason
+    : (existing.stopReason ?? buffer.stopReason);
+  const errorCode = isContinuationAdvance
+    ? buffer.errorCode
+    : (existing.errorCode ?? buffer.errorCode);
+  const reasonCode = isContinuationAdvance
+    ? buffer.reasonCode
+    : (existing.reasonCode ?? buffer.reasonCode);
+  const assistantEntryIds = isContinuationAdvance
+    ? buffer.assistantEntryIds
+    : existing.assistantEntryIds.length > 0
+      ? existing.assistantEntryIds
+      : buffer.assistantEntryIds;
+  const entryAssociation = isContinuationAdvance
+    ? buffer.entryAssociation
+    : (existing.entryAssociation ?? buffer.entryAssociation);
+  const resultId = isContinuationAdvance ? buffer.resultId : (existing.resultId ?? buffer.resultId);
+  const goalId = isContinuationAdvance ? buffer.goalId : (existing.goalId ?? buffer.goalId);
+  const goalRevision = isContinuationAdvance
+    ? buffer.goalRevision
+    : (existing.goalRevision ?? buffer.goalRevision);
+  const goalSettlementStatus = isContinuationAdvance
+    ? buffer.goalSettlementStatus
+    : (existing.goalSettlementStatus ?? buffer.goalSettlementStatus);
+  const goalSettlementReason = isContinuationAdvance
+    ? buffer.goalSettlementReason
+    : (existing.goalSettlementReason ?? buffer.goalSettlementReason);
+  const settledAt = isContinuationAdvance
+    ? buffer.settledAt
+    : (existing.settledAt ?? buffer.settledAt);
   const toolFailures = mergeToolFailures(existing.toolFailures, buffer.toolFailures);
 
   return {
     stageVersion: existing.stageVersion,
     deliveryId: existing.deliveryId,
+    ...(latestDeliveryId !== undefined ? { latestDeliveryId } : {}),
+    ...(originExecutionId !== undefined ? { originExecutionId } : {}),
     ...(executionId !== undefined ? { executionId } : {}),
     ...(runId !== undefined ? { runId } : {}),
     originalUserRequest: existing.originalUserRequest,
@@ -364,6 +404,15 @@ class SecretaryAppImpl implements SecretaryApp {
 
   readonly #pendingDeliveries = new Map<string, PendingDeliveryBuffer>();
   readonly #executionToDelivery = new Map<string, string>();
+  readonly #pendingAutoContinuation = new Map<
+    string,
+    {
+      readonly stageDeliveryId: string;
+      readonly goalId: string;
+      readonly goalRevision: number;
+    }
+  >();
+  readonly #continuationToStageDelivery = new Map<string, string>();
   readonly #pendingResultPromises = new Set<Promise<void>>();
   readonly #unreconciledStageErrors = new Map<
     string,
@@ -533,13 +582,62 @@ class SecretaryAppImpl implements SecretaryApp {
     }
 
     if (event.type === 'run_started' && event.kind === 'prompt' && event.deliveryId) {
+      if (event.origin === 'internal_continuation') {
+        const armed = this.#pendingAutoContinuation.get(event.sessionId);
+        const worker = this.#store.getSnapshot().workers[event.sessionId];
+        const currentStage = worker ? getCurrentStage(worker) : undefined;
+        const expectedGoalId =
+          currentStage?.goalId ?? (worker?.goalMode === 'goal' ? worker.goalId : undefined);
+        if (
+          armed &&
+          expectedGoalId !== undefined &&
+          armed.goalId === expectedGoalId &&
+          currentStage?.deliveryId === armed.stageDeliveryId
+        ) {
+          this.#continuationToStageDelivery.set(event.deliveryId, armed.stageDeliveryId);
+          const buffer = this.#getOrCreatePendingBuffer(event.sessionId, armed.stageDeliveryId);
+          if (buffer.originExecutionId === undefined && buffer.executionId !== undefined) {
+            buffer.originExecutionId = buffer.executionId;
+          }
+          buffer.latestDeliveryId = event.deliveryId;
+          if (event.executionId !== undefined) {
+            buffer.executionId = event.executionId;
+            this.#executionToDelivery.set(event.executionId, armed.stageDeliveryId);
+          }
+          buffer.runId = event.runId;
+          buffer.settlement = 'pending';
+          delete buffer.executed;
+          delete buffer.outcome;
+          delete buffer.stopReason;
+          delete buffer.errorCode;
+          delete buffer.reasonCode;
+          buffer.assistantEntryIds = [];
+          delete buffer.entryAssociation;
+          delete buffer.resultId;
+          delete buffer.goalSettlementStatus;
+          delete buffer.goalSettlementReason;
+          delete buffer.settledAt;
+          this.#scheduleBufferSyncToStore(event.sessionId, armed.stageDeliveryId);
+        }
+        return;
+      }
+
+      this.#pendingAutoContinuation.delete(event.sessionId);
       const buffer = this.#getOrCreatePendingBuffer(event.sessionId, event.deliveryId);
+      if (buffer.originExecutionId === undefined && event.executionId !== undefined) {
+        buffer.originExecutionId = event.executionId;
+      }
       if (event.executionId !== undefined) {
         buffer.executionId = event.executionId;
         this.#executionToDelivery.set(event.executionId, event.deliveryId);
       }
       buffer.runId = event.runId;
       this.#scheduleBufferSyncToStore(event.sessionId, event.deliveryId);
+      return;
+    }
+
+    if (event.type === 'goal_auto_continuation_stopped') {
+      this.#pendingAutoContinuation.delete(event.sessionId);
       return;
     }
 
@@ -590,10 +688,25 @@ class SecretaryAppImpl implements SecretaryApp {
     }
 
     if (event.type === 'run_settled' && event.kind === 'prompt' && event.deliveryId) {
-      const buffer = this.#getOrCreatePendingBuffer(event.sessionId, event.deliveryId);
+      const stageDeliveryId =
+        this.#continuationToStageDelivery.get(event.deliveryId) ?? event.deliveryId;
+      if (
+        event.origin === 'internal_continuation' &&
+        !this.#continuationToStageDelivery.has(event.deliveryId)
+      ) {
+        return;
+      }
+      const buffer = this.#getOrCreatePendingBuffer(event.sessionId, stageDeliveryId);
+      const candidateOrigin = buffer.executionId ?? event.executionId;
+      if (buffer.originExecutionId === undefined && candidateOrigin !== undefined) {
+        buffer.originExecutionId = candidateOrigin;
+      }
+      if (stageDeliveryId !== event.deliveryId) {
+        buffer.latestDeliveryId = event.deliveryId;
+      }
       if (event.executionId !== undefined) {
         buffer.executionId = event.executionId;
-        this.#executionToDelivery.set(event.executionId, event.deliveryId);
+        this.#executionToDelivery.set(event.executionId, stageDeliveryId);
       }
       buffer.runId = event.runId;
       if (event.executed !== undefined) {
@@ -602,12 +715,18 @@ class SecretaryAppImpl implements SecretaryApp {
       buffer.outcome = event.outcome;
       if (event.stopReason !== undefined) {
         buffer.stopReason = event.stopReason;
+      } else {
+        delete buffer.stopReason;
       }
       if (event.errorCode !== undefined) {
         buffer.errorCode = event.errorCode;
+      } else {
+        delete buffer.errorCode;
       }
       if (event.reasonCode !== undefined) {
         buffer.reasonCode = event.reasonCode;
+      } else {
+        delete buffer.reasonCode;
       }
       if (event.assistantEntryIds !== undefined) {
         buffer.assistantEntryIds = [...event.assistantEntryIds];
@@ -625,10 +744,18 @@ class SecretaryAppImpl implements SecretaryApp {
         }
         if (event.goalSettlement.resultId !== undefined) {
           buffer.resultId = event.goalSettlement.resultId;
+        } else {
+          delete buffer.resultId;
         }
         if (event.goalSettlement.reason !== undefined) {
           buffer.goalSettlementReason = event.goalSettlement.reason;
+        } else {
+          delete buffer.goalSettlementReason;
         }
+      } else {
+        delete buffer.resultId;
+        delete buffer.goalSettlementStatus;
+        delete buffer.goalSettlementReason;
       }
       if (event.interrupted) {
         buffer.settlement = 'interrupted';
@@ -640,7 +767,22 @@ class SecretaryAppImpl implements SecretaryApp {
         buffer.settlement = 'settled';
       }
       buffer.settledAt = event.timestamp;
-      this.#scheduleBufferSyncToStore(event.sessionId, event.deliveryId);
+
+      if (
+        event.autoContinuation?.status === 'scheduled' &&
+        event.autoContinuation.goalId !== undefined &&
+        event.autoContinuation.goalRevision !== undefined
+      ) {
+        this.#pendingAutoContinuation.set(event.sessionId, {
+          stageDeliveryId,
+          goalId: event.autoContinuation.goalId,
+          goalRevision: event.autoContinuation.goalRevision,
+        });
+      } else {
+        this.#pendingAutoContinuation.delete(event.sessionId);
+      }
+
+      this.#scheduleBufferSyncToStore(event.sessionId, stageDeliveryId);
       return;
     }
 
@@ -663,16 +805,45 @@ class SecretaryAppImpl implements SecretaryApp {
 
   #trackDeliveryReceipt(sessionId: string, receipt: RuntimeDeliveryReceipt): void {
     const buffer = this.#getOrCreatePendingBuffer(sessionId, receipt.deliveryId);
-    buffer.runId = receipt.runId;
-    if (receipt.executionId !== undefined) {
-      buffer.executionId = receipt.executionId;
-      this.#executionToDelivery.set(receipt.executionId, receipt.deliveryId);
+    if (buffer.latestDeliveryId === undefined) {
+      buffer.runId = receipt.runId;
+      if (receipt.executionId !== undefined) {
+        if (buffer.originExecutionId === undefined) {
+          buffer.originExecutionId = receipt.executionId;
+        }
+        buffer.executionId = receipt.executionId;
+        this.#executionToDelivery.set(receipt.executionId, receipt.deliveryId);
+      }
     }
 
     const tracked = receipt.result
       .then((res) => {
         const currentBuf = this.#getOrCreatePendingBuffer(sessionId, receipt.deliveryId);
+        if (res.executed) {
+          const failedTools: SecretaryToolFailureSummary[] = res.toolCalls
+            .filter((tc) => tc.isError)
+            .map((tc) => ({
+              toolName: tc.toolName,
+              stage: tc.executionStage ?? 'execution',
+              ...(tc.reasonCode !== undefined ? { reasonCode: tc.reasonCode } : {}),
+            }));
+          if (failedTools.length > 0) {
+            currentBuf.toolFailures = mergeToolFailures(currentBuf.toolFailures, failedTools);
+          }
+        }
+        // If auto-continuation (E2+) has already taken over this stage, never let E1's
+        // receipt.result overwrite E2's executionId, assistantEntryIds, or goalResult.
+        if (
+          currentBuf.latestDeliveryId !== undefined &&
+          currentBuf.latestDeliveryId !== receipt.deliveryId
+        ) {
+          this.#scheduleBufferSyncToStore(sessionId, receipt.deliveryId);
+          return;
+        }
         if (res.executionId !== undefined) {
+          if (currentBuf.originExecutionId === undefined) {
+            currentBuf.originExecutionId = res.executionId;
+          }
           currentBuf.executionId = res.executionId;
           this.#executionToDelivery.set(res.executionId, receipt.deliveryId);
         }
@@ -704,16 +875,6 @@ class SecretaryAppImpl implements SecretaryApp {
               currentBuf.goalSettlementReason = res.goalSettlement.reason;
             }
           }
-          const failedTools: SecretaryToolFailureSummary[] = res.toolCalls
-            .filter((tc) => tc.isError)
-            .map((tc) => ({
-              toolName: tc.toolName,
-              stage: tc.executionStage ?? 'execution',
-              ...(tc.reasonCode !== undefined ? { reasonCode: tc.reasonCode } : {}),
-            }));
-          if (failedTools.length > 0) {
-            currentBuf.toolFailures = mergeToolFailures(currentBuf.toolFailures, failedTools);
-          }
           currentBuf.settlement = res.settled ? 'settled' : 'unsettled_unknown';
         } else {
           currentBuf.settlement = 'cancelled_pre_exec';
@@ -724,6 +885,12 @@ class SecretaryAppImpl implements SecretaryApp {
       })
       .catch(() => {
         const currentBuf = this.#getOrCreatePendingBuffer(sessionId, receipt.deliveryId);
+        if (
+          currentBuf.latestDeliveryId !== undefined &&
+          currentBuf.latestDeliveryId !== receipt.deliveryId
+        ) {
+          return;
+        }
         if (currentBuf.settlement === 'pending') {
           currentBuf.settlement = 'unsettled_unknown';
           currentBuf.outcome = 'unknown';
@@ -1080,7 +1247,7 @@ class SecretaryAppImpl implements SecretaryApp {
         sessionId: worker.sessionId,
         workspace: this.#workspace,
         executionId: currentStage.executionId,
-        deliveryId: currentStage.deliveryId,
+        deliveryId: currentStage.latestDeliveryId ?? currentStage.deliveryId,
         previewMaxChars,
         pageMaxChars,
       });
@@ -1414,6 +1581,7 @@ class SecretaryAppImpl implements SecretaryApp {
           }
         }
 
+        this.#pendingAutoContinuation.delete(worker.sessionId);
         const deliveryId = randomUUID();
         this.#getOrCreatePendingBuffer(worker.sessionId, deliveryId);
         let receipt: RuntimeDeliveryReceipt;
@@ -1506,7 +1674,12 @@ class SecretaryAppImpl implements SecretaryApp {
         // Refuse weak IDs explicitly.
         const isKnownWeakId =
           trimmedExecId === worker.sessionId ||
-          worker.stages.some((s) => s.deliveryId === trimmedExecId || s.runId === trimmedExecId);
+          worker.stages.some(
+            (s) =>
+              s.deliveryId === trimmedExecId ||
+              s.latestDeliveryId === trimmedExecId ||
+              s.runId === trimmedExecId
+          );
         if (isKnownWeakId) {
           return Object.freeze({
             executionId: trimmedExecId,
@@ -1791,147 +1964,173 @@ async function reconcilePendingStagesOnOpen(params: {
       continue;
     }
 
-    if (currentStage.settlement !== 'pending') {
+    const list = await runtime.listExecutionTraces({
+      projectId,
+      sessionId: worker.sessionId,
+      workspace,
+      limit: 64,
+    });
+
+    if (list.status === 'unavailable') {
       if (summary.status === 'interrupted' && currentStage.settlement !== 'interrupted') {
         updates.push({
           sessionId: worker.sessionId,
           stageVersion: currentStage.stageVersion,
           patch: {
             settlement: 'interrupted',
-            reasonCode: 'reconciled_runtime_interrupted_on_settled_stage',
+            reasonCode: 'reconciled_runtime_interrupted',
+            assistantEntryIds: [],
+          },
+        });
+      }
+      continue;
+    }
+
+    const chronological = [...list.traces].reverse();
+    let anchorIdx = chronological.findIndex((t) => t.deliveryId === currentStage.deliveryId);
+    if (anchorIdx < 0 && currentStage.originExecutionId) {
+      anchorIdx = chronological.findIndex((t) => t.executionId === currentStage.originExecutionId);
+    }
+    if (anchorIdx < 0 && currentStage.executionId) {
+      anchorIdx = chronological.findIndex((t) => t.executionId === currentStage.executionId);
+    }
+
+    if (anchorIdx >= 0) {
+      const anchor = chronological[anchorIdx];
+      if (!anchor) {
+        continue;
+      }
+      const promptTail = chronological.slice(anchorIdx + 1).filter((t) => t.kind === 'prompt');
+      const expectedGoalId =
+        currentStage.goalId ?? (worker.goalMode === 'goal' ? worker.goalId : undefined);
+
+      let prevTrace: RuntimeExecutionTrace = anchor;
+      let chainValid = true;
+      const chainTraces: RuntimeExecutionTrace[] = [anchor];
+
+      for (const nextTrace of promptTail) {
+        const expectedGoalRevision =
+          prevTrace.autoContinuation?.goalRevision ?? prevTrace.goalRevision;
+        const validContinuation =
+          expectedGoalId !== undefined &&
+          nextTrace.origin === 'internal_continuation' &&
+          nextTrace.goalId === expectedGoalId &&
+          prevTrace.autoContinuation?.status === 'scheduled' &&
+          prevTrace.autoContinuation.goalId === expectedGoalId &&
+          (expectedGoalRevision === undefined || nextTrace.goalRevision === expectedGoalRevision);
+
+        if (!validContinuation) {
+          chainValid = false;
+          break;
+        }
+        chainTraces.push(nextTrace);
+        prevTrace = nextTrace;
+      }
+
+      if (!chainValid) {
+        updates.push({
+          sessionId: worker.sessionId,
+          stageVersion: currentStage.stageVersion,
+          patch: {
+            settlement: summary.status === 'interrupted' ? 'interrupted' : 'unsettled_unknown',
+            reasonCode:
+              summary.status === 'interrupted'
+                ? 'reconciled_runtime_interrupted'
+                : 'reconciled_untracked_runtime_execution',
+            assistantEntryIds: [],
           },
         });
         continue;
       }
 
-      const list = await runtime.listExecutionTraces({
-        projectId,
-        sessionId: worker.sessionId,
-        workspace,
-        limit: 64,
-      });
-      if (list.status === 'ok' && list.traces.length > 0) {
-        const curIdx = currentStage.executionId
-          ? list.traces.findIndex((t) => t.executionId === currentStage.executionId)
-          : -1;
-        const hasUntrackedNewerPrompt =
-          curIdx >= 0
-            ? list.traces
-                .slice(0, curIdx)
-                .some(
-                  (t) =>
-                    t.kind === 'prompt' &&
-                    t.deliveryId !== currentStage.deliveryId &&
-                    !worker.stages.some(
-                      (s) => s.deliveryId === t.deliveryId || s.executionId === t.executionId
-                    )
-                )
-            : (() => {
-                const newestPrompt = list.traces.find((t) => t.kind === 'prompt');
-                return (
-                  newestPrompt !== undefined &&
-                  newestPrompt.deliveryId !== currentStage.deliveryId &&
-                  !worker.stages.some(
-                    (s) =>
-                      s.deliveryId === newestPrompt.deliveryId ||
-                      s.executionId === newestPrompt.executionId
-                  ) &&
-                  newestPrompt.startedAt >= currentStage.acceptedAt
-                );
-              })();
+      const finalTrace = chainTraces[chainTraces.length - 1] ?? anchor;
+      const aggFailures = mergeToolFailures(
+        currentStage.toolFailures,
+        chainTraces.flatMap((trace) =>
+          (trace.tools ?? [])
+            .filter((t) => t.isError)
+            .map((t) => ({
+              toolName: t.toolName,
+              stage: t.stage,
+              ...(t.reasonCode !== undefined ? { reasonCode: t.reasonCode } : {}),
+            }))
+        )
+      );
 
-        if (hasUntrackedNewerPrompt && currentStage.settlement !== 'unsettled_unknown') {
-          updates.push({
-            sessionId: worker.sessionId,
-            stageVersion: currentStage.stageVersion,
-            patch: {
-              settlement: 'unsettled_unknown',
-              reasonCode: 'reconciled_untracked_runtime_execution',
-            },
-          });
-        }
+      const nextSettlement: SecretaryStageSettlementStatus =
+        summary.status === 'interrupted' || finalTrace.interrupted
+          ? 'interrupted'
+          : !finalTrace.settled
+            ? 'unsettled_unknown'
+            : !finalTrace.executed
+              ? 'cancelled_pre_exec'
+              : 'settled';
+
+      const targetResultId =
+        nextSettlement === 'settled' ? finalTrace.goalSettlement?.resultId : undefined;
+      const targetEntries = nextSettlement === 'settled' ? [...finalTrace.assistantEntryIds] : [];
+      const targetLatestDeliveryId =
+        finalTrace.deliveryId !== undefined && finalTrace.deliveryId !== currentStage.deliveryId
+          ? finalTrace.deliveryId
+          : undefined;
+      const targetOriginExecutionId = currentStage.originExecutionId ?? anchor.executionId;
+
+      const needsPatch =
+        currentStage.settlement !== nextSettlement ||
+        currentStage.executionId !== finalTrace.executionId ||
+        currentStage.latestDeliveryId !== targetLatestDeliveryId ||
+        currentStage.originExecutionId !== targetOriginExecutionId ||
+        currentStage.resultId !== targetResultId ||
+        currentStage.assistantEntryIds.join('\0') !== targetEntries.join('\0') ||
+        currentStage.toolFailures.length !== aggFailures.length;
+
+      if (needsPatch) {
+        updates.push({
+          sessionId: worker.sessionId,
+          stageVersion: currentStage.stageVersion,
+          patch: {
+            ...(targetOriginExecutionId !== undefined
+              ? { originExecutionId: targetOriginExecutionId }
+              : {}),
+            ...(targetLatestDeliveryId !== undefined
+              ? { latestDeliveryId: targetLatestDeliveryId }
+              : {}),
+            executionId: finalTrace.executionId,
+            runId: finalTrace.runId,
+            settlement: nextSettlement,
+            executed: finalTrace.executed,
+            outcome: finalTrace.outcome,
+            ...(finalTrace.stopReason !== undefined ? { stopReason: finalTrace.stopReason } : {}),
+            ...(finalTrace.errorCode !== undefined ? { errorCode: finalTrace.errorCode } : {}),
+            reasonCode:
+              summary.status === 'interrupted' && !finalTrace.interrupted
+                ? 'reconciled_runtime_interrupted'
+                : finalTrace.reasonCode,
+            assistantEntryIds: targetEntries,
+            entryAssociation: finalTrace.entryAssociation,
+            ...(finalTrace.goalSettlement?.status !== undefined
+              ? { goalSettlementStatus: finalTrace.goalSettlement.status }
+              : {}),
+            ...(finalTrace.goalSettlement?.goalId !== undefined
+              ? { goalId: finalTrace.goalSettlement.goalId }
+              : {}),
+            ...(finalTrace.goalSettlement?.revision !== undefined
+              ? { goalRevision: finalTrace.goalSettlement.revision }
+              : {}),
+            ...(targetResultId !== undefined ? { resultId: targetResultId } : {}),
+            ...(finalTrace.goalSettlement?.reason !== undefined
+              ? { goalSettlementReason: finalTrace.goalSettlement.reason }
+              : {}),
+            toolFailures: aggFailures,
+            settledAt: finalTrace.settledAt,
+          },
+        });
       }
       continue;
     }
 
-    let matchedTrace: RuntimeExecutionTrace | undefined;
-    if (currentStage.executionId) {
-      const lookup = await runtime.getExecutionTrace({
-        projectId,
-        sessionId: worker.sessionId,
-        workspace,
-        executionId: currentStage.executionId,
-        deliveryId: currentStage.deliveryId,
-      });
-      if (lookup.status === 'found') {
-        matchedTrace = lookup.trace;
-      }
-    } else {
-      const list = await runtime.listExecutionTraces({
-        projectId,
-        sessionId: worker.sessionId,
-        workspace,
-        limit: 64,
-        deliveryId: currentStage.deliveryId,
-      });
-      if (list.status === 'ok' && list.traces.length === 1) {
-        matchedTrace = list.traces[0];
-      }
-    }
-
-    if (matchedTrace) {
-      const toolFailures: SecretaryToolFailureSummary[] = (matchedTrace.tools ?? [])
-        .filter((t) => t.isError)
-        .slice(0, MAX_TOOL_FAILURES_PER_STAGE)
-        .map((t) => ({
-          toolName: t.toolName,
-          stage: t.stage,
-          ...(t.reasonCode !== undefined ? { reasonCode: t.reasonCode } : {}),
-        }));
-
-      const nextSettlement: SecretaryStageSettlementStatus =
-        summary.status === 'interrupted' || matchedTrace.interrupted
-          ? 'interrupted'
-          : !matchedTrace.settled
-            ? 'unsettled_unknown'
-            : !matchedTrace.executed
-              ? 'cancelled_pre_exec'
-              : 'settled';
-
-      updates.push({
-        sessionId: worker.sessionId,
-        stageVersion: currentStage.stageVersion,
-        patch: {
-          executionId: matchedTrace.executionId,
-          runId: matchedTrace.runId,
-          settlement: nextSettlement,
-          executed: matchedTrace.executed,
-          outcome: matchedTrace.outcome,
-          ...(matchedTrace.stopReason !== undefined ? { stopReason: matchedTrace.stopReason } : {}),
-          ...(matchedTrace.errorCode !== undefined ? { errorCode: matchedTrace.errorCode } : {}),
-          reasonCode: matchedTrace.reasonCode,
-          assistantEntryIds: [...matchedTrace.assistantEntryIds],
-          entryAssociation: matchedTrace.entryAssociation,
-          ...(matchedTrace.goalSettlement?.status !== undefined
-            ? { goalSettlementStatus: matchedTrace.goalSettlement.status }
-            : {}),
-          ...(matchedTrace.goalSettlement?.goalId !== undefined
-            ? { goalId: matchedTrace.goalSettlement.goalId }
-            : {}),
-          ...(matchedTrace.goalSettlement?.revision !== undefined
-            ? { goalRevision: matchedTrace.goalSettlement.revision }
-            : {}),
-          ...(matchedTrace.goalSettlement?.resultId !== undefined
-            ? { resultId: matchedTrace.goalSettlement.resultId }
-            : {}),
-          ...(matchedTrace.goalSettlement?.reason !== undefined
-            ? { goalSettlementReason: matchedTrace.goalSettlement.reason }
-            : {}),
-          toolFailures,
-          settledAt: matchedTrace.settledAt,
-        },
-      });
-    } else {
+    // anchorIdx < 0: currentStage's trace is absent from the 64-entry trace ring buffer.
+    if (currentStage.settlement === 'pending') {
       updates.push({
         sessionId: worker.sessionId,
         stageVersion: currentStage.stageVersion,
@@ -1942,7 +2141,51 @@ async function reconcilePendingStagesOnOpen(params: {
             summary.status === 'interrupted'
               ? 'reconciled_interrupted'
               : 'reconciled_missing_trace',
+          assistantEntryIds: [],
           settledAt: new Date().toISOString(),
+        },
+      });
+      continue;
+    }
+
+    if (summary.status === 'interrupted' && currentStage.settlement !== 'interrupted') {
+      updates.push({
+        sessionId: worker.sessionId,
+        stageVersion: currentStage.stageVersion,
+        patch: {
+          settlement: 'interrupted',
+          reasonCode: 'reconciled_runtime_interrupted_on_settled_stage',
+          assistantEntryIds: [],
+        },
+      });
+      continue;
+    }
+
+    const promptTraces = chronological.filter((t) => t.kind === 'prompt');
+    const hasUntrackedPromptInWindow = promptTraces.some((t) => {
+      if (
+        t.deliveryId === currentStage.deliveryId ||
+        t.deliveryId === currentStage.latestDeliveryId ||
+        worker.stages.some((s) => s.deliveryId === t.deliveryId || s.executionId === t.executionId)
+      ) {
+        return false;
+      }
+      // If currentStage.executionId was evicted from the 64-entry FIFO trace buffer, any
+      // prompt trace still present inside the buffer is strictly newer than currentStage.
+      if (currentStage.executionId !== undefined) {
+        return true;
+      }
+      return t.startedAt >= currentStage.acceptedAt;
+    });
+
+    if (hasUntrackedPromptInWindow && currentStage.settlement !== 'unsettled_unknown') {
+      updates.push({
+        sessionId: worker.sessionId,
+        stageVersion: currentStage.stageVersion,
+        patch: {
+          settlement: 'unsettled_unknown',
+          reasonCode: 'reconciled_untracked_runtime_execution',
+          assistantEntryIds: [],
         },
       });
     }
@@ -1958,10 +2201,67 @@ async function reconcilePendingStagesOnOpen(params: {
         const cur = worker.stages[idx];
         if (!cur) continue;
         const nextStages = [...worker.stages];
-        nextStages[idx] = {
-          ...cur,
-          ...upd.patch,
+        const nextBase: PersistedWorkerStageRecord = {
+          stageVersion: cur.stageVersion,
+          deliveryId: cur.deliveryId,
+          originalUserRequest: cur.originalUserRequest,
+          taskBrief: cur.taskBrief,
+          acceptedAt: cur.acceptedAt,
+          settlement: upd.patch.settlement ?? cur.settlement,
+          assistantEntryIds: upd.patch.assistantEntryIds ?? cur.assistantEntryIds,
+          toolFailures: upd.patch.toolFailures ?? cur.toolFailures,
+          ...(upd.patch.latestDeliveryId !== undefined
+            ? { latestDeliveryId: upd.patch.latestDeliveryId }
+            : cur.latestDeliveryId !== undefined && upd.patch.settlement === undefined
+              ? { latestDeliveryId: cur.latestDeliveryId }
+              : {}),
+          ...((upd.patch.originExecutionId ?? cur.originExecutionId) !== undefined
+            ? { originExecutionId: upd.patch.originExecutionId ?? cur.originExecutionId }
+            : {}),
+          ...((upd.patch.executionId ?? cur.executionId) !== undefined
+            ? { executionId: upd.patch.executionId ?? cur.executionId }
+            : {}),
+          ...((upd.patch.runId ?? cur.runId) !== undefined
+            ? { runId: upd.patch.runId ?? cur.runId }
+            : {}),
+          ...((upd.patch.executed ?? cur.executed) !== undefined
+            ? { executed: upd.patch.executed ?? cur.executed }
+            : {}),
+          ...((upd.patch.outcome ?? cur.outcome) !== undefined
+            ? { outcome: upd.patch.outcome ?? cur.outcome }
+            : {}),
+          ...((upd.patch.stopReason ?? cur.stopReason) !== undefined
+            ? { stopReason: upd.patch.stopReason ?? cur.stopReason }
+            : {}),
+          ...((upd.patch.errorCode ?? cur.errorCode) !== undefined
+            ? { errorCode: upd.patch.errorCode ?? cur.errorCode }
+            : {}),
+          ...((upd.patch.reasonCode ?? cur.reasonCode) !== undefined
+            ? { reasonCode: upd.patch.reasonCode ?? cur.reasonCode }
+            : {}),
+          ...((upd.patch.entryAssociation ?? cur.entryAssociation) !== undefined
+            ? { entryAssociation: upd.patch.entryAssociation ?? cur.entryAssociation }
+            : {}),
+          ...(upd.patch.settlement === 'settled' && upd.patch.resultId !== undefined
+            ? { resultId: upd.patch.resultId }
+            : {}),
+          ...((upd.patch.goalId ?? cur.goalId) !== undefined
+            ? { goalId: upd.patch.goalId ?? cur.goalId }
+            : {}),
+          ...((upd.patch.goalRevision ?? cur.goalRevision) !== undefined
+            ? { goalRevision: upd.patch.goalRevision ?? cur.goalRevision }
+            : {}),
+          ...(upd.patch.goalSettlementStatus !== undefined
+            ? { goalSettlementStatus: upd.patch.goalSettlementStatus }
+            : {}),
+          ...(upd.patch.goalSettlementReason !== undefined
+            ? { goalSettlementReason: upd.patch.goalSettlementReason }
+            : {}),
+          ...((upd.patch.settledAt ?? cur.settledAt) !== undefined
+            ? { settledAt: upd.patch.settledAt ?? cur.settledAt }
+            : {}),
         };
+        nextStages[idx] = nextBase;
         draft.workers[upd.sessionId] = {
           ...worker,
           updatedAt: new Date().toISOString(),

@@ -370,6 +370,12 @@ function validateStageRecord(
   if (raw.executionId !== undefined && !isNonEmptySafeString(raw.executionId)) {
     throw new SecretaryError('STORE_CORRUPT', `Invalid executionId in ${ctx}.`);
   }
+  if (raw.originExecutionId !== undefined && !isNonEmptySafeString(raw.originExecutionId)) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid originExecutionId in ${ctx}.`);
+  }
+  if (raw.latestDeliveryId !== undefined && !isNonEmptySafeString(raw.latestDeliveryId)) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid latestDeliveryId in ${ctx}.`);
+  }
   if (raw.runId !== undefined && !isNonEmptySafeString(raw.runId)) {
     throw new SecretaryError('STORE_CORRUPT', `Invalid runId in ${ctx}.`);
   }
@@ -383,6 +389,8 @@ function validateStageRecord(
   return {
     stageVersion: raw.stageVersion,
     deliveryId: raw.deliveryId,
+    ...(raw.latestDeliveryId !== undefined ? { latestDeliveryId: raw.latestDeliveryId } : {}),
+    ...(raw.originExecutionId !== undefined ? { originExecutionId: raw.originExecutionId } : {}),
     ...(raw.executionId !== undefined ? { executionId: raw.executionId } : {}),
     ...(raw.runId !== undefined ? { runId: raw.runId } : {}),
     originalUserRequest: raw.originalUserRequest,

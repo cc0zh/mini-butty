@@ -599,4 +599,597 @@ describe('[M4.2 Regressions] B (DELIVERY_CONFLICT), D1 (queued fresh index), and
       expect((await app.getWorkDetail(bWorkerId)).summary.originalUserRequest).toBe('算');
     });
   }
+
+  it('goalAutoContinuation: links internal_continuation E2 GoalResult & text cleanly live and on reopen without misclassifying E2 as untracked or impersonating E1', async () => {
+    const env = createIsolatedEnv('mb-sec-autocont-');
+    cleanups.push(() => env.cleanup());
+
+    let workerSessionId = '';
+    let workerHttpCount = 0;
+
+    const server = await startMockMagpieServer(async (ctx) => {
+      const api: MagpieApi = 'openai-completions';
+      const model = ctx.request.body.model;
+      const userText = getLastWireUserText(ctx, api);
+      const toolOutputs = getWireToolOutputsSinceLastUser(ctx, api);
+
+      if (model === 'sec-ac') {
+        if (userText === 'DELEGATE_AUTO_GOAL') {
+          if (toolOutputs.length === 0) {
+            await sendWireToolCall(ctx, api, {
+              id: 'ac_del',
+              name: 'delegate_work',
+              args: {
+                title: '自动续跑统计🚀',
+                taskBrief: 'AUTO_GOAL_TASK',
+                useGoal: true,
+              },
+            });
+            return;
+          }
+          workerSessionId = (JSON.parse(toolOutputs[0] ?? '{}') as { sessionId: string }).sessionId;
+          await sendWireText(ctx, api, ['delegated']);
+          return;
+        }
+        if (userText === 'READ_AUTO_GOAL') {
+          if (toolOutputs.length === 0) {
+            await sendWireToolCall(ctx, api, {
+              id: 'ac_read',
+              name: 'read_work_result',
+              args: { sessionId: workerSessionId },
+            });
+            return;
+          }
+          await sendWireText(ctx, api, [toolOutputs[0] ?? '']);
+          return;
+        }
+        await sendWireText(ctx, api, ['ok']);
+        return;
+      }
+
+      // Worker requests
+      workerHttpCount += 1;
+      if (userText === 'AUTO_GOAL_TASK') {
+        // E1: intermediate turn without calling goal_complete -> Runtime triggers internal_continuation E2
+        await sendWireText(ctx, api, ['E1_INTERMEDIATE_TEXT_DO_NOT_RETURN']);
+        return;
+      }
+
+      // E2: internal_continuation turn calls goal_complete and produces final answer
+      if (toolOutputs.length === 0) {
+        await sendWireToolCall(ctx, api, {
+          id: 'ac_wk_gc',
+          name: 'goal_complete',
+          args: {
+            summary: 'E2_FINAL_GOAL_SUMMARY',
+            checks: [{ name: 'auto_cont', outcome: 'passed' }],
+          },
+        });
+        return;
+      }
+      await sendWireText(ctx, api, ['E2_FINAL_ASSISTANT_TEXT']);
+    });
+    servers.push(server);
+
+    const profiles: WorkerProfileRegistry = {
+      'auto-goal-worker': {
+        description: 'Worker with goalAutoContinuation enabled',
+        goalDeclarationTools: ['goal_complete'],
+        goalAutoContinuation: true,
+        buildSessionCapabilities: () => ({
+          tools: [],
+          policy: { allowedTools: [] },
+        }),
+      },
+    };
+
+    const app = await createSecretaryApp({
+      dataDir: env.dataDir,
+      project: { projectId: 'proj-ac', workspace: env.workspace },
+      magpie: {
+        baseUrl: server.baseUrl,
+        api: 'openai-completions',
+        modelId: 'sec-ac',
+        apiKey: 'k',
+      },
+      workerMagpie: {
+        baseUrl: server.baseUrl,
+        api: 'openai-completions',
+        modelId: 'wrk-ac',
+        apiKey: 'k',
+      },
+      workerProfiles: profiles,
+    });
+    apps.push(app);
+
+    await app.send('DELEGATE_AUTO_GOAL');
+    const dl = Date.now() + 5000;
+    while (Date.now() < dl) {
+      const d = await app.getWorkDetail(workerSessionId);
+      if (d.goal?.status === 'completed' && d.summary.settlement === 'settled') {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    const liveDetail = await app.getWorkDetail(workerSessionId);
+    expect(liveDetail.goal?.status).toBe('completed');
+    expect(liveDetail.summary.settlement).toBe('settled');
+    expect(liveDetail.result.available).toBe(true);
+    expect(liveDetail.result.verificationStatus).toBe('available_goal_result');
+    expect(liveDetail.result.goalResult?.claim.summary).toBe('E2_FINAL_GOAL_SUMMARY');
+    expect(liveDetail.result.messages.map((m) => m.text)).toContain('E2_FINAL_ASSISTANT_TEXT');
+    expect(liveDetail.result.messages.map((m) => m.text)).not.toContain(
+      'E1_INTERMEDIATE_TEXT_DO_NOT_RETURN'
+    );
+
+    await app.close();
+    const callsBeforeReopen = workerHttpCount;
+
+    const reopened = await openSecretaryApp({
+      dataDir: env.dataDir,
+      project: { projectId: 'proj-ac', workspace: env.workspace },
+      magpie: {
+        baseUrl: server.baseUrl,
+        api: 'openai-completions',
+        modelId: 'sec-ac',
+        apiKey: 'k',
+      },
+      workerMagpie: {
+        baseUrl: server.baseUrl,
+        api: 'openai-completions',
+        modelId: 'wrk-ac',
+        apiKey: 'k',
+      },
+      workerProfiles: profiles,
+    });
+    apps.push(reopened);
+
+    expect(workerHttpCount).toBe(callsBeforeReopen);
+
+    const reopenedDetail = await reopened.getWorkDetail(workerSessionId);
+    expect(reopenedDetail.summary.settlement).toBe('settled');
+    expect(reopenedDetail.result.available).toBe(true);
+    expect(reopenedDetail.result.verificationStatus).toBe('available_goal_result');
+    expect(reopenedDetail.result.goalResult?.claim.summary).toBe('E2_FINAL_GOAL_SUMMARY');
+    expect(reopenedDetail.result.messages.map((m) => m.text)).toContain('E2_FINAL_ASSISTANT_TEXT');
+    expect(reopenedDetail.result.messages.map((m) => m.text)).not.toContain(
+      'E1_INTERMEDIATE_TEXT_DO_NOT_RETURN'
+    );
+
+    const readToolRes = JSON.parse((await reopened.send('READ_AUTO_GOAL')).text) as {
+      available: boolean;
+      verificationStatus: string;
+      goalResult?: { claim: { summary: string } };
+      messages: Array<{ text: string }>;
+    };
+    expect(readToolRes.available).toBe(true);
+    expect(readToolRes.verificationStatus).toBe('available_goal_result');
+    expect(readToolRes.goalResult?.claim.summary).toBe('E2_FINAL_GOAL_SUMMARY');
+    expect(readToolRes.messages.map((m) => m.text)).toContain('E2_FINAL_ASSISTANT_TEXT');
+    expect(readToolRes.messages.map((m) => m.text)).not.toContain(
+      'E1_INTERMEDIATE_TEXT_DO_NOT_RETURN'
+    );
+    expect(workerHttpCount).toBe(callsBeforeReopen);
+  });
+
+  for (const api of ['openai-completions', 'openai-responses'] as const) {
+    it(`(${api}) handles multi-hop E1->E2->E3 goalAutoContinuation with Unicode/boundary summary and refuses E1/E2 text when E2 fails`, async () => {
+      const env = createIsolatedEnv(`mb-sec-ac-multi-${api}-`);
+      cleanups.push(() => env.cleanup());
+
+      let wIdSuccess = '';
+      let wIdFail = '';
+      let successWorkerCalls = 0;
+
+      const server = await startMockMagpieServer(async (ctx) => {
+        const model = ctx.request.body.model;
+        const userText = getLastWireUserText(ctx, api);
+        const toolOutputs = getWireToolOutputsSinceLastUser(ctx, api);
+
+        if (model === 'sec-ac-multi') {
+          if (userText === 'START_3HOP') {
+            if (toolOutputs.length === 0) {
+              await sendWireToolCall(ctx, api, {
+                id: 'm3_del1',
+                name: 'delegate_work',
+                args: { title: '多轮续跑📊', taskBrief: 'HOP_JOB_1', useGoal: true },
+              });
+              return;
+            }
+            wIdSuccess = (JSON.parse(toolOutputs[0] ?? '{}') as { sessionId: string }).sessionId;
+            await sendWireText(ctx, api, ['ok1']);
+            return;
+          }
+          if (userText === 'START_FAIL_E2') {
+            if (toolOutputs.length === 0) {
+              await sendWireToolCall(ctx, api, {
+                id: 'm3_del2',
+                name: 'delegate_work',
+                args: { title: '续跑失败❌', taskBrief: 'FAIL_E2_JOB', useGoal: true },
+              });
+              return;
+            }
+            wIdFail = (JSON.parse(toolOutputs[0] ?? '{}') as { sessionId: string }).sessionId;
+            await sendWireText(ctx, api, ['ok2']);
+            return;
+          }
+          await sendWireText(ctx, api, ['ok']);
+          return;
+        }
+
+        // Worker
+        if (userText === 'HOP_JOB_1') {
+          successWorkerCalls += 1;
+          await sendWireText(ctx, api, ['HOP_E1_INTERMEDIATE']);
+          return;
+        }
+        if (userText === 'FAIL_E2_JOB') {
+          await sendWireText(ctx, api, ['E1_BEFORE_FAIL_DO_NOT_LEAK']);
+          return;
+        }
+
+        // Distinguish internal_continuation hops by inspecting wire history
+        const wireStr = JSON.stringify(
+          api === 'openai-responses' ? ctx.request.body.input : ctx.request.body.messages
+        );
+        if (wireStr.includes('FAIL_E2_JOB')) {
+          ctx.sendJsonError(400, 'Simulated E2 continuation failure');
+          return;
+        }
+
+        successWorkerCalls += 1;
+        if (!wireStr.includes('HOP_E2_INTERMEDIATE')) {
+          await sendWireText(ctx, api, ['HOP_E2_INTERMEDIATE']);
+          return;
+        }
+        if (toolOutputs.length === 0) {
+          await sendWireToolCall(ctx, api, {
+            id: 'm3_wk_gc',
+            name: 'goal_complete',
+            args: { summary: '三阶段最终成果🚀_café' },
+          });
+          return;
+        }
+        await sendWireText(ctx, api, ['HOP_E3_FINAL_TEXT']);
+      });
+      servers.push(server);
+
+      const profiles: WorkerProfileRegistry = {
+        'ac-multi': {
+          goalDeclarationTools: ['goal_complete'],
+          goalAutoContinuation: { enabled: true, maxConsecutiveRuns: 5 },
+          buildSessionCapabilities: () => ({ tools: [], policy: { allowedTools: [] } }),
+        },
+      };
+
+      const app = await createSecretaryApp({
+        dataDir: env.dataDir,
+        project: { projectId: 'proj-ac-m', workspace: env.workspace },
+        magpie: { baseUrl: server.baseUrl, api, modelId: 'sec-ac-multi', apiKey: 'k' },
+        workerMagpie: { baseUrl: server.baseUrl, api, modelId: 'wrk-ac-multi', apiKey: 'k' },
+        workerProfiles: profiles,
+      });
+      apps.push(app);
+
+      await app.send('START_3HOP');
+      await app.send('START_FAIL_E2');
+
+      const dl = Date.now() + 6000;
+      while (Date.now() < dl) {
+        const d1 = await app.getWorkDetail(wIdSuccess);
+        const d2 = await app.getWorkDetail(wIdFail);
+        if (
+          d1.goal?.status === 'completed' &&
+          d1.summary.settlement === 'settled' &&
+          d2.summary.settlement === 'settled' &&
+          d2.summary.outcome === 'failed'
+        ) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      const dFailLive = await app.getWorkDetail(wIdFail);
+      expect(dFailLive.result.available).toBe(false);
+      expect(dFailLive.result.verificationStatus).toBe('failed');
+      expect(dFailLive.result.messages).toHaveLength(0);
+
+      await app.close();
+      const callsBefore = successWorkerCalls;
+
+      const reopened = await openSecretaryApp({
+        dataDir: env.dataDir,
+        project: { projectId: 'proj-ac-m', workspace: env.workspace },
+        magpie: { baseUrl: server.baseUrl, api, modelId: 'sec-ac-multi', apiKey: 'k' },
+        workerMagpie: { baseUrl: server.baseUrl, api, modelId: 'wrk-ac-multi', apiKey: 'k' },
+        workerProfiles: profiles,
+      });
+      apps.push(reopened);
+
+      expect(successWorkerCalls).toBe(callsBefore);
+
+      const dSuccessReopen = await reopened.getWorkDetail(wIdSuccess);
+      expect(dSuccessReopen.result.available).toBe(true);
+      expect(dSuccessReopen.result.verificationStatus).toBe('available_goal_result');
+      expect(dSuccessReopen.result.goalResult?.claim.summary).toBe('三阶段最终成果🚀_café');
+      expect(dSuccessReopen.result.messages.map((m) => m.text)).toEqual(['HOP_E3_FINAL_TEXT']);
+
+      const dFailReopen = await reopened.getWorkDetail(wIdFail);
+      expect(dFailReopen.result.available).toBe(false);
+      expect(dFailReopen.result.verificationStatus).toBe('failed');
+      expect(dFailReopen.result.messages).toHaveLength(0);
+    });
+  }
+
+  it('keeps conservative protection for untracked user prompt followed by continuation, cross-Goal mismatch, and runtime interrupted during continuation', async () => {
+    const env = createIsolatedEnv('mb-sec-ac-neg-');
+    cleanups.push(() => env.cleanup());
+
+    let wid = '';
+    const server = await startMockMagpieServer(async (ctx) => {
+      const api: MagpieApi = 'openai-completions';
+      const model = ctx.request.body.model;
+      const userText = getLastWireUserText(ctx, api);
+      const toolOutputs = getWireToolOutputsSinceLastUser(ctx, api);
+
+      if (model === 'sec-ac-neg') {
+        if (userText === 'DEL') {
+          if (toolOutputs.length === 0) {
+            await sendWireToolCall(ctx, api, {
+              id: 'neg_del',
+              name: 'delegate_work',
+              args: { title: 'ConservativeCheck', taskBrief: 'STEP1', useGoal: true },
+            });
+            return;
+          }
+          wid = (JSON.parse(toolOutputs[0] ?? '{}') as { sessionId: string }).sessionId;
+          await sendWireText(ctx, api, ['ok']);
+          return;
+        }
+        await sendWireText(ctx, api, ['ok']);
+        return;
+      }
+
+      if (userText === 'STEP1') {
+        if (toolOutputs.length === 0) {
+          await sendWireToolCall(ctx, api, {
+            id: 'neg_gc',
+            name: 'goal_complete',
+            args: { summary: 'STAGE_1_GOAL_OK' },
+          });
+          return;
+        }
+        await sendWireText(ctx, api, ['STAGE_1_DONE']);
+        return;
+      }
+      await sendWireText(ctx, api, ['UNTRACKED_OR_CONT']);
+    });
+    servers.push(server);
+
+    const profiles: WorkerProfileRegistry = {
+      'ac-neg': {
+        goalDeclarationTools: ['goal_complete'],
+        goalAutoContinuation: true,
+        buildSessionCapabilities: () => ({ tools: [], policy: { allowedTools: [] } }),
+      },
+    };
+
+    const app = await createSecretaryApp({
+      dataDir: env.dataDir,
+      project: { projectId: 'proj-ac-neg', workspace: env.workspace },
+      magpie: {
+        baseUrl: server.baseUrl,
+        api: 'openai-completions',
+        modelId: 'sec-ac-neg',
+        apiKey: 'k',
+      },
+      workerMagpie: {
+        baseUrl: server.baseUrl,
+        api: 'openai-completions',
+        modelId: 'wrk-ac-neg',
+        apiKey: 'k',
+      },
+      workerProfiles: profiles,
+    });
+    apps.push(app);
+
+    await app.send('DEL');
+    const dl = Date.now() + 5000;
+    while (Date.now() < dl) {
+      const d = await app.getWorkDetail(wid);
+      if (d.summary.settlement === 'settled') break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const baseDetail = await app.getWorkDetail(wid);
+    const goalId = baseDetail.summary.goalId ?? 'g-unknown';
+    await app.close();
+
+    // Backup clean traces.json and secretary.json
+    const tracesPath = join(env.dataDir, 'runtime', 'traces.json');
+    const secPath = join(env.dataDir, 'secretary.json');
+    const rtIdxPath = join(env.dataDir, 'runtime', 'index.json');
+    const cleanTraces = readFileSync(tracesPath, 'utf8');
+    const cleanSec = readFileSync(secPath, 'utf8');
+
+    // Negative 1: Untracked user prompt U_new followed by internal_continuation E_after_U
+    const t1 = JSON.parse(cleanTraces) as {
+      sessions: Record<string, Array<Record<string, unknown>>>;
+    };
+    const arr1 = t1.sessions[wid] ?? [];
+    arr1.push(
+      {
+        executionId: 'untracked-user-exec',
+        sessionId: wid,
+        projectId: 'proj-ac-neg',
+        workspace: env.workspace,
+        kind: 'prompt',
+        origin: 'user',
+        runId: 'untracked-user-run',
+        deliveryId: 'untracked-user-del',
+        executed: true,
+        outcome: 'completed',
+        settled: true,
+        interrupted: false,
+        stage: 'in_host',
+        reasonCode: 'COMPLETED',
+        startedAt: new Date().toISOString(),
+        settledAt: new Date().toISOString(),
+        assistantEntryIds: [],
+        entryAssociation: 'none',
+      },
+      {
+        executionId: 'cont-after-untracked-exec',
+        sessionId: wid,
+        projectId: 'proj-ac-neg',
+        workspace: env.workspace,
+        kind: 'prompt',
+        origin: 'internal_continuation',
+        runId: 'cont-after-untracked-run',
+        deliveryId: 'cont-after-untracked-del',
+        executed: true,
+        outcome: 'completed',
+        settled: true,
+        interrupted: false,
+        stage: 'in_host',
+        reasonCode: 'COMPLETED',
+        startedAt: new Date().toISOString(),
+        settledAt: new Date().toISOString(),
+        assistantEntryIds: [],
+        entryAssociation: 'none',
+        goalId,
+        goalRevision: 1,
+      }
+    );
+    writeJsonAtomically(tracesPath, t1);
+
+    const appNeg1 = await openSecretaryApp({
+      dataDir: env.dataDir,
+      project: { projectId: 'proj-ac-neg', workspace: env.workspace },
+      magpie: {
+        baseUrl: server.baseUrl,
+        api: 'openai-completions',
+        modelId: 'sec-ac-neg',
+        apiKey: 'k',
+      },
+      workerMagpie: {
+        baseUrl: server.baseUrl,
+        api: 'openai-completions',
+        modelId: 'wrk-ac-neg',
+        apiKey: 'k',
+      },
+      workerProfiles: profiles,
+    });
+    apps.push(appNeg1);
+    const dNeg1 = await appNeg1.getWorkDetail(wid);
+    expect(dNeg1.result.available).toBe(false);
+    expect(dNeg1.result.verificationStatus).toBe('unsettled_unknown');
+    await appNeg1.close();
+
+    // Negative 2: Cross-Goal internal_continuation (different goalId after Stage 1)
+    writeJsonAtomically(secPath, JSON.parse(cleanSec));
+    const t2 = JSON.parse(cleanTraces) as {
+      sessions: Record<string, Array<Record<string, unknown>>>;
+    };
+    const arr2 = t2.sessions[wid] ?? [];
+    if (arr2[0]) {
+      arr2[0].autoContinuation = {
+        origin: 'user',
+        status: 'scheduled',
+        goalId,
+        goalRevision: 1,
+        consecutiveRuns: 0,
+      };
+    }
+    arr2.push({
+      executionId: 'cross-goal-cont-exec',
+      sessionId: wid,
+      projectId: 'proj-ac-neg',
+      workspace: env.workspace,
+      kind: 'prompt',
+      origin: 'internal_continuation',
+      runId: 'cross-goal-cont-run',
+      deliveryId: 'cross-goal-cont-del',
+      executed: true,
+      outcome: 'completed',
+      settled: true,
+      interrupted: false,
+      stage: 'in_host',
+      reasonCode: 'COMPLETED',
+      startedAt: new Date().toISOString(),
+      settledAt: new Date().toISOString(),
+      assistantEntryIds: [],
+      entryAssociation: 'none',
+      goalId: 'foreign-goal-id',
+      goalRevision: 1,
+    });
+    writeJsonAtomically(tracesPath, t2);
+
+    const appNeg2 = await openSecretaryApp({
+      dataDir: env.dataDir,
+      project: { projectId: 'proj-ac-neg', workspace: env.workspace },
+      magpie: {
+        baseUrl: server.baseUrl,
+        api: 'openai-completions',
+        modelId: 'sec-ac-neg',
+        apiKey: 'k',
+      },
+      workerMagpie: {
+        baseUrl: server.baseUrl,
+        api: 'openai-completions',
+        modelId: 'wrk-ac-neg',
+        apiKey: 'k',
+      },
+      workerProfiles: profiles,
+    });
+    apps.push(appNeg2);
+    const dNeg2 = await appNeg2.getWorkDetail(wid);
+    expect(dNeg2.result.available).toBe(false);
+    expect(dNeg2.result.verificationStatus).toBe('unsettled_unknown');
+    await appNeg2.close();
+
+    // Negative 3: Runtime interrupted during continuation
+    writeJsonAtomically(secPath, JSON.parse(cleanSec));
+    writeJsonAtomically(tracesPath, JSON.parse(cleanTraces));
+    const idx3 = JSON.parse(readFileSync(rtIdxPath, 'utf8')) as {
+      sessions: Record<string, Record<string, unknown>>;
+    };
+    const s3 = idx3.sessions[wid];
+    if (s3) {
+      s3.status = 'interrupted';
+      s3.interruption = {
+        status: 'interrupted',
+        reason: 'unsettled_run',
+        detectedAt: new Date().toISOString(),
+        executionId: 'crashed-e2-exec',
+        runId: 'crashed-e2-run',
+        unpairedToolCalls: [],
+        warning: 'Crashed during continuation E2',
+        requiresExplicitHandling: true,
+      };
+      writeJsonAtomically(rtIdxPath, idx3);
+    }
+
+    const appNeg3 = await openSecretaryApp({
+      dataDir: env.dataDir,
+      project: { projectId: 'proj-ac-neg', workspace: env.workspace },
+      magpie: {
+        baseUrl: server.baseUrl,
+        api: 'openai-completions',
+        modelId: 'sec-ac-neg',
+        apiKey: 'k',
+      },
+      workerMagpie: {
+        baseUrl: server.baseUrl,
+        api: 'openai-completions',
+        modelId: 'wrk-ac-neg',
+        apiKey: 'k',
+      },
+      workerProfiles: profiles,
+    });
+    apps.push(appNeg3);
+    const dNeg3 = await appNeg3.getWorkDetail(wid);
+    expect(dNeg3.result.available).toBe(false);
+    expect(dNeg3.result.verificationStatus).toBe('interrupted');
+  });
 });
