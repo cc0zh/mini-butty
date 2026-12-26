@@ -928,6 +928,139 @@ describe('[Unit / M5.1] Host personal long-term memory store (M51-01..12, bounda
     }
   });
 
+  it('M51-09a: rejects invalid UTF-8 bytes in memory.json via corrupt isolation while allowing valid U+FFFD, Chinese, and emoji', async () => {
+    // 1. Corrupt UTF-8 bytes inside title JSON string
+    const badEnv = createIsolatedPaths('mb-m51-09a-bad-');
+    const appInit = await createSecretaryApp({
+      dataDir: badEnv.dataDir,
+      project: { projectId: 'proj-m51', workspace: badEnv.workspace },
+      magpie: DUMMY_MAGPIE,
+      workerProfiles: makeProfiles(),
+      memory: true,
+    });
+    apps.push(appInit);
+    const created = await appInit.memory.create({
+      title: 'SAFE_TITLE_MARKER',
+      summary: 'Valid summary',
+      content: 'Valid content',
+      category: 'rule',
+      scope: { kind: 'general' },
+      source: 'user_explicit',
+    });
+    await appInit.close();
+
+    const originalBytes = readFileSync(badEnv.memoryPath);
+    const marker = Buffer.from('SAFE_TITLE_MARKER', 'utf8');
+    const markerIdx = originalBytes.indexOf(marker);
+    expect(markerIdx).toBeGreaterThan(0);
+
+    const invalidUtf8 = Buffer.from([0x80, 0xff, 0xc3, 0x28]);
+    const corruptedBytes = Buffer.concat([
+      originalBytes.subarray(0, markerIdx),
+      invalidUtf8,
+      originalBytes.subarray(markerIdx + marker.length),
+    ]);
+    writeFileSync(badEnv.memoryPath, corruptedBytes);
+
+    const reopenedBad = await openSecretaryApp({
+      dataDir: badEnv.dataDir,
+      project: { projectId: 'proj-m51', workspace: badEnv.workspace },
+      magpie: DUMMY_MAGPIE,
+      workerProfiles: makeProfiles(),
+      memory: true,
+    });
+    apps.push(reopenedBad);
+
+    const badStatus = await reopenedBad.memory.status();
+    expect(badStatus.enabled).toBe(true);
+    expect(badStatus.available).toBe(false);
+    expect(badStatus.unavailableReasonCode).toBe('MEMORY_UNAVAILABLE');
+    expect(badStatus.unavailableCause).toBe('STORE_CORRUPT');
+
+    await expect(reopenedBad.memory.read(created.memoryId)).rejects.toMatchObject({
+      code: 'MEMORY_UNAVAILABLE',
+    });
+    await expect(reopenedBad.memory.query()).rejects.toMatchObject({
+      code: 'MEMORY_UNAVAILABLE',
+    });
+    await expect(
+      reopenedBad.memory.create({
+        title: 'Should fail',
+        summary: 'Should fail',
+        content: 'Should fail',
+        category: 'rule',
+        scope: { kind: 'general' },
+        source: 'user_explicit',
+      })
+    ).rejects.toMatchObject({ code: 'MEMORY_UNAVAILABLE' });
+    await expect(
+      reopenedBad.memory.update({
+        kind: 'edit',
+        memoryId: created.memoryId,
+        expectedRevision: 1,
+        patch: { summary: 'Should fail' },
+      })
+    ).rejects.toMatchObject({ code: 'MEMORY_UNAVAILABLE' });
+    await expect(
+      reopenedBad.memory.forget({ memoryId: created.memoryId, expectedRevision: 1 })
+    ).rejects.toMatchObject({ code: 'MEMORY_UNAVAILABLE' });
+
+    // Original invalid bytes must remain intact on disk and M4 must remain unblocked
+    expect(readFileSync(badEnv.memoryPath).equals(corruptedBytes)).toBe(true);
+    expect((await reopenedBad.getWorkOverview()).projectId).toBe('proj-m51');
+    await reopenedBad.close();
+
+    // 2. Positive control: valid UTF-8 U+FFFD (EF BF BD), Chinese, and astral emoji work normally
+    const goodEnv = createIsolatedPaths('mb-m51-09a-good-');
+    const appGood = await createSecretaryApp({
+      dataDir: goodEnv.dataDir,
+      project: { projectId: 'proj-m51', workspace: goodEnv.workspace },
+      magpie: DUMMY_MAGPIE,
+      workerProfiles: makeProfiles(),
+      memory: true,
+    });
+    apps.push(appGood);
+
+    const goodTitle = '合法替换符\uFFFD与中文🚀𠮷';
+    const goodNote = await appGood.memory.create({
+      title: goodTitle,
+      summary: '包含合法\uFFFD和中文',
+      content: '正文包含合法替换符 \uFFFD 以及中文与 emoji 🚀𠮷',
+      category: 'preference',
+      scope: { kind: 'general' },
+      source: 'user_explicit',
+    });
+    await appGood.close();
+
+    // Confirm raw file actually holds valid UTF-8 EF BF BD for U+FFFD
+    expect(readFileSync(goodEnv.memoryPath).includes(Buffer.from([0xef, 0xbf, 0xbd]))).toBe(true);
+
+    const reopenedGood = await openSecretaryApp({
+      dataDir: goodEnv.dataDir,
+      project: { projectId: 'proj-m51', workspace: goodEnv.workspace },
+      magpie: DUMMY_MAGPIE,
+      workerProfiles: makeProfiles(),
+      memory: true,
+    });
+    apps.push(reopenedGood);
+
+    expect((await reopenedGood.memory.status()).available).toBe(true);
+    const loadedGood = await reopenedGood.memory.read(goodNote.memoryId);
+    expect(loadedGood?.title).toBe(goodTitle);
+    expect(loadedGood?.content).toBe('正文包含合法替换符 \uFFFD 以及中文与 emoji 🚀𠮷');
+
+    const secondGood = await reopenedGood.memory.create({
+      title: '后续正常写入',
+      summary: '正常中文摘要',
+      content: '正常内容 🚀',
+      category: 'rule',
+      scope: { kind: 'general' },
+      source: 'user_explicit',
+    });
+    expect(secondGood.revision).toBe(1);
+    await reopenedGood.close();
+  });
+
   it('M51-10: stops new memory calls on close, drains accepted writes before lock release, handles init rollback, and blocks closed instance after reopen', async () => {
     const { dataDir, workspace, memoryPath } = createIsolatedPaths('mb-m51-10-');
     const app1 = await createSecretaryApp({

@@ -502,6 +502,16 @@ function validatePersistedNote(raw: unknown, index: number): PersistedMemoryNote
   };
 }
 
+function decodeStrictUtf8(rawBytes: Uint8Array): string {
+  try {
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(rawBytes);
+  } catch (error) {
+    throw new SecretaryError('STORE_CORRUPT', 'Invalid UTF-8 byte sequence in memory.json.', {
+      cause: error,
+    });
+  }
+}
+
 class UnsupportedMemoryFormatError extends Error {
   constructor(message: string) {
     super(message);
@@ -1010,7 +1020,8 @@ export class MemoryStore {
     }
 
     try {
-      const rawText = readFileSync(storePath, 'utf8');
+      const rawBytes = readFileSync(storePath);
+      const rawText = decodeStrictUtf8(rawBytes);
       const parsed: unknown = JSON.parse(rawText);
       const validated = validateMemoryStoreFile(parsed);
       return new MemoryStore({
