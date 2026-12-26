@@ -15,6 +15,7 @@
   },
   "dependencies": {
     "@mini-butty/engine": "workspace:*",
-    "@mini-butty/runtime": "workspace:*"
+    "@mini-butty/runtime": "workspace:*",
+    "@mini-butty/shared": "workspace:*"
   }
 }

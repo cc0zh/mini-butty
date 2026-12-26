@@ -1,6 +1,7 @@
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { defineTool } from '@earendil-works/pi-coding-agent';
+import { utf8BytesOfCodePoint } from '@mini-butty/shared';
 import { Type } from 'typebox';
 import { Agent, type Dispatcher, fetch as undiciFetch } from 'undici';
 import { registerToolApprovalInspector } from '../host/approvalInspector.js';
@@ -318,13 +319,6 @@ function classifyContentType(rawContentType: string): {
     return { kind: 'text', mime, hadContentType: true };
   }
   return { mime, hadContentType: true };
-}
-
-function utf8BytesOfCodePoint(cp: number): number {
-  if (cp <= 0x7f) return 1;
-  if (cp <= 0x7ff) return 2;
-  if (cp <= 0xffff) return 3;
-  return 4;
 }
 
 function slicePageByCodePointsAndUtf8Bytes(

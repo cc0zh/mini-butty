@@ -1,4 +1,5 @@
 import type { EngineEvent, EngineRunOutcome, HostToolRegistration } from '@mini-butty/engine';
+import { isPlainObject } from '@mini-butty/shared';
 import { RuntimeError } from './errors.js';
 import {
   isValidBoundedText,
@@ -70,13 +71,7 @@ export interface GoalDeclarationSink {
   onDeclare?: (record: BuiltInGoalDeclarationRecord) => boolean;
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return false;
-  }
-  const proto = Object.getPrototypeOf(value) as unknown;
-  return proto === Object.prototype || proto === null;
-}
+const isPlainRecord = isPlainObject;
 
 export function isGoalDeclarationToolName(value: unknown): value is GoalDeclarationToolName {
   return typeof value === 'string' && GOAL_DECLARATION_TOOL_SET.has(value);

@@ -1,23 +1,25 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  closeSync,
   existsSync,
-  fsyncSync,
   mkdirSync,
-  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
-  renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep, win32 } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep, win32 } from 'node:path';
 import { isPathWithinDirectory, validateSessionDirPath } from '@mini-butty/engine';
+import {
+  isPlainObject,
+  writeJsonAtomically as writeJsonAtomicallyShared,
+} from '@mini-butty/shared';
 import { RuntimeError } from './errors.js';
 import type { PersistedSessionRecord, PersistedSessionStatus, RuntimeIndexFile } from './types.js';
+
+export { isPlainObject };
 
 const SAFE_ID_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9])?$/u;
 const ACTIVE_DATA_DIRS = new Set<string>();
@@ -352,14 +354,6 @@ export function acquireDataDirLock(dataDir: string): DataDirLockHandle {
   };
 }
 
-export function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return false;
-  }
-  const proto = Object.getPrototypeOf(value) as unknown;
-  return proto === Object.prototype || proto === null;
-}
-
 const VALID_STATUSES = new Set<PersistedSessionStatus>(['idle', 'in_flight', 'interrupted']);
 
 function validatePersistedBaselineField(
@@ -550,62 +544,14 @@ export function readAndValidateIndex(dataDir: string): RuntimeIndexFile {
   };
 }
 
-function renameWithWindowsRetry(tempPath: string, targetPath: string): void {
-  const maxAttempts = process.platform === 'win32' ? 4 : 1;
-  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    try {
-      renameSync(tempPath, targetPath);
-      return;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      const retryable =
-        process.platform === 'win32' &&
-        (code === 'EPERM' || code === 'EBUSY') &&
-        attempt < maxAttempts;
-      if (!retryable) {
-        throw error;
-      }
-      // Brief synchronous spin-free backoff only on transient Windows antivirus/indexer handle contention.
-      const waitUntil = Date.now() + 15 * attempt;
-      while (Date.now() < waitUntil) {
-        // Intentional short sync wait inside serialized index write critical section.
-      }
-    }
-  }
-}
-
 export function writeJsonAtomically(
   targetPath: string,
   payload: unknown,
   label = 'runtime data'
 ): void {
-  const parentDir = dirname(targetPath);
-  const fileName = basename(targetPath);
-  const tempPath = join(parentDir, `${fileName}.tmp.${process.pid}.${randomUUID()}`);
-  const serialized = `${JSON.stringify(payload, null, 2)}\n`;
-
   try {
-    mkdirSync(parentDir, { recursive: true });
-    const fd = openSync(tempPath, 'wx');
-    try {
-      writeFileSync(fd, serialized, 'utf8');
-      try {
-        fsyncSync(fd);
-      } catch {
-        // Ignore fsync errors on filesystems that do not support fsync on regular files.
-      }
-    } finally {
-      closeSync(fd);
-    }
-    renameWithWindowsRetry(tempPath, targetPath);
+    writeJsonAtomicallyShared(targetPath, payload);
   } catch (error) {
-    try {
-      if (existsSync(tempPath)) {
-        unlinkSync(tempPath);
-      }
-    } catch {
-      // Ignore cleanup failure when surfacing primary write error.
-    }
     throw new RuntimeError(
       'WRITE_FAILED',
       `Failed to atomically write ${label} "${targetPath}": ${error instanceof Error ? error.message : String(error)}`,

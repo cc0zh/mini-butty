@@ -28,6 +28,7 @@ import {
   type SessionGoal,
   type SessionRuntime,
 } from '@mini-butty/runtime';
+import { collectSecretValues } from '@mini-butty/shared';
 import { SecretaryError } from './errors.js';
 import {
   buildBackgroundWakeupTransientContext,
@@ -298,14 +299,9 @@ function collectConfiguredSecrets(params: {
   readonly projectId: string;
   readonly workspace: string;
 }): string[] {
-  const secrets = new Set<string>();
-  const addSecret = (val: string | undefined) => {
-    if (typeof val === 'string' && val.length >= 5) {
-      secrets.add(val);
-    }
-  };
-  addSecret(params.magpie.apiKey);
-  addSecret(params.workerMagpie?.apiKey);
+  const sources: (readonly string[] | Iterable<string> | (() => Iterable<string>) | undefined)[] = [
+    [params.magpie.apiKey, ...(params.workerMagpie ? [params.workerMagpie.apiKey] : [])],
+  ];
   for (const profile of Object.values(params.workerProfiles)) {
     try {
       const caps = profile.buildSessionCapabilities({
@@ -315,24 +311,16 @@ function collectConfiguredSecrets(params: {
         mode: 'open',
       });
       if (caps.credentials) {
-        for (const val of caps.credentials.getSecretValues()) {
-          addSecret(val);
-        }
+        sources.push(caps.credentials.getSecretValues());
       }
       if (caps.redaction?.secretValues) {
-        const vals =
-          typeof caps.redaction.secretValues === 'function'
-            ? caps.redaction.secretValues()
-            : caps.redaction.secretValues;
-        for (const val of vals) {
-          addSecret(val);
-        }
+        sources.push(caps.redaction.secretValues);
       }
     } catch {
       // Ignore profile inspection errors here; worker authorization enforces profile validity separately.
     }
   }
-  return [...secrets];
+  return [...collectSecretValues(sources, { minLength: 5 })];
 }
 
 function validateBaseOptions(options: SecretaryAppOptionsBase): {
@@ -690,18 +678,10 @@ class SecretaryAppImpl implements SecretaryApp {
           sessionId: 'secret-inspect',
           mode: 'open',
         });
-        const out = new Set<string>();
-        if (caps.credentials) {
-          for (const v of caps.credentials.getSecretValues()) out.add(v);
-        }
-        if (caps.redaction?.secretValues) {
-          const vals =
-            typeof caps.redaction.secretValues === 'function'
-              ? caps.redaction.secretValues()
-              : caps.redaction.secretValues;
-          for (const v of vals) out.add(v);
-        }
-        return out;
+        return collectSecretValues([
+          caps.credentials?.getSecretValues(),
+          caps.redaction?.secretValues,
+        ]);
       },
       scheduleBackgroundWakeup: () => this.#maybeScheduleBackgroundWakeup(),
     };

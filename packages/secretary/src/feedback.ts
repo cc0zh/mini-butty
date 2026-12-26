@@ -1,5 +1,6 @@
 import type { TransientContextItem } from '@mini-butty/engine';
 import type { SessionRuntime } from '@mini-butty/runtime';
+import { truncateCodePoints } from '@mini-butty/shared';
 import { SecretaryError } from './errors.js';
 import { getCurrentStage, mergeToolFailures } from './reconcile.js';
 import {
@@ -190,12 +191,7 @@ export function validateFeedbackForCurrentStore(
 }
 
 function truncatePreview(text: string, maxChars: number): string {
-  const cleaned = text.replace(/\s+/gu, ' ').trim();
-  const points = [...cleaned];
-  if (points.length <= maxChars) {
-    return cleaned;
-  }
-  return `${points.slice(0, Math.max(1, maxChars - 1)).join('')}…`;
+  return truncateCodePoints(text, maxChars, { collapseWhitespace: true });
 }
 
 export function buildBackgroundWakeupTransientContext(params: {

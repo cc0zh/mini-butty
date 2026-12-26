@@ -1,5 +1,6 @@
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { buildSessionProjection } from '@earendil-works/pi-coding-agent';
+import { collectSecretValues } from '@mini-butty/shared';
 import {
   inspectPersistedBranchAssistantEntries,
   type PersistedEntryLookupStatus,
@@ -111,16 +112,8 @@ export function readSanitizedPersistedMessages(
   const scrubValuesByCallId = new Map<string, readonly string[]>();
   const knownSensitiveValues = new Set<string>();
 
-  if (options.redaction?.secretValues) {
-    const rawSecrets =
-      typeof options.redaction.secretValues === 'function'
-        ? options.redaction.secretValues()
-        : options.redaction.secretValues;
-    for (const secret of rawSecrets) {
-      if (typeof secret === 'string' && secret.length >= 3) {
-        knownSensitiveValues.add(secret);
-      }
-    }
+  for (const secret of collectSecretValues([options.redaction?.secretValues])) {
+    knownSensitiveValues.add(secret);
   }
 
   indexSensitiveValuesFromHistory(

@@ -1,6 +1,7 @@
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { ImageContent, TextContent } from '@earendil-works/pi-ai';
 import type { CompactionResult, SessionEntry } from '@earendil-works/pi-coding-agent';
+import { isPlainObject, REDACTED_VALUE, scrubSecretsFromText } from '@mini-butty/shared';
 import { cloneRunInputCacheStats, cloneTurnInputCacheStats } from '../inputCache.js';
 import type { PiCompactionPreparation } from '../session.js';
 import { TRANSIENT_CONTEXT_CUSTOM_TYPE } from '../transientContext.js';
@@ -18,7 +19,7 @@ import {
 } from './toolOutput.js';
 import type { HostRedactionOptions, ToolArgRedactionMode } from './types.js';
 
-export const REDACTED_VALUE = '[REDACTED]';
+export { REDACTED_VALUE };
 export const REDACTED_ERROR_FALLBACK = '[TOOL_ERROR_REDACTED]';
 const MAX_REDACTION_DEPTH = 32;
 const MAX_SCRUB_VALUES = 64;
@@ -50,13 +51,7 @@ export function isDefaultSensitiveArgKey(key: string): boolean {
   return DEFAULT_SENSITIVE_KEY_PATTERN.test(key);
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return false;
-  }
-  const proto = Object.getPrototypeOf(value) as unknown;
-  return proto === Object.prototype || proto === null;
-}
+const isPlainRecord = isPlainObject;
 
 function isSensitiveKey(
   key: string,
@@ -458,16 +453,7 @@ export function scrubKnownSensitiveText(
   rawText: string,
   knownSensitiveValues: Iterable<string>
 ): string {
-  const ordered = [...new Set(knownSensitiveValues)]
-    .filter((value) => typeof value === 'string' && value.length >= 3)
-    .sort((a, b) => b.length - a.length);
-  let cleaned = rawText;
-  for (const secret of ordered) {
-    if (cleaned.includes(secret)) {
-      cleaned = cleaned.split(secret).join(REDACTED_VALUE);
-    }
-  }
-  return cleaned;
+  return scrubSecretsFromText(rawText, knownSensitiveValues, { replacement: REDACTED_VALUE });
 }
 
 function scrubUnknownSecretsInternal(

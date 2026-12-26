@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { scrubSecretsFromText } from '@mini-butty/shared';
 import { RuntimeError } from './errors.js';
 import {
   isPlainObject,
@@ -157,26 +158,7 @@ export function isValidBoundedText(value: unknown, maxLength: number): value is 
 }
 
 export function scrubSensitiveText(text: string, getSecretValues?: () => Iterable<string>): string {
-  if (!getSecretValues) {
-    return text;
-  }
-  const secrets = new Set<string>();
-  for (const value of getSecretValues()) {
-    if (typeof value === 'string' && value.length >= 3) {
-      secrets.add(value);
-    }
-  }
-  if (secrets.size === 0) {
-    return text;
-  }
-  const ordered = [...secrets].sort((a, b) => b.length - a.length);
-  let scrubbed = text;
-  for (const secret of ordered) {
-    if (scrubbed.includes(secret)) {
-      scrubbed = scrubbed.split(secret).join('[REDACTED]');
-    }
-  }
-  return scrubbed;
+  return scrubSecretsFromText(text, getSecretValues);
 }
 
 function isStrictDenseArray(value: unknown): value is unknown[] {

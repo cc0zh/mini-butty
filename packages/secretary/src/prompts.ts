@@ -1,5 +1,6 @@
 import type { HostPromptConfig, HostToolInput, HostToolRegistration } from '@mini-butty/engine';
 import type { RuntimeHostSessionOptions, RuntimeToolContext } from '@mini-butty/runtime';
+import { createSecretValuesSupplier } from '@mini-butty/shared';
 import { SecretaryError } from './errors.js';
 import type {
   ReviewerInternalToolName,
@@ -235,25 +236,11 @@ export function buildWorkerRuntimeHostOptions(params: {
           }
           if (hasInjectedTools) {
             const extraSecrets = capabilities.redaction?.secretValues;
-            const combinedSecrets =
-              extraSecrets !== undefined || toolCtx.credentials !== undefined
-                ? () => {
-                    const out = new Set<string>();
-                    if (toolCtx.credentials) {
-                      for (const v of toolCtx.credentials.getSecretValues()) {
-                        out.add(v);
-                      }
-                    }
-                    if (extraSecrets !== undefined) {
-                      const vals =
-                        typeof extraSecrets === 'function' ? extraSecrets() : extraSecrets;
-                      for (const v of vals) {
-                        out.add(v);
-                      }
-                    }
-                    return out;
-                  }
-                : undefined;
+            const credStore = toolCtx.credentials;
+            const combinedSecrets = createSecretValuesSupplier([
+              credStore ? () => credStore.getSecretValues() : undefined,
+              extraSecrets,
+            ]);
             const injected: HostToolInput[] = [];
             if (askUserToolFactory) {
               injected.push(askUserToolFactory(toolCtx, combinedSecrets));

@@ -1,21 +1,24 @@
 import { randomUUID } from 'node:crypto';
 import {
-  closeSync,
   existsSync,
-  fsyncSync,
   mkdirSync,
-  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
-  renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve, sep, win32 } from 'node:path';
+import {
+  isPlainObject,
+  writeJsonAtomically as writeJsonAtomicallyShared,
+} from '@mini-butty/shared';
 import { SecretaryError } from './errors.js';
+
+export { isPlainObject };
+
 import type {
   PersistedFeedbackItem,
   PersistedFollowUpCandidateRef,
@@ -174,14 +177,6 @@ const VALID_USER_DELIVERY_STATES = new Set<SecretaryUserDeliveryState>([
   'presented',
   'acknowledged',
 ]);
-
-export function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return false;
-  }
-  const proto = Object.getPrototypeOf(value) as unknown;
-  return proto === Object.prototype || proto === null;
-}
 
 function normalizePathKey(targetPath: string): string {
   const resolved = resolve(targetPath);
@@ -413,33 +408,9 @@ export function acquireSecretaryLock(dataDir: string): SecretaryLockHandle {
 }
 
 export function writeJsonAtomically(targetPath: string, data: unknown): void {
-  const dir = resolve(targetPath, '..');
-  const fileName = targetPath.slice(dir.length + 1) || 'store.json';
-  const tempPath = join(dir, `.${fileName}.tmp-${process.pid}-${randomUUID()}`);
-  const encoded = `${JSON.stringify(data, null, 2)}\n`;
-  let fd: number | undefined;
   try {
-    fd = openSync(tempPath, 'w');
-    writeFileSync(fd, encoded, 'utf8');
-    fsyncSync(fd);
-    closeSync(fd);
-    fd = undefined;
-    renameSync(tempPath, targetPath);
+    writeJsonAtomicallyShared(targetPath, data);
   } catch (error) {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd);
-      } catch {
-        // ignore close error
-      }
-    }
-    try {
-      if (existsSync(tempPath)) {
-        unlinkSync(tempPath);
-      }
-    } catch {
-      // ignore temp cleanup error
-    }
     throw new SecretaryError(
       'WRITE_FAILED',
       `Failed to atomically write "${targetPath}": ${error instanceof Error ? error.message : String(error)}`,

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
+import { collectSecretValues } from '@mini-butty/shared';
 import { DEFAULT_MAGPIE_CONTEXT_WINDOW } from '../magpie.js';
 import {
   createEngineSessionInternal,
@@ -402,17 +403,8 @@ export async function createExecutionHostSession(
     };
 
     const syncRegisteredSecrets = (): void => {
-      if (!registeredSecretSource) {
-        return;
-      }
-      const secrets =
-        typeof registeredSecretSource === 'function'
-          ? registeredSecretSource()
-          : registeredSecretSource;
-      for (const secret of secrets) {
-        if (typeof secret === 'string' && secret.length >= 3) {
-          knownSensitiveValues.add(secret);
-        }
+      for (const secret of collectSecretValues([registeredSecretSource])) {
+        knownSensitiveValues.add(secret);
       }
     };
     syncRegisteredSecrets();

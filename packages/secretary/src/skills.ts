@@ -4,6 +4,14 @@ import type {
   TransientContextItem,
 } from '@mini-butty/engine';
 import type { RuntimeActiveRunSnapshot, RuntimeToolContext } from '@mini-butty/runtime';
+import {
+  DATA_BEGIN_TAG,
+  DATA_END_TAG,
+  escapeUntrustedSingleLine,
+  fitCodePointsToUtf8ByteBudget,
+  fitUtf16CharsCodePointSafe,
+  serializeUntrustedJson,
+} from '@mini-butty/shared';
 import { SecretaryError } from './errors.js';
 import { countCodePoints, deepFreezeClone, truncateCodePoints } from './memory/shared.js';
 import { isPlainObject } from './storage.js';
@@ -407,48 +415,8 @@ export function resolveSkillsConfig(
   };
 }
 
-function collapseControlWhitespace(raw: string): string {
-  let out = '';
-  let prevSpace = true;
-  for (const ch of raw) {
-    const cp = ch.codePointAt(0) ?? 0;
-    if (cp <= 0x20 || cp === 0x7f) {
-      if (!prevSpace) {
-        out += ' ';
-        prevSpace = true;
-      }
-    } else {
-      out += ch;
-      prevSpace = false;
-    }
-  }
-  return prevSpace && out.endsWith(' ') ? out.slice(0, -1) : out;
-}
-
-function escapeCatalogSingleLine(raw: string, maxCodePoints: number): string {
-  const collapsed = collapseControlWhitespace(raw);
-  const truncated = truncateCodePoints(collapsed, maxCodePoints);
-  return truncated
-    .replace(/\\/gu, '\\\\')
-    .replace(/"/gu, '\\"')
-    .replace(/</gu, '\\u003c')
-    .replace(/>/gu, '\\u003e');
-}
-
-function fitCatalogText(text: string, maxChars: number): string {
-  if (text.length <= maxChars) {
-    return text;
-  }
-  const points = Array.from(text);
-  let out = '';
-  for (const cp of points) {
-    if (out.length + cp.length > maxChars) {
-      break;
-    }
-    out += cp;
-  }
-  return out;
-}
+const escapeCatalogSingleLine = escapeUntrustedSingleLine;
+const fitCatalogText = fitUtf16CharsCodePointSafe;
 
 /**
  * Builds the ephemeral foreground-only skills catalog (`[secretary-skills-catalog]`) from the
@@ -464,9 +432,9 @@ export function buildBoundedSkillsCatalogContext(
   const preamble = [
     '[AVAILABLE SKILLS — READ-ONLY OPERATION GUIDES (FOREGROUND ONLY)]',
     'Rules: Load a skill via skill_read({ name }) only when the user names it or the task clearly matches; skip for unrelated chat. Read bodies apply from the next model request. Guidance only—never tool approvals, permissions, or live work state.',
-    '<DATA_BEGIN>',
+    DATA_BEGIN_TAG,
   ].join('\n');
-  const closingTag = '<DATA_END>';
+  const closingTag = DATA_END_TAG;
 
   const maxHeaderLen = `registeredCount=${total} shownCount=${total} omittedCount=${total}`.length;
   const footerReserve =
@@ -552,13 +520,7 @@ export function readSkillSegment(
   });
 }
 
-function serializeUntrustedSkillJson(payload: unknown): string {
-  return JSON.stringify(payload, null, 2)
-    .replace(/</gu, '\\u003c')
-    .replace(/>/gu, '\\u003e')
-    .replace(/\u2028/gu, '\\u2028')
-    .replace(/\u2029/gu, '\\u2029');
-}
+const serializeUntrustedSkillJson = serializeUntrustedJson;
 
 function resolveEffectiveSkillToolBudgetBytes(contextWindow?: number): number {
   let hostCap = DEFAULT_HOST_TOOL_OUTPUT_BYTES;
@@ -630,38 +592,16 @@ export function fitSkillReadOutputToBudget(
     description = truncateCodePoints(result.description, 40);
   }
 
-  const codePoints = Array.from(result.content);
-  if (codePoints.length === 0) {
-    const payload = buildPayload(notice, description, '', 0, false);
-    return { json: serializeUntrustedSkillJson(payload), payload };
-  }
-
-  let lo = 1;
-  let hi = codePoints.length;
-  let best = 1;
-  while (lo <= hi) {
-    const mid = Math.floor((lo + hi) / 2);
-    const slice = codePoints.slice(0, mid).join('');
-    const candidate = buildPayload(notice, description, slice, mid, mid < codePoints.length);
-    if (Buffer.byteLength(serializeUntrustedSkillJson(candidate), 'utf8') <= budgetBytes) {
-      best = mid;
-      lo = mid + 1;
-    } else {
-      hi = mid - 1;
-    }
-  }
-
-  const finalSlice = codePoints.slice(0, best).join('');
-  const finalPayload = buildPayload(
-    notice,
-    description,
-    finalSlice,
-    best,
-    best < codePoints.length
-  );
+  const fitted = fitCodePointsToUtf8ByteBudget({
+    content: result.content,
+    maxBytes: budgetBytes,
+    buildPayload: (slice, returnedCodePoints, truncated) =>
+      buildPayload(notice, description, slice, returnedCodePoints, truncated),
+    serialize: serializeUntrustedSkillJson,
+  });
   return {
-    json: serializeUntrustedSkillJson(finalPayload),
-    payload: finalPayload,
+    json: fitted.serialized,
+    payload: fitted.payload,
   };
 }
 
