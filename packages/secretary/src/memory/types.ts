@@ -83,8 +83,46 @@ export interface MemoryStoreFile {
   readonly notes: readonly PersistedMemoryNote[];
 }
 
+export interface MemoryUserWriteApprovalRequest {
+  readonly requestId: string;
+  readonly action: 'create' | 'edit' | 'deprecate' | 'reactivate' | 'forget';
+  readonly targetAuthority: 'host_user';
+  readonly secretarySessionId: string;
+  readonly deliveryId: string;
+  readonly executionId?: string;
+  readonly runId: string;
+  readonly originalUserRequest: string;
+  readonly sawUntrustedWorkerContentInTurn: boolean;
+  readonly expectedStoreVersion?: number;
+  readonly memoryId?: string;
+  readonly expectedRevision?: number;
+  readonly existingNote?: MemoryNoteSummary;
+  readonly proposedCreate?: MemoryCreateInput;
+  readonly proposedUpdate?: MemoryUpdateInput;
+  readonly proposedForget?: MemoryForgetInput;
+}
+
+export type MemoryUserWriteApprovalDecision =
+  { readonly approved: true } | { readonly approved: false; readonly reason?: string };
+
+export type MemoryUserWriteAuthorizer = (
+  request: MemoryUserWriteApprovalRequest,
+  signal: AbortSignal
+) => MemoryUserWriteApprovalDecision | Promise<MemoryUserWriteApprovalDecision>;
+
+export interface SecretaryForegroundMemoryConfig {
+  readonly enabled?: boolean;
+  readonly contextBudget?: MemoryBuildContextOptions;
+  readonly authorizeUserWrite?: MemoryUserWriteAuthorizer;
+}
+
 export interface SecretaryMemoryConfig {
   readonly enabled?: boolean;
+  /**
+   * Explicit opt-in for exposing bounded memory context and `memory_*` tools to trusted
+   * foreground user turns on the primary Secretary session. Default: `false` (host-only).
+   */
+  readonly foregroundModel?: boolean | SecretaryForegroundMemoryConfig;
 }
 
 export type MemoryUnavailableCause = 'STORE_CORRUPT' | 'VERSION_UNSUPPORTED' | 'LOAD_FAILED';

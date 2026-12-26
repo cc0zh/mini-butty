@@ -1,4 +1,4 @@
-# @mini-butty/secretary (Stage M4.5 + M5.1 + M5.2)
+# @mini-butty/secretary (Stage M4.5 + M5.1 + M5.2 + M5.3)
 
 `@mini-butty/secretary` sits above `@mini-butty/runtime` and `@mini-butty/engine` public entrypoints to provide a minimal, recoverable Secretary-to-Worker coordination layer without duplicating Runtime's agent loop, memory FIFO queue, context projection, or introducing an independent Work state machine or message bus.
 
@@ -163,3 +163,29 @@ M5.2 adds host-only explicit BM25 full-text search (`app.memory.search`) and bou
     - Never leaks full `content` or `evidence`; truncates by Unicode code points; collapses control/newline characters and escapes quotes/backslashes/angle brackets inside `<DATA_BEGIN>..<DATA_END>` untrusted boundaries; omits whole lines rather than slicing metadata tags and reports `catalogOmittedCount` / `hasMoreCatalog`.
   - **Disabled / Corrupt / Closed Behavior**: `search` and `buildContext` follow M5.1 contracts (`MEMORY_DISABLED`, `MEMORY_UNAVAILABLE`, `SECRETARY_CLOSED`), leaving corrupt `memory.json` and M4 workflows unaffected.
   - **Out of Scope & Unverified Boundaries in M5.2**: Model memory tools (`memory_search`, `memory_read`, write-back), automatic prompt assembly/injection on `app.send()`, Worker/Reviewer memory, embeddings/BM25F/persistent indexes, and real-LLM behavioral evaluation (all deferred to M5.3).
+
+## M5.3 Foreground Secretary Memory Tools & Trusted Write Boundaries
+
+M5.3 connects M5.2's bounded resident profile/dynamic catalog and on-demand BM25 retrieval to trusted foreground user turns on the primary Secretary session via explicit opt-in (`memory: { enabled: true, foregroundModel: true | { ... } }`), keeping legacy `memory: true` strictly host-only.
+
+- **Explicit Opt-In & Privacy / Fault Isolation**:
+  - `memory: undefined | false`: Disabled (`MEMORY_DISABLED`), zero `memory.json` I/O, no memory context or tools.
+  - `memory: true` (or `{ enabled: true }`): Host-only (`app.memory.*` active; model receives no memory context, no memory prompt rules, and no `memory_*` tools).
+  - `memory: { enabled: true, foregroundModel: true | { enabled?, contextBudget?, authorizeUserWrite? } }`: Enables transient `[secretary-memory-context]` and `memory_search`, `memory_read`, `memory_write` **only** when `origin === 'user'` AND the memory store is available.
+  - When `memory.json` is corrupt/unavailable at `openSecretaryApp`, foreground memory tools and `[secretary-memory-context]` are omitted completely while `app.memory.status()` / `MEMORY_UNAVAILABLE` and all M4 workflows continue unaffected.
+  - `host_background` turns, Workers, and Reviewers never receive `[secretary-memory-context]` or `memory_*` tools (enforced via `SECRETARY_ALL_TOOL_NAMES` / `FORBIDDEN_WORKER_PROFILE_TOOL_SET`, `BACKGROUND_FORBIDDEN_TOOLS`, `resolveMainTurnToolVisibility`, `authorizeMainTool`, and runtime `activeRun.origin` checks).
+
+- **Transient Context Injection (`resolveMainTransientContext`)**:
+  - Appends `app.memory.buildContext(contextBudget)` after M4 `[secretary-work-index]`, `[secretary-pending-questions]`, and `[secretary-follow-ups]` without reducing M4 budgets or swallowing M4 errors.
+  - Injected only into the current run's ephemeral `<host_transient_context>` (never into system prompt, raw user message text, Pi JSONL, or compaction summaries). Remains stable across tool backfills within the same turn and refreshes on the next dequeued foreground turn. Zero automatic full-text search on user messages, zero embeddings/vectors.
+
+- **Three Foreground Memory Tools (`memory_search`, `memory_read`, `memory_write`)**:
+  - `memory_search`: Explicit BM25 search when `query` is provided or bounded catalog browsing (`query` omitted), with `category`, `scopeKind`, `topic`, `status`, `source`, `limit`, `offset` pagination. Bounded to `16 KiB` UTF-8 JSON with escaped `<`/`>`/`\u2028`/`\u2029`, guaranteed pagination advancement (`nextOffset` reflects actually returned items), and `untrustedDataNotice`.
+  - `memory_read`: Exact lookup by `memoryId` with optional `expectedRevision`, Unicode code-point `offset` & `limit`, `16 KiB` UTF-8 byte-safe fitting, and accurate `segment.nextOffset`.
+  - `memory_write`: Explicit `action` (`create | edit | deprecate | reactivate | forget`, no `upsert`), single write queue, CAS `expectedStoreVersion` / `expectedRevision`, M5.1 partial forgetting (`applicability: null`, `aliases: null`, `clearEvidence: true`), configured credential/secret rejection, and host-assigned `source` & `evidence` (model cannot supply `authority` or arbitrary `evidence`).
+
+- **Trusted Write Boundaries, Turn Observation Barrier & History Scope**:
+  - **Turn Observation & Same-Batch Barrier**: `create` binds the `storeVersion` observed in `[secretary-memory-context]` or a prior completed LLM step (`turn_end`), never sneaking a newer disk version; `edit`/`deprecate`/`reactivate`/`forget` require `(memoryId, expectedRevision)` observed in `[secretary-memory-context]` or a prior completed `turn_end` step of the current run (blocking same-batch `memory_read` + `memory_write` before `turn_end`).
+  - **Authority Separation & Host Approval Seam**: By default (`authorizeUserWrite` omitted), model writes run as `'observed'` authority only and cannot create, promote, edit, deprecate, reactivate, or forget `'user_explicit'` records (`MEMORY_AUTHORITY_FORBIDDEN`). When configured, `authorizeUserWrite(request, signal)` binds the exact `deliveryId`, `runId`, `executionId`, trusted `originalUserRequest`, action, target ID/revision/storeVersion, and proposed payload, enforces abort/close/turn-change cancellation and post-approval CAS without blocking `close()`, and denies `host_user` elevation if `read_work_result` already returned untrusted Worker body content in the same foreground turn (`sawUntrustedWorkerContentInTurn`; `list_works`/`get_work_status` metadata does not taint).
+  - **History & Forget Boundary**: `memory_write(action="forget")` permanently removes the note from `memory.json` (preventing resurrection of that `memoryId`), while normal tool-call arguments/results and prior conversation turns already recorded in Pi JSONL remain in session history and are not retroactively erased; deletion protection does not prevent learning a new note with a new `memoryId` if discussed again.
+  - **Out of Scope in M5.3**: M5.4 offline joint acceptance, Worker/Reviewer memory, background reflection, UI, and real-LLM behavioral evaluation.

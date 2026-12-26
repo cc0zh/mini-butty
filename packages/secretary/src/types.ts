@@ -59,9 +59,12 @@ export type SecretaryM44ToolName =
 export type SecretaryM45ToolName =
   'follow_up_create' | 'follow_up_update' | 'follow_up_cancel' | 'follow_up_list';
 
+export type SecretaryMemoryToolName = 'memory_search' | 'memory_read' | 'memory_write';
+
 export type ReviewerInternalToolName = 'submit_review_verdict';
 
-export type SecretaryAllToolName = SecretaryToolName | SecretaryM44ToolName | SecretaryM45ToolName;
+export type SecretaryAllToolName =
+  SecretaryToolName | SecretaryM44ToolName | SecretaryM45ToolName | SecretaryMemoryToolName;
 
 export type SecretaryStageSettlementStatus =
   'pending' | 'settled' | 'cancelled_pre_exec' | 'interrupted' | 'unsettled_unknown';

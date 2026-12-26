@@ -63,15 +63,24 @@ import {
   type MemoryStoreFile,
   type MemoryUnavailableCause,
   type MemoryUpdateInput,
+  type MemoryUserWriteAuthorizer,
   type MemoryWriteAuthority,
   type MemoryWriteOptions,
   type PersistedMemoryNote,
+  type SecretaryForegroundMemoryConfig,
   type SecretaryMemoryConfig,
   type SecretaryMemoryHandle,
 } from './types.js';
 
+export interface ResolvedForegroundMemoryConfig {
+  readonly enabled: boolean;
+  readonly contextBudget?: MemoryBuildContextOptions;
+  readonly authorizeUserWrite?: MemoryUserWriteAuthorizer;
+}
+
 export interface ResolvedMemoryConfig {
   readonly enabled: boolean;
+  readonly foregroundModel?: ResolvedForegroundMemoryConfig;
 }
 
 export interface MemoryStoreOptions {
@@ -86,7 +95,12 @@ const VALID_EVIDENCE_KINDS = new Set<MemoryEvidenceKind>([
   'external_ref',
 ]);
 
-const ALLOWED_MEMORY_CONFIG_KEYS = new Set(['enabled']);
+const ALLOWED_MEMORY_CONFIG_KEYS = new Set(['enabled', 'foregroundModel']);
+const ALLOWED_FOREGROUND_MEMORY_CONFIG_KEYS = new Set([
+  'enabled',
+  'contextBudget',
+  'authorizeUserWrite',
+]);
 const ALLOWED_CREATE_KEYS = new Set([
   'title',
   'summary',
@@ -154,14 +168,70 @@ const ALLOWED_PERSISTED_NOTE_KEYS = new Set([
 
 const MEMORY_ID_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9])?$/u;
 
-export function resolveMemoryConfig(
-  raw: boolean | SecretaryMemoryConfig | undefined
-): ResolvedMemoryConfig {
+function resolveForegroundMemoryConfig(
+  raw: boolean | SecretaryForegroundMemoryConfig | undefined
+): ResolvedForegroundMemoryConfig {
   if (raw === undefined || raw === false) {
     return { enabled: false };
   }
   if (raw === true) {
     return { enabled: true };
+  }
+  if (!isPlainObject(raw)) {
+    throw new SecretaryError(
+      'INVALID_CONFIG',
+      'memory.foregroundModel must be a boolean or a plain configuration object.'
+    );
+  }
+  for (const key of Object.keys(raw)) {
+    if (!ALLOWED_FOREGROUND_MEMORY_CONFIG_KEYS.has(key)) {
+      throw new SecretaryError(
+        'INVALID_CONFIG',
+        `Unknown memory.foregroundModel option "${key}". Allowed keys: enabled, contextBudget, authorizeUserWrite.`
+      );
+    }
+  }
+  const enabled = raw.enabled === undefined ? true : raw.enabled;
+  if (typeof enabled !== 'boolean') {
+    throw new SecretaryError('INVALID_CONFIG', 'memory.foregroundModel.enabled must be a boolean.');
+  }
+  let contextBudget: MemoryBuildContextOptions | undefined;
+  if (raw.contextBudget !== undefined) {
+    try {
+      contextBudget = validateBuildContextOptions(raw.contextBudget as MemoryBuildContextOptions);
+    } catch (error) {
+      throw new SecretaryError(
+        'INVALID_CONFIG',
+        `Invalid memory.foregroundModel.contextBudget: ${error instanceof Error ? error.message : String(error)}`,
+        { cause: error }
+      );
+    }
+  }
+  let authorizeUserWrite: MemoryUserWriteAuthorizer | undefined;
+  if (raw.authorizeUserWrite !== undefined) {
+    if (typeof raw.authorizeUserWrite !== 'function') {
+      throw new SecretaryError(
+        'INVALID_CONFIG',
+        'memory.foregroundModel.authorizeUserWrite must be a function when provided.'
+      );
+    }
+    authorizeUserWrite = raw.authorizeUserWrite as MemoryUserWriteAuthorizer;
+  }
+  return {
+    enabled,
+    ...(contextBudget !== undefined ? { contextBudget } : {}),
+    ...(authorizeUserWrite !== undefined ? { authorizeUserWrite } : {}),
+  };
+}
+
+export function resolveMemoryConfig(
+  raw: boolean | SecretaryMemoryConfig | undefined
+): ResolvedMemoryConfig {
+  if (raw === undefined || raw === false) {
+    return { enabled: false, foregroundModel: { enabled: false } };
+  }
+  if (raw === true) {
+    return { enabled: true, foregroundModel: { enabled: false } };
   }
   if (!isPlainObject(raw)) {
     throw new SecretaryError(
@@ -173,7 +243,7 @@ export function resolveMemoryConfig(
     if (!ALLOWED_MEMORY_CONFIG_KEYS.has(key)) {
       throw new SecretaryError(
         'INVALID_CONFIG',
-        `Unknown memory option "${key}". Allowed keys: enabled.`
+        `Unknown memory option "${key}". Allowed keys: enabled, foregroundModel.`
       );
     }
   }
@@ -181,7 +251,16 @@ export function resolveMemoryConfig(
   if (typeof enabled !== 'boolean') {
     throw new SecretaryError('INVALID_CONFIG', 'memory.enabled must be a boolean.');
   }
-  return { enabled };
+  const foregroundModel = resolveForegroundMemoryConfig(
+    raw.foregroundModel as boolean | SecretaryForegroundMemoryConfig | undefined
+  );
+  if (!enabled && foregroundModel.enabled) {
+    throw new SecretaryError(
+      'INVALID_CONFIG',
+      'memory.foregroundModel cannot be enabled when memory.enabled is false.'
+    );
+  }
+  return { enabled, foregroundModel };
 }
 
 function validateBoundedMarkdownContent(
@@ -944,6 +1023,14 @@ export class MemoryStore {
         unavailableReason: error instanceof Error ? error.message : String(error),
       });
     }
+  }
+
+  isEnabled(): boolean {
+    return this.#enabled;
+  }
+
+  isAvailable(): boolean {
+    return this.#available;
   }
 
   createHostHandle(): SecretaryMemoryHandle {

@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import type {
   EngineCompactOptions,
   EngineCompactResult,
+  EngineEvent,
   HostToolInput,
   HostToolRegistration,
   ToolExecutionPolicyContext,
@@ -14,6 +15,7 @@ import {
   type PersistedSessionSummary,
   type RuntimeDeliveryReceipt,
   type RuntimeEvent,
+  type RuntimeEventCallback,
   type RuntimeRunOrigin,
   type RuntimeSendOptions,
   type RuntimeSendResult,
@@ -52,12 +54,34 @@ import {
   type TurnObservedFollowUpSnapshot,
   toTurnObservedFollowUpSnapshot,
 } from './followUps.js';
+import { deepFreezeClone, toNoteSummary } from './memory/shared.js';
 import { MemoryStore, type ResolvedMemoryConfig, resolveMemoryConfig } from './memory/store.js';
-import type { SecretaryMemoryHandle } from './memory/types.js';
+import {
+  createSecretaryMemoryTools,
+  type MemoryToolCoordinator,
+  type MemoryToolReadParams,
+  type MemoryToolSearchOutcome,
+  type MemoryToolSearchParams,
+  type MemoryToolWriteOutcome,
+  type MemoryToolWriteParams,
+} from './memory/tools.js';
+import {
+  MAX_MEMORY_EVIDENCE_REFS,
+  type MemoryCreateInput,
+  type MemoryEditPatch,
+  type MemoryEvidenceRef,
+  type MemoryForgetInput,
+  type MemoryReadResult,
+  type MemoryUpdateInput,
+  type MemoryUserWriteApprovalRequest,
+  type MemoryWriteAuthority,
+  type SecretaryMemoryHandle,
+} from './memory/types.js';
 import {
   buildSecretaryHostPrompt,
   buildWorkerRuntimeHostOptions,
   SECRETARY_M45_TOOL_NAMES,
+  SECRETARY_MEMORY_TOOL_NAMES,
   SECRETARY_TOOL_NAMES,
 } from './prompts.js';
 import {
@@ -189,7 +213,10 @@ const BACKGROUND_FORBIDDEN_TOOLS = new Set<string>([
   'follow_up_create',
   'follow_up_update',
   'follow_up_cancel',
+  ...SECRETARY_MEMORY_TOOL_NAMES,
 ]);
+
+const SECRETARY_MEMORY_TOOL_SET = new Set<string>(SECRETARY_MEMORY_TOOL_NAMES);
 
 interface ActiveBackgroundTurn {
   readonly executionId?: string;
@@ -223,6 +250,12 @@ interface ActiveMainTurn {
   readonly delegationSlotByToolCallId: Map<string, DelegationOrderSlot>;
   hadExplicitFocusBeforeTurn: boolean;
   focusUpdatedByTurn: boolean;
+  seenMemoryStoreVersion?: number | undefined;
+  readonly seenMemoryNotes: Map<string, number>;
+  stagedMemoryStoreVersion?: number | undefined;
+  readonly stagedMemoryNotes: Map<string, number>;
+  sawUntrustedWorkerContent: boolean;
+  readonly activeMemoryApprovalControllers: Set<AbortController>;
 }
 
 function validateWorkerProfiles(raw: unknown): WorkerProfileRegistry {
@@ -330,8 +363,10 @@ class SecretaryAppImpl implements SecretaryApp {
   readonly #questionConfig: ResolvedQuestionRoutingConfig;
   readonly #followUpsConfig: ResolvedFollowUpConfig;
   readonly #followUpManager: FollowUpManager;
+  readonly #memoryConfig: ResolvedMemoryConfig;
   readonly #memoryStore: MemoryStore;
   readonly #memoryHandle: SecretaryMemoryHandle;
+  readonly #pendingMemoryApprovals = new Set<AbortController>();
 
   #mainSession: RuntimeSession;
   readonly #openWorkers = new Map<string, RuntimeSession>();
@@ -385,6 +420,7 @@ class SecretaryAppImpl implements SecretaryApp {
     readonly proactiveConfig: ResolvedProactiveFeedbackConfig;
     readonly questionConfig: ResolvedQuestionRoutingConfig;
     readonly followUpsConfig: ResolvedFollowUpConfig;
+    readonly memoryConfig: ResolvedMemoryConfig;
     readonly memoryStore: MemoryStore;
     readonly subscribeFirst: (handler: (event: RuntimeEvent) => void) => () => void;
   }) {
@@ -411,6 +447,7 @@ class SecretaryAppImpl implements SecretaryApp {
       this.#createFollowUpHostAdapter(),
       this.#followUpsConfig
     );
+    this.#memoryConfig = params.memoryConfig;
     this.#memoryStore = params.memoryStore;
     this.#memoryHandle = params.memoryStore.createHostHandle();
     this.#unsubscribe = params.subscribeFirst((event) => this.#onRuntimeEvent(event));
@@ -1483,6 +1520,10 @@ class SecretaryAppImpl implements SecretaryApp {
             delegationSlotByToolCallId: new Map<string, DelegationOrderSlot>(),
             hadExplicitFocusBeforeTurn: Boolean(this.#store.getSnapshot().focusedSessionId),
             focusUpdatedByTurn: false,
+            seenMemoryNotes: new Map<string, number>(),
+            stagedMemoryNotes: new Map<string, number>(),
+            sawUntrustedWorkerContent: false,
+            activeMemoryApprovalControllers: new Set<AbortController>(),
           };
         }
       } else if (
@@ -1517,6 +1558,7 @@ class SecretaryAppImpl implements SecretaryApp {
         }
         if (event.kind === 'prompt' && event.deliveryId) {
           if (this.#activeMainTurn?.deliveryId === event.deliveryId) {
+            this.#abortTurnMemoryApprovals(this.#activeMainTurn);
             this.#settleTurnDelegationSlots(this.#activeMainTurn);
             this.#activeMainTurn = undefined;
           }
@@ -1556,6 +1598,7 @@ class SecretaryAppImpl implements SecretaryApp {
           this.#activeMainOrigin = undefined;
         }
         if (this.#activeMainTurn?.deliveryId === event.deliveryId) {
+          this.#abortTurnMemoryApprovals(this.#activeMainTurn);
           this.#settleTurnDelegationSlots(this.#activeMainTurn);
           this.#activeMainTurn = undefined;
           this.#activeMainOrigin = undefined;
@@ -3369,7 +3412,15 @@ class SecretaryAppImpl implements SecretaryApp {
         this.#assertOpen();
         const worker = await this.#requireOwnedWorker(sessionId);
         this.#recordObservedWorkers([worker]);
-        return this.#resolveWorkResult(worker, options);
+        const result = await this.#resolveWorkResult(worker, options);
+        if (
+          this.#activeMainTurn &&
+          this.#activeMainOrigin === 'user' &&
+          (result.messages.length > 0 || result.goalResult !== undefined)
+        ) {
+          this.#activeMainTurn.sawUntrustedWorkerContent = true;
+        }
+        return result;
       },
 
       continueWork: async (params: ContinueWorkToolParams): Promise<ContinueWorkToolResult> => {
@@ -4896,6 +4947,590 @@ class SecretaryAppImpl implements SecretaryApp {
     });
   }
 
+  #isForegroundMemoryActiveForOrigin(origin: RuntimeRunOrigin | undefined): boolean {
+    return (
+      origin === 'user' &&
+      this.#memoryConfig.enabled &&
+      this.#memoryConfig.foregroundModel?.enabled === true &&
+      this.#memoryStore.isAvailable()
+    );
+  }
+
+  #abortTurnMemoryApprovals(turn: ActiveMainTurn): void {
+    for (const controller of turn.activeMemoryApprovalControllers) {
+      if (!controller.signal.aborted) {
+        controller.abort();
+      }
+      this.#pendingMemoryApprovals.delete(controller);
+    }
+    turn.activeMemoryApprovalControllers.clear();
+  }
+
+  #onMainEngineEvent(deliveryId: string, event: EngineEvent): void {
+    const turn = this.#activeMainTurn;
+    if (!turn || turn.deliveryId !== deliveryId) {
+      return;
+    }
+    if (event.type === 'turn_end') {
+      if (turn.stagedMemoryStoreVersion !== undefined) {
+        turn.seenMemoryStoreVersion = turn.stagedMemoryStoreVersion;
+        turn.stagedMemoryStoreVersion = undefined;
+      }
+      for (const [memoryId, revision] of turn.stagedMemoryNotes.entries()) {
+        turn.seenMemoryNotes.set(memoryId, revision);
+      }
+      turn.stagedMemoryNotes.clear();
+    }
+  }
+
+  #getMemorySecretValues(): string[] {
+    const secrets = new Set<string>();
+    const addSecret = (val: string | undefined) => {
+      if (typeof val === 'string' && val.length >= 5) {
+        secrets.add(val);
+      }
+    };
+    addSecret(this.#options.magpie.apiKey);
+    addSecret(this.#options.workerMagpie?.apiKey);
+    for (const profile of Object.values(this.#workerProfiles)) {
+      try {
+        const caps = profile.buildSessionCapabilities({
+          projectId: this.#projectId,
+          workspace: this.#workspace,
+          sessionId: 'memory-secret-inspect',
+          mode: 'open',
+        });
+        if (caps.credentials) {
+          for (const val of caps.credentials.getSecretValues()) {
+            addSecret(val);
+          }
+        }
+        if (caps.redaction?.secretValues) {
+          const vals =
+            typeof caps.redaction.secretValues === 'function'
+              ? caps.redaction.secretValues()
+              : caps.redaction.secretValues;
+          for (const val of vals) {
+            addSecret(val);
+          }
+        }
+      } catch {
+        // Ignore profile inspection errors here; worker authorization enforces profile validity separately.
+      }
+    }
+    return [...secrets];
+  }
+
+  #assertNoConfiguredSecrets(fields: readonly (string | undefined)[]): void {
+    const secrets = this.#getMemorySecretValues();
+    if (secrets.length === 0) {
+      return;
+    }
+    for (const field of fields) {
+      if (typeof field !== 'string' || field.length === 0) {
+        continue;
+      }
+      for (const secret of secrets) {
+        if (field.includes(secret)) {
+          throw new SecretaryError(
+            'MEMORY_INVALID_INPUT',
+            'Memory fields must not contain configured credentials or secret values.'
+          );
+        }
+      }
+    }
+  }
+
+  #requireActiveForegroundMemoryTurn(
+    activeRun?: Parameters<MemoryToolCoordinator['searchOrBrowse']>[0]['activeRun']
+  ): ActiveMainTurn {
+    this.#assertOpen();
+    if (this.#activeMainOrigin === 'host_background' || activeRun?.origin === 'host_background') {
+      throw new SecretaryError(
+        'BACKGROUND_FORBIDDEN',
+        'Background processing turns cannot access foreground memory tools.'
+      );
+    }
+    if (!this.#memoryConfig.enabled || this.#memoryConfig.foregroundModel?.enabled !== true) {
+      throw new SecretaryError('MEMORY_DISABLED', 'Foreground model memory access is disabled.');
+    }
+    if (!this.#memoryStore.isAvailable()) {
+      throw new SecretaryError('MEMORY_UNAVAILABLE', 'Personal memory store is unavailable.');
+    }
+    const turn = this.#activeMainTurn;
+    if (
+      activeRun?.origin !== 'user' ||
+      this.#activeMainOrigin !== 'user' ||
+      !turn ||
+      activeRun.deliveryId !== turn.deliveryId ||
+      activeRun.runId !== turn.runId
+    ) {
+      throw new SecretaryError(
+        'MEMORY_AUTHORITY_FORBIDDEN',
+        'Memory tools require an active trusted foreground user turn.'
+      );
+    }
+    return turn;
+  }
+
+  async #requestTrustedUserWriteApproval(params: {
+    readonly turn: ActiveMainTurn;
+    readonly request: MemoryUserWriteApprovalRequest;
+    readonly signal?: AbortSignal;
+  }): Promise<void> {
+    const { turn, request, signal } = params;
+    const authorizer = this.#memoryConfig.foregroundModel?.authorizeUserWrite;
+    if (!authorizer) {
+      throw new SecretaryError(
+        'MEMORY_AUTHORITY_FORBIDDEN',
+        'Model cannot grant host_user / user_explicit authority without a trusted host approval handler.'
+      );
+    }
+    if (turn.sawUntrustedWorkerContent) {
+      throw new SecretaryError(
+        'MEMORY_AUTHORITY_FORBIDDEN',
+        'Cannot elevate memory write to user_explicit after reading untrusted worker result content in the same foreground turn.'
+      );
+    }
+    if (signal?.aborted) {
+      throw new SecretaryError('MEMORY_AUTHORITY_FORBIDDEN', 'Memory write approval aborted.');
+    }
+
+    const approvalController = new AbortController();
+    this.#pendingMemoryApprovals.add(approvalController);
+    turn.activeMemoryApprovalControllers.add(approvalController);
+
+    const onExternalAbort = () => {
+      if (!approvalController.signal.aborted) {
+        approvalController.abort();
+      }
+    };
+    signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+    try {
+      const decision = await new Promise<unknown>((resolve, reject) => {
+        if (approvalController.signal.aborted) {
+          reject(
+            new SecretaryError('MEMORY_AUTHORITY_FORBIDDEN', 'Memory write approval cancelled.')
+          );
+          return;
+        }
+        let settled = false;
+        const onAbort = () => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          reject(
+            new SecretaryError(
+              this.#closed ? 'SECRETARY_CLOSED' : 'MEMORY_AUTHORITY_FORBIDDEN',
+              this.#closed
+                ? 'SecretaryApp closed while awaiting user-explicit memory approval.'
+                : 'Memory write approval cancelled or superseded by turn settlement.'
+            )
+          );
+        };
+        approvalController.signal.addEventListener('abort', onAbort, { once: true });
+
+        Promise.resolve()
+          .then(() => authorizer(request, approvalController.signal))
+          .then(
+            (res) => {
+              if (settled) {
+                return;
+              }
+              settled = true;
+              approvalController.signal.removeEventListener('abort', onAbort);
+              resolve(res);
+            },
+            (err) => {
+              if (settled) {
+                return;
+              }
+              settled = true;
+              approvalController.signal.removeEventListener('abort', onAbort);
+              reject(
+                new SecretaryError(
+                  'MEMORY_AUTHORITY_FORBIDDEN',
+                  `Trusted host memory approval failed: ${err instanceof Error ? err.message : String(err)}`,
+                  { cause: err }
+                )
+              );
+            }
+          );
+      });
+
+      if (this.#closed) {
+        throw new SecretaryError('SECRETARY_CLOSED', 'SecretaryApp has been closed.');
+      }
+      if (approvalController.signal.aborted || signal?.aborted) {
+        throw new SecretaryError('MEMORY_AUTHORITY_FORBIDDEN', 'Memory write approval aborted.');
+      }
+      if (
+        this.#activeMainOrigin !== 'user' ||
+        this.#activeMainTurn !== turn ||
+        turn.sawUntrustedWorkerContent
+      ) {
+        throw new SecretaryError(
+          'MEMORY_AUTHORITY_FORBIDDEN',
+          'Foreground turn state changed before memory approval completed; late approval rejected.'
+        );
+      }
+      if (!isPlainObject(decision) || typeof decision.approved !== 'boolean') {
+        throw new SecretaryError(
+          'MEMORY_AUTHORITY_FORBIDDEN',
+          'Trusted host memory approval returned an invalid decision.'
+        );
+      }
+      if (decision.approved !== true) {
+        const reason =
+          typeof decision.reason === 'string' && decision.reason.trim().length > 0
+            ? decision.reason.trim()
+            : 'User-explicit memory write was denied by host approval.';
+        throw new SecretaryError('MEMORY_AUTHORITY_FORBIDDEN', reason);
+      }
+    } finally {
+      signal?.removeEventListener('abort', onExternalAbort);
+      turn.activeMemoryApprovalControllers.delete(approvalController);
+      this.#pendingMemoryApprovals.delete(approvalController);
+    }
+  }
+
+  createMemoryToolCoordinator(): MemoryToolCoordinator {
+    return {
+      searchOrBrowse: async (params: MemoryToolSearchParams): Promise<MemoryToolSearchOutcome> => {
+        const turn = this.#requireActiveForegroundMemoryTurn(params.activeRun);
+        if (params.query !== undefined) {
+          const result = await this.#memoryStore.search({
+            query: params.query,
+            ...(params.category !== undefined ? { category: params.category } : {}),
+            ...(params.scopeKind !== undefined ? { scopeKind: params.scopeKind } : {}),
+            ...(params.topic !== undefined ? { topic: params.topic } : {}),
+            ...(params.status !== undefined ? { status: params.status } : {}),
+            ...(params.source !== undefined ? { source: params.source } : {}),
+            ...(params.limit !== undefined ? { limit: params.limit } : {}),
+            ...(params.offset !== undefined ? { offset: params.offset } : {}),
+          });
+          turn.stagedMemoryStoreVersion = result.storeVersion;
+          for (const hit of result.items) {
+            turn.stagedMemoryNotes.set(hit.note.memoryId, hit.note.revision);
+          }
+          return { mode: 'bm25_search', result };
+        }
+        const result = await this.#memoryStore.query({
+          ...(params.category !== undefined ? { category: params.category } : {}),
+          ...(params.scopeKind !== undefined ? { scopeKind: params.scopeKind } : {}),
+          ...(params.topic !== undefined ? { topic: params.topic } : {}),
+          ...(params.status !== undefined ? { status: params.status } : {}),
+          ...(params.source !== undefined ? { source: params.source } : {}),
+          ...(params.limit !== undefined ? { limit: params.limit } : {}),
+          ...(params.offset !== undefined ? { offset: params.offset } : {}),
+        });
+        turn.stagedMemoryStoreVersion = result.storeVersion;
+        for (const note of result.items) {
+          turn.stagedMemoryNotes.set(note.memoryId, note.revision);
+        }
+        return { mode: 'catalog_browse', result };
+      },
+
+      readMemory: async (params: MemoryToolReadParams): Promise<MemoryReadResult> => {
+        const turn = this.#requireActiveForegroundMemoryTurn(params.activeRun);
+        const result = await this.#memoryStore.read(params.memoryId, {
+          ...(params.expectedRevision !== undefined
+            ? { expectedRevision: params.expectedRevision }
+            : {}),
+          ...(params.offset !== undefined ? { offset: params.offset } : {}),
+          ...(params.limit !== undefined ? { limit: params.limit } : {}),
+        });
+        if (!result) {
+          throw new SecretaryError(
+            'MEMORY_NOT_FOUND',
+            `Memory note "${params.memoryId}" was not found.`
+          );
+        }
+        turn.stagedMemoryStoreVersion = result.storeVersion;
+        turn.stagedMemoryNotes.set(result.memoryId, result.revision);
+        return result;
+      },
+
+      writeMemory: async (
+        params: MemoryToolWriteParams,
+        signal?: AbortSignal
+      ): Promise<MemoryToolWriteOutcome> => {
+        const turn = this.#requireActiveForegroundMemoryTurn(params.activeRun);
+        const activeRun = params.activeRun;
+        if (!activeRun) {
+          throw new SecretaryError(
+            'MEMORY_AUTHORITY_FORBIDDEN',
+            'Active foreground run snapshot is required.'
+          );
+        }
+
+        if (params.action === 'create') {
+          this.#assertNoConfiguredSecrets([
+            params.title,
+            params.summary,
+            params.content,
+            params.scope.kind === 'topic' ? params.scope.topic : undefined,
+            params.applicability,
+            ...(params.aliases ?? []),
+          ]);
+
+          if (turn.seenMemoryStoreVersion === undefined) {
+            throw new SecretaryError(
+              'MEMORY_CONFLICT',
+              'No observed storeVersion in current run; call memory_search before creating a note.'
+            );
+          }
+          if (
+            params.expectedStoreVersion !== undefined &&
+            params.expectedStoreVersion !== turn.seenMemoryStoreVersion
+          ) {
+            throw new SecretaryError(
+              'MEMORY_CONFLICT',
+              `expectedStoreVersion ${params.expectedStoreVersion} does not match observed storeVersion ${turn.seenMemoryStoreVersion} in this run.`
+            );
+          }
+          const boundStoreVersion = turn.seenMemoryStoreVersion;
+          const liveStatus = await this.#memoryStore.status();
+          if (liveStatus.storeVersion !== boundStoreVersion) {
+            throw new SecretaryError(
+              'MEMORY_CONFLICT',
+              `Memory store is at storeVersion ${liveStatus.storeVersion}, expected ${boundStoreVersion}. Refresh via memory_search before creating.`
+            );
+          }
+
+          const needsHostUser = params.source === 'user_explicit';
+          let authority: MemoryWriteAuthority = 'observed';
+          const trustedEvidence: MemoryEvidenceRef = {
+            kind: needsHostUser ? 'user_input' : 'session_message',
+            refId: activeRun.executionId ?? turn.executionId ?? turn.deliveryId,
+          };
+          const createInput: MemoryCreateInput = {
+            title: params.title,
+            summary: params.summary,
+            content: params.content,
+            category: params.category,
+            scope: params.scope,
+            source: needsHostUser ? 'user_explicit' : 'observed',
+            ...(params.applicability !== undefined ? { applicability: params.applicability } : {}),
+            ...(params.aliases !== undefined ? { aliases: [...params.aliases] } : {}),
+            evidence: [trustedEvidence],
+            expectedStoreVersion: boundStoreVersion,
+          };
+
+          if (needsHostUser) {
+            await this.#requestTrustedUserWriteApproval({
+              turn,
+              ...(signal !== undefined ? { signal } : {}),
+              request: deepFreezeClone({
+                requestId: randomUUID(),
+                action: 'create',
+                targetAuthority: 'host_user',
+                secretarySessionId: this.#secretarySessionId,
+                deliveryId: turn.deliveryId,
+                ...(activeRun.executionId !== undefined
+                  ? { executionId: activeRun.executionId }
+                  : {}),
+                runId: turn.runId,
+                originalUserRequest: turn.originalUserRequest,
+                sawUntrustedWorkerContentInTurn: turn.sawUntrustedWorkerContent,
+                expectedStoreVersion: boundStoreVersion,
+                proposedCreate: createInput,
+              }),
+            });
+            authority = 'host_user';
+          }
+
+          const note = await this.#memoryStore.createWithAuthority(authority, createInput);
+          turn.stagedMemoryStoreVersion = note.storeVersion;
+          turn.stagedMemoryNotes.set(note.memoryId, note.revision);
+          return { action: 'create', authorityUsed: authority, note };
+        }
+
+        const seenRev = turn.seenMemoryNotes.get(params.memoryId);
+        if (seenRev === undefined) {
+          throw new SecretaryError(
+            'MEMORY_CONFLICT',
+            `Memory note "${params.memoryId}" and its revision must be observed in a prior completed turn or context of this run before mutating.`
+          );
+        }
+        if (params.expectedRevision !== seenRev) {
+          throw new SecretaryError(
+            'MEMORY_CONFLICT',
+            `expectedRevision ${params.expectedRevision} for "${params.memoryId}" does not match observed revision ${seenRev} in this run.`
+          );
+        }
+
+        const existing = await this.#memoryStore.read(params.memoryId);
+        if (!existing) {
+          throw new SecretaryError(
+            'MEMORY_NOT_FOUND',
+            `Memory note "${params.memoryId}" was not found.`
+          );
+        }
+        if (existing.revision !== params.expectedRevision) {
+          throw new SecretaryError(
+            'MEMORY_CONFLICT',
+            `Memory note "${params.memoryId}" is at revision ${existing.revision}, expected ${params.expectedRevision}.`
+          );
+        }
+
+        if (params.action === 'edit') {
+          if (existing.status !== 'active') {
+            throw new SecretaryError(
+              'MEMORY_CONFLICT',
+              `Memory note "${params.memoryId}" is deprecated; reactivate it before editing.`
+            );
+          }
+          this.#assertNoConfiguredSecrets([
+            params.title,
+            params.summary,
+            params.content,
+            params.scope?.kind === 'topic' ? params.scope.topic : undefined,
+            params.applicability === null ? undefined : params.applicability,
+            ...(params.aliases === null || params.aliases === undefined ? [] : params.aliases),
+          ]);
+        } else if (params.action === 'deprecate') {
+          if (existing.status === 'deprecated') {
+            throw new SecretaryError(
+              'MEMORY_CONFLICT',
+              `Memory note "${params.memoryId}" is already deprecated.`
+            );
+          }
+          this.#assertNoConfiguredSecrets([params.reason]);
+        } else if (params.action === 'reactivate') {
+          if (existing.status !== 'deprecated') {
+            throw new SecretaryError(
+              'MEMORY_CONFLICT',
+              `Memory note "${params.memoryId}" is already active.`
+            );
+          }
+        }
+
+        const needsHostUser =
+          existing.source === 'user_explicit' ||
+          (params.action === 'edit' && params.source === 'user_explicit');
+        let authority: MemoryWriteAuthority = 'observed';
+
+        if (params.action === 'forget') {
+          const forgetInput: MemoryForgetInput = {
+            memoryId: params.memoryId,
+            expectedRevision: params.expectedRevision,
+          };
+          if (needsHostUser) {
+            await this.#requestTrustedUserWriteApproval({
+              turn,
+              ...(signal !== undefined ? { signal } : {}),
+              request: deepFreezeClone({
+                requestId: randomUUID(),
+                action: 'forget',
+                targetAuthority: 'host_user',
+                secretarySessionId: this.#secretarySessionId,
+                deliveryId: turn.deliveryId,
+                ...(activeRun.executionId !== undefined
+                  ? { executionId: activeRun.executionId }
+                  : {}),
+                runId: turn.runId,
+                originalUserRequest: turn.originalUserRequest,
+                sawUntrustedWorkerContentInTurn: turn.sawUntrustedWorkerContent,
+                memoryId: params.memoryId,
+                expectedRevision: params.expectedRevision,
+                existingNote: toNoteSummary(existing),
+                proposedForget: forgetInput,
+              }),
+            });
+            authority = 'host_user';
+          }
+          const result = await this.#memoryStore.forgetWithAuthority(authority, forgetInput);
+          turn.seenMemoryNotes.delete(params.memoryId);
+          turn.stagedMemoryNotes.delete(params.memoryId);
+          turn.stagedMemoryStoreVersion = result.storeVersion;
+          return { action: 'forget', authorityUsed: authority, result };
+        }
+
+        let updateInput: MemoryUpdateInput;
+        if (params.action === 'edit') {
+          const trustedEvidence: MemoryEvidenceRef = {
+            kind: needsHostUser ? 'user_input' : 'session_message',
+            refId: activeRun.executionId ?? turn.executionId ?? turn.deliveryId,
+          };
+          let nextEvidence: readonly MemoryEvidenceRef[] | null | undefined;
+          if (params.clearEvidence === true) {
+            nextEvidence = null;
+          } else if (
+            existing.evidence.length < MAX_MEMORY_EVIDENCE_REFS &&
+            !existing.evidence.some(
+              (ev) => ev.kind === trustedEvidence.kind && ev.refId === trustedEvidence.refId
+            )
+          ) {
+            nextEvidence = [...existing.evidence, trustedEvidence];
+          }
+          const patch: MemoryEditPatch = {
+            ...(params.title !== undefined ? { title: params.title } : {}),
+            ...(params.summary !== undefined ? { summary: params.summary } : {}),
+            ...(params.content !== undefined ? { content: params.content } : {}),
+            ...(params.category !== undefined ? { category: params.category } : {}),
+            ...(params.scope !== undefined ? { scope: params.scope } : {}),
+            ...(params.applicability !== undefined ? { applicability: params.applicability } : {}),
+            ...(params.aliases !== undefined ? { aliases: params.aliases } : {}),
+            ...(nextEvidence !== undefined ? { evidence: nextEvidence } : {}),
+            ...(params.source !== undefined ? { source: params.source } : {}),
+          };
+          updateInput = {
+            kind: 'edit',
+            memoryId: params.memoryId,
+            expectedRevision: params.expectedRevision,
+            patch,
+          };
+        } else if (params.action === 'deprecate') {
+          updateInput = {
+            kind: 'deprecate',
+            memoryId: params.memoryId,
+            expectedRevision: params.expectedRevision,
+            ...(params.reason !== undefined ? { reason: params.reason } : {}),
+          };
+        } else {
+          updateInput = {
+            kind: 'reactivate',
+            memoryId: params.memoryId,
+            expectedRevision: params.expectedRevision,
+          };
+        }
+
+        if (needsHostUser) {
+          await this.#requestTrustedUserWriteApproval({
+            turn,
+            ...(signal !== undefined ? { signal } : {}),
+            request: deepFreezeClone({
+              requestId: randomUUID(),
+              action: params.action,
+              targetAuthority: 'host_user',
+              secretarySessionId: this.#secretarySessionId,
+              deliveryId: turn.deliveryId,
+              ...(activeRun.executionId !== undefined
+                ? { executionId: activeRun.executionId }
+                : {}),
+              runId: turn.runId,
+              originalUserRequest: turn.originalUserRequest,
+              sawUntrustedWorkerContentInTurn: turn.sawUntrustedWorkerContent,
+              memoryId: params.memoryId,
+              expectedRevision: params.expectedRevision,
+              existingNote: toNoteSummary(existing),
+              proposedUpdate: updateInput,
+            }),
+          });
+          authority = 'host_user';
+        }
+
+        const note = await this.#memoryStore.updateWithAuthority(authority, updateInput);
+        turn.stagedMemoryStoreVersion = note.storeVersion;
+        turn.stagedMemoryNotes.set(note.memoryId, note.revision);
+        return { action: params.action, authorityUsed: authority, note };
+      },
+    };
+  }
+
   resolveMainTurnToolVisibility(
     ctx: RuntimeTransientContextResolveContext
   ): { readonly hiddenTools?: readonly string[] } | undefined {
@@ -4903,10 +5538,14 @@ class SecretaryAppImpl implements SecretaryApp {
     if (ctx.origin === 'host_background') {
       return { hiddenTools: [...BACKGROUND_FORBIDDEN_TOOLS] };
     }
+    const hiddenTools: string[] = [];
     if (this.#proactiveConfig.enabled) {
-      return { hiddenTools: ['silence_turn'] };
+      hiddenTools.push('silence_turn');
     }
-    return undefined;
+    if (!this.#isForegroundMemoryActiveForOrigin(ctx.origin)) {
+      hiddenTools.push(...SECRETARY_MEMORY_TOOL_NAMES);
+    }
+    return hiddenTools.length > 0 ? { hiddenTools } : undefined;
   }
 
   authorizeMainTool(ctx: ToolExecutionPolicyContext): ToolPolicyDecision {
@@ -4918,6 +5557,17 @@ class SecretaryAppImpl implements SecretaryApp {
       BACKGROUND_FORBIDDEN_TOOLS.has(ctx.toolName)
     ) {
       return { allowed: false, code: 'BACKGROUND_FORBIDDEN' };
+    }
+    if (SECRETARY_MEMORY_TOOL_SET.has(ctx.toolName)) {
+      if (this.#activeMainOrigin !== 'user' || !this.#activeMainTurn) {
+        return { allowed: false, code: 'MEMORY_AUTHORITY_FORBIDDEN' };
+      }
+      if (!this.#memoryConfig.enabled || this.#memoryConfig.foregroundModel?.enabled !== true) {
+        return { allowed: false, code: 'MEMORY_DISABLED' };
+      }
+      if (!this.#memoryStore.isAvailable()) {
+        return { allowed: false, code: 'MEMORY_UNAVAILABLE' };
+      }
     }
     return { allowed: true };
   }
@@ -5044,6 +5694,30 @@ class SecretaryAppImpl implements SecretaryApp {
       }
     }
 
+    if (this.#isForegroundMemoryActiveForOrigin(ctx.origin)) {
+      try {
+        const memSnap = await this.#memoryStore.buildContext(
+          this.#memoryConfig.foregroundModel?.contextBudget
+        );
+        items.push({
+          label: memSnap.label,
+          content: memSnap.text,
+        });
+        if (this.#activeMainTurn && this.#activeMainTurn.deliveryId === ctx.deliveryId) {
+          this.#activeMainTurn.seenMemoryStoreVersion = memSnap.storeVersion;
+          this.#activeMainTurn.seenMemoryNotes.clear();
+          for (const entry of memSnap.profileItems) {
+            this.#activeMainTurn.seenMemoryNotes.set(entry.memoryId, entry.revision);
+          }
+          for (const entry of memSnap.catalogItems) {
+            this.#activeMainTurn.seenMemoryNotes.set(entry.memoryId, entry.revision);
+          }
+        }
+      } catch {
+        // Isolate memory build/store faults: omit memory context only without disturbing M4 or foreground turns.
+      }
+    }
+
     return items;
   }
 
@@ -5089,10 +5763,16 @@ class SecretaryAppImpl implements SecretaryApp {
     if (insertedHere) {
       this.#trustedMainTurns.set(deliveryId, input);
     }
+    const callerOnEvent = options?.onEvent;
+    const wrappedOnEvent: RuntimeEventCallback = (event) => {
+      this.#onMainEngineEvent(deliveryId, event);
+      return callerOnEvent?.(event);
+    };
     try {
       const receipt = await this.#mainSession.deliver(input, {
         ...options,
         deliveryId,
+        onEvent: wrappedOnEvent,
       });
       if ((receipt.deduplicated || receipt.initialStatus === 'aborted') && insertedHere) {
         this.#trustedMainTurns.delete(deliveryId);
@@ -5550,6 +6230,15 @@ class SecretaryAppImpl implements SecretaryApp {
       return this.#closePromise;
     }
     this.#closed = true;
+    for (const controller of this.#pendingMemoryApprovals) {
+      if (!controller.signal.aborted) {
+        controller.abort();
+      }
+    }
+    this.#pendingMemoryApprovals.clear();
+    if (this.#activeMainTurn) {
+      this.#abortTurnMemoryApprovals(this.#activeMainTurn);
+    }
     this.#memoryStore.beginClose();
     if (this.#wakeupTimer !== undefined) {
       clearImmediate(this.#wakeupTimer);
@@ -5680,6 +6369,24 @@ async function initializeSecretarySessionAndApp(params: {
     listFollowUps: (o) => getFollowUpCoordinator().listFollowUps(o),
   };
 
+  const getMemoryCoordinator = (): MemoryToolCoordinator => {
+    if (!appRef) {
+      throw new SecretaryError('SECRETARY_CLOSED', 'Secretary not initialized.');
+    }
+    return appRef.createMemoryToolCoordinator();
+  };
+
+  const memoryCoordinatorProxy: MemoryToolCoordinator = {
+    searchOrBrowse: (p) => getMemoryCoordinator().searchOrBrowse(p),
+    readMemory: (p) => getMemoryCoordinator().readMemory(p),
+    writeMemory: (p, signal) => getMemoryCoordinator().writeMemory(p, signal),
+  };
+
+  const enableForegroundMemory =
+    base.memoryConfig.enabled &&
+    base.memoryConfig.foregroundModel?.enabled === true &&
+    memoryStore.isAvailable();
+
   const secretaryTools = createSecretaryTools(coordinatorProxy);
   const followUpTools = base.followUpsConfig.enabled
     ? createFollowUpTools(followUpCoordinatorProxy)
@@ -5693,6 +6400,9 @@ async function initializeSecretarySessionAndApp(params: {
   }
   if (base.followUpsConfig.enabled) {
     allowedMainTools.push(...SECRETARY_M45_TOOL_NAMES);
+  }
+  if (enableForegroundMemory) {
+    allowedMainTools.push(...SECRETARY_MEMORY_TOOL_NAMES);
   }
 
   const buildMainTools = (toolContext: RuntimeToolContext): readonly HostToolInput[] => {
@@ -5724,6 +6434,14 @@ async function initializeSecretarySessionAndApp(params: {
     if (base.followUpsConfig.enabled) {
       tools.push(...followUpTools);
     }
+    if (enableForegroundMemory) {
+      tools.push(
+        ...createSecretaryMemoryTools({
+          toolContext,
+          coordinator: memoryCoordinatorProxy,
+        })
+      );
+    }
     return tools;
   };
 
@@ -5738,6 +6456,7 @@ async function initializeSecretarySessionAndApp(params: {
     enableProactiveFeedback: base.proactiveConfig.enabled,
     enableQuestionRouting: base.questionConfig.enabled,
     enableFollowUps: base.followUpsConfig.enabled,
+    enableForegroundMemory,
   });
 
   const sessionOptions = {
@@ -5786,6 +6505,7 @@ async function initializeSecretarySessionAndApp(params: {
     proactiveConfig: base.proactiveConfig,
     questionConfig: base.questionConfig,
     followUpsConfig: base.followUpsConfig,
+    memoryConfig: base.memoryConfig,
     memoryStore,
     ...(base.defaultWorkerProfileRef !== undefined
       ? { defaultWorkerProfileRef: base.defaultWorkerProfileRef }
