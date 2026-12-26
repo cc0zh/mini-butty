@@ -1,4 +1,4 @@
-# @mini-butty/secretary (Stage M4.5 + M5.1)
+# @mini-butty/secretary (Stage M4.5 + M5.1 + M5.2)
 
 `@mini-butty/secretary` sits above `@mini-butty/runtime` and `@mini-butty/engine` public entrypoints to provide a minimal, recoverable Secretary-to-Worker coordination layer without duplicating Runtime's agent loop, memory FIFO queue, context projection, or introducing an independent Work state machine or message bus.
 
@@ -140,3 +140,26 @@ M5.1 introduces an opt-in, host-managed personal long-term memory store (`<dataD
   - `app.close()` immediately rejects new `app.memory` requests (`SECRETARY_CLOSED`), drains already-accepted writes before releasing `secretary.lock`, and blocks subsequent writes on closed instances; failed app initialization rolls back cleanly.
   - If `memory.json` is corrupt, unreadable, or has an unsupported `formatVersion`, `openSecretaryApp` leaves the file untouched, marks memory unavailable (`MEMORY_UNAVAILABLE` on operations, inspectable via `status()`), and never blocks M4 workflows.
   - **Out of Scope in M5.1**: Model memory tools, prompt auto-assembly, full-text/vector search, proactive extraction, Worker/Reviewer memory, UI, and erasing historical Pi transcripts.
+
+## M5.2 Host On-Demand BM25 Retrieval & Bounded Context
+
+M5.2 adds host-only explicit BM25 full-text search (`app.memory.search`) and bounded context snapshot construction (`app.memory.buildContext`) on top of M5.1 `MemoryStore` without altering `memory.json` format, M4 behavior, or model tools.
+
+- **On-Demand Standard BM25 Search (`app.memory.search(options)`)**:
+  - Uses merged-field standard Okapi/Lucene BM25 (`MEMORY_BM25_K1 = 1.2`, `MEMORY_BM25_B = 0.75`, non-negative `IDF = ln(1 + (N - df + 0.5) / (df + 0.5))`) over an in-memory inverted index built lazily per committed `storeVersion` from `title`, `summary`, `content`, `aliases`, `scope.topic`, and `applicability`. No extra index files are written to disk.
+  - Linear O(N) normalization & tokenization (`NFKC`, lowercasing, CJK/Kana bigrams + unigram boundaries without cross-field bigram leakage, whole + sub-token splitting for code identifiers such as `mini-butty`, `memory.json`, `camelCase`, `node22`, while avoiding `v1`/`v2` single-letter noise and preserving meaningful short words such as `Go`).
+  - Rejects empty/whitespace/NUL/overlong (`> 1,000` code points) queries and invalid filter/pagination params with `MEMORY_INVALID_INPUT`. Non-empty punctuation/emoji-only queries safely return `0` hits (`items: []`). Zero hits return empty results without padding.
+  - Defaults to `status: 'active'`, `limit: 20` (`1..100`), `offset: 0`, and supports `category`, `scopeKind`, `topic`, `status`, and `source` filters. Ties break deterministically by `updatedAt` desc -> `createdAt` desc -> `memoryId` asc.
+  - Returns bounded `MemoryNoteSummary` hits (`score`, `matchedTerms`, `note` without `content`); callers fetch full bodies via `app.memory.read(memoryId, { expectedRevision })`.
+
+- **Bounded Resident Profile & Dynamic Catalog (`app.memory.buildContext(options?)`)**:
+  - Builds an immutable, deeply frozen `MemoryContextSnapshot` (`label: 'secretary-memory-context'`) from the current committed snapshot without taking user text or triggering retrieval side effects. Reuses the cached snapshot while `storeVersion` and budget match, and reflects committed mutations immediately on the next call.
+  - **Default Budgets** (configurable per call up to hard caps without restricting store writes):
+    - Resident profile: `DEFAULT_MEMORY_CONTEXT_PROFILE_ITEMS = 6` (`max 12`), `DEFAULT_MEMORY_CONTEXT_PROFILE_CHARS = 1,600` (`max 3,200`).
+    - Dynamic catalog: `DEFAULT_MEMORY_CONTEXT_CATALOG_ITEMS = 16` (`max 40`), `DEFAULT_MEMORY_CONTEXT_CATALOG_CHARS = 2,400` (`max 4,800`).
+  - **Strict Isolation & Formatting Guards**:
+    - Only `active`, `general`, unconditional (`applicability === undefined`), `user_explicit`, non-`experience` notes enter `profileItems` (ordered `profile -> preference -> rule -> decision`, then newest first).
+    - `topic` notes, conditional notes, `observed` notes, `experience` notes, and overflowed profile candidates enter `catalogItems` (deduplicated against `profileItems`) with explicit `scope`, `conditional`, `if="..."`, and `source` metadata preserved intact before truncated fields.
+    - Never leaks full `content` or `evidence`; truncates by Unicode code points; collapses control/newline characters and escapes quotes/backslashes/angle brackets inside `<DATA_BEGIN>..<DATA_END>` untrusted boundaries; omits whole lines rather than slicing metadata tags and reports `catalogOmittedCount` / `hasMoreCatalog`.
+  - **Disabled / Corrupt / Closed Behavior**: `search` and `buildContext` follow M5.1 contracts (`MEMORY_DISABLED`, `MEMORY_UNAVAILABLE`, `SECRETARY_CLOSED`), leaving corrupt `memory.json` and M4 workflows unaffected.
+  - **Out of Scope & Unverified Boundaries in M5.2**: Model memory tools (`memory_search`, `memory_read`, write-back), automatic prompt assembly/injection on `app.send()`, Worker/Reviewer memory, embeddings/BM25F/persistent indexes, and real-LLM behavioral evaluation (all deferred to M5.3).

@@ -227,6 +227,48 @@ async function assertMatchesModel(app: SecretaryApp, model: MemoryReferenceModel
     expect(actual?.aliases).toEqual(ref.aliases);
     expect(actual?.source).toBe(ref.source);
   }
+
+  // M5.2 bounded context & BM25 search equivalence against reference model
+  const ctx = await app.memory.buildContext();
+  expect(ctx.storeVersion).toBe(model.storeVersion);
+  expect(ctx.totalActiveCount).toBe(expectedActive);
+  expect(ctx.profileItems.length + ctx.catalogItems.length + ctx.catalogOmittedCount).toBe(
+    expectedActive
+  );
+  const seenCtxIds = new Set<string>();
+  for (const item of ctx.profileItems) {
+    expect(seenCtxIds.has(item.memoryId)).toBe(false);
+    seenCtxIds.add(item.memoryId);
+    const ref = model.notes.get(item.memoryId);
+    expect(ref?.status).toBe('active');
+    expect(ref?.revision).toBe(item.revision);
+    expect(ref?.scope.kind).toBe('general');
+    expect(ref?.applicability).toBeUndefined();
+    expect(ref?.source).toBe('user_explicit');
+  }
+  for (const item of ctx.catalogItems) {
+    expect(seenCtxIds.has(item.memoryId)).toBe(false);
+    seenCtxIds.add(item.memoryId);
+    const ref = model.notes.get(item.memoryId);
+    expect(ref?.status).toBe('active');
+    expect(ref?.revision).toBe(item.revision);
+    expect(ref?.source).toBe(item.source);
+  }
+
+  for (const ref of model.notes.values()) {
+    const activeHits = await app.memory.search({ query: ref.title, limit: 100 });
+    expect(activeHits.storeVersion).toBe(model.storeVersion);
+    const matchedActive = activeHits.items.find((h) => h.note.memoryId === ref.memoryId);
+    if (ref.status === 'active') {
+      expect(matchedActive?.note.revision).toBe(ref.revision);
+    } else {
+      expect(matchedActive).toBeUndefined();
+      const allHits = await app.memory.search({ query: ref.title, status: 'all', limit: 100 });
+      expect(allHits.items.find((h) => h.note.memoryId === ref.memoryId)?.note.revision).toBe(
+        ref.revision
+      );
+    }
+  }
 }
 
 function permutations<T>(items: readonly T[]): T[][] {

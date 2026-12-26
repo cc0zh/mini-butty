@@ -187,6 +187,15 @@ describe('[Contract / M5.1] Real Pi SDK + Mock Magpie compatibility, tool isolat
       // Enabling memory: true must NOT inject any memory tools into Secretary wire tools
       const latestTools = observedWireToolSets.at(-1);
       expect(latestTools).toEqual([...SECRETARY_TOOL_NAMES].sort());
+
+      // M5.2 explicit host search & buildContext operate cleanly alongside M4 chat without auto-injection
+      const searchRes = await appOn.memory.search({ query: 'Concurrent' });
+      expect(searchRes.total).toBe(1);
+      expect(searchRes.items[0]?.note.memoryId).toBe(note.memoryId);
+      const ctx = await appOn.memory.buildContext();
+      expect(ctx.totalActiveCount).toBe(1);
+      expect(ctx.profileItems.map((i) => i.memoryId)).toEqual([note.memoryId]);
+
       await appOn.close();
 
       // 3. Corrupt memory.json -> reopen with memory: true isolates memory while M4 chat & delegation remain unblocked

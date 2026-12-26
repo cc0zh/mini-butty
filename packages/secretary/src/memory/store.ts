@@ -3,6 +3,28 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { SecretaryError } from '../errors.js';
 import { isPlainObject, writeJsonAtomically } from '../storage.js';
+import { buildMemoryContextSnapshot, validateBuildContextOptions } from './context.js';
+import {
+  buildMemorySearchIndex,
+  executeMemorySearch,
+  type MemorySearchIndex,
+  validateMemorySearchOptions,
+} from './search.js';
+import {
+  assertAllowedKeys,
+  countCodePoints,
+  deepFreezeClone,
+  matchesMemoryFilters,
+  type ParsedMemoryFilterAndPage,
+  parseMemoryFilterAndPageOptions,
+  toNoteSummary,
+  VALID_STATUSES,
+  validateBoundedTrimmedText,
+  validateCategory,
+  validateNonNegativeSafeInt,
+  validatePositiveSafeInt,
+  validateSource,
+} from './shared.js';
 import {
   DEFAULT_MEMORY_QUERY_LIMIT,
   MAX_MEMORY_ALIAS_CODE_POINTS,
@@ -19,6 +41,8 @@ import {
   MAX_MEMORY_TOPIC_CODE_POINTS,
   MEMORY_STORE_FILENAME,
   MEMORY_STORE_FORMAT_VERSION,
+  type MemoryBuildContextOptions,
+  type MemoryContextSnapshot,
   type MemoryCreateInput,
   type MemoryEvidenceKind,
   type MemoryEvidenceRef,
@@ -28,12 +52,13 @@ import {
   type MemoryNoteCategory,
   type MemoryNoteSource,
   type MemoryNoteStatus,
-  type MemoryNoteSummary,
   type MemoryQueryOptions,
   type MemoryQueryResult,
   type MemoryReadOptions,
   type MemoryReadResult,
   type MemoryScope,
+  type MemorySearchOptions,
+  type MemorySearchResult,
   type MemoryStatus,
   type MemoryStoreFile,
   type MemoryUnavailableCause,
@@ -53,15 +78,6 @@ export interface MemoryStoreOptions {
   readonly writeJson?: (targetPath: string, data: unknown) => void;
 }
 
-const VALID_CATEGORIES = new Set<MemoryNoteCategory>([
-  'profile',
-  'preference',
-  'rule',
-  'decision',
-  'experience',
-]);
-const VALID_STATUSES = new Set<MemoryNoteStatus>(['active', 'deprecated']);
-const VALID_SOURCES = new Set<MemoryNoteSource>(['user_explicit', 'observed']);
 const VALID_AUTHORITIES = new Set<MemoryWriteAuthority>(['host_user', 'observed']);
 const VALID_EVIDENCE_KINDS = new Set<MemoryEvidenceKind>([
   'session_message',
@@ -168,49 +184,6 @@ export function resolveMemoryConfig(
   return { enabled };
 }
 
-function assertAllowedKeys(
-  obj: Record<string, unknown>,
-  allowed: ReadonlySet<string>,
-  label: string,
-  errorCode: 'MEMORY_INVALID_INPUT' | 'STORE_CORRUPT' = 'MEMORY_INVALID_INPUT'
-): void {
-  for (const key of Object.keys(obj)) {
-    if (!allowed.has(key)) {
-      throw new SecretaryError(errorCode, `Unexpected field "${key}" in ${label}.`);
-    }
-  }
-}
-
-function countCodePoints(text: string): number {
-  let count = 0;
-  for (const _cp of text) {
-    count += 1;
-  }
-  return count;
-}
-
-function validateBoundedTrimmedText(
-  raw: unknown,
-  field: string,
-  maxCodePoints: number,
-  errorCode: 'MEMORY_INVALID_INPUT' | 'STORE_CORRUPT' = 'MEMORY_INVALID_INPUT'
-): string {
-  if (typeof raw !== 'string' || raw.includes('\0')) {
-    throw new SecretaryError(errorCode, `${field} must be a valid string without NUL bytes.`);
-  }
-  const trimmed = raw.trim();
-  if (trimmed.length === 0) {
-    throw new SecretaryError(errorCode, `${field} must be a non-empty string.`);
-  }
-  if (countCodePoints(trimmed) > maxCodePoints) {
-    throw new SecretaryError(
-      errorCode,
-      `${field} exceeds maximum length of ${maxCodePoints} code points.`
-    );
-  }
-  return trimmed;
-}
-
 function validateBoundedMarkdownContent(
   raw: unknown,
   field: string,
@@ -280,29 +253,6 @@ function validateScope(
     return { kind: 'topic', topic };
   }
   throw new SecretaryError(errorCode, 'scope.kind must be "general" or "topic".');
-}
-
-function validateCategory(
-  raw: unknown,
-  errorCode: 'MEMORY_INVALID_INPUT' | 'STORE_CORRUPT' = 'MEMORY_INVALID_INPUT'
-): MemoryNoteCategory {
-  if (typeof raw !== 'string' || !VALID_CATEGORIES.has(raw as MemoryNoteCategory)) {
-    throw new SecretaryError(
-      errorCode,
-      'category must be one of profile, preference, rule, decision, experience.'
-    );
-  }
-  return raw as MemoryNoteCategory;
-}
-
-function validateSource(
-  raw: unknown,
-  errorCode: 'MEMORY_INVALID_INPUT' | 'STORE_CORRUPT' = 'MEMORY_INVALID_INPUT'
-): MemoryNoteSource {
-  if (typeof raw !== 'string' || !VALID_SOURCES.has(raw as MemoryNoteSource)) {
-    throw new SecretaryError(errorCode, 'source must be "user_explicit" or "observed".');
-  }
-  return raw as MemoryNoteSource;
 }
 
 function validateAliases(
@@ -388,28 +338,6 @@ function validateIsoTimestamp(raw: unknown, field: string): string {
   }
   if (Number.isNaN(Date.parse(raw))) {
     throw new SecretaryError('STORE_CORRUPT', `Unparseable timestamp "${field}" in memory.json.`);
-  }
-  return raw;
-}
-
-function validatePositiveSafeInt(
-  raw: unknown,
-  field: string,
-  errorCode: 'MEMORY_INVALID_INPUT' | 'STORE_CORRUPT' = 'MEMORY_INVALID_INPUT'
-): number {
-  if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 1) {
-    throw new SecretaryError(errorCode, `${field} must be a positive safe integer.`);
-  }
-  return raw;
-}
-
-function validateNonNegativeSafeInt(
-  raw: unknown,
-  field: string,
-  errorCode: 'MEMORY_INVALID_INPUT' | 'STORE_CORRUPT' = 'MEMORY_INVALID_INPUT'
-): number {
-  if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) {
-    throw new SecretaryError(errorCode, `${field} must be a non-negative safe integer.`);
   }
   return raw;
 }
@@ -567,44 +495,6 @@ export function validateMemoryStoreFile(raw: unknown): MemoryStoreFile {
     updatedAt,
     notes,
   };
-}
-
-function deepFreezeClone<T>(value: T): T {
-  if (Array.isArray(value)) {
-    const cloned = value.map((item) => deepFreezeClone(item));
-    return Object.freeze(cloned) as unknown as T;
-  }
-  if (isPlainObject(value)) {
-    const cloned: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) {
-      if (v !== undefined) {
-        cloned[k] = deepFreezeClone(v);
-      }
-    }
-    return Object.freeze(cloned) as T;
-  }
-  return value;
-}
-
-function toNoteSummary(note: PersistedMemoryNote): MemoryNoteSummary {
-  return deepFreezeClone({
-    memoryId: note.memoryId,
-    revision: note.revision,
-    status: note.status,
-    title: note.title,
-    summary: note.summary,
-    category: note.category,
-    scope: note.scope,
-    ...(note.applicability !== undefined ? { applicability: note.applicability } : {}),
-    aliases: note.aliases,
-    source: note.source,
-    evidence: note.evidence,
-    contentCodePoints: countCodePoints(note.content),
-    createdAt: note.createdAt,
-    updatedAt: note.updatedAt,
-    ...(note.deprecatedAt !== undefined ? { deprecatedAt: note.deprecatedAt } : {}),
-    ...(note.deprecationReason !== undefined ? { deprecationReason: note.deprecationReason } : {}),
-  });
 }
 
 function toMemoryNoteSnapshot(note: PersistedMemoryNote, storeVersion: number): MemoryNote {
@@ -920,6 +810,14 @@ export class MemoryStore {
 
   #storeExists: boolean;
   #snapshot: MemoryStoreFile;
+  #searchIndex: MemorySearchIndex | undefined;
+  #contextCache:
+    | {
+        readonly storeVersion: number;
+        readonly budgetKey: string;
+        readonly snapshot: MemoryContextSnapshot;
+      }
+    | undefined;
   #tail: Promise<void> = Promise.resolve();
   #closing = false;
   #closed = false;
@@ -1052,6 +950,8 @@ export class MemoryStore {
     return Object.freeze({
       status: () => this.status(),
       query: (options?: MemoryQueryOptions) => this.query(options),
+      search: (options: MemorySearchOptions) => this.search(options),
+      buildContext: (options?: MemoryBuildContextOptions) => this.buildContext(options),
       read: (memoryId: string, options?: MemoryReadOptions) => this.read(memoryId, options),
       create: (input: MemoryCreateInput, options?: MemoryWriteOptions) =>
         this.createWithAuthority(validateWriteAuthority(options), input),
@@ -1136,107 +1036,79 @@ export class MemoryStore {
     this.#assertOpenForCall();
     this.#assertAvailable();
 
-    let categoryFilter: MemoryNoteCategory | undefined;
-    let scopeKindFilter: 'general' | 'topic' | undefined;
-    let topicFilter: string | undefined;
-    let statusFilter: MemoryNoteStatus | 'all' = 'active';
-    let sourceFilter: MemoryNoteSource | undefined;
-    let limit = DEFAULT_MEMORY_QUERY_LIMIT;
-    let offset = 0;
-
-    if (options !== undefined) {
+    let filters: ParsedMemoryFilterAndPage;
+    if (options === undefined) {
+      filters = {
+        status: 'active',
+        limit: DEFAULT_MEMORY_QUERY_LIMIT,
+        offset: 0,
+      };
+    } else {
       if (!isPlainObject(options)) {
         throw new SecretaryError('MEMORY_INVALID_INPUT', 'query options must be a plain object.');
       }
-      assertAllowedKeys(options, ALLOWED_QUERY_KEYS, 'queryOptions');
-      if (options.category !== undefined) {
-        categoryFilter = validateCategory(options.category);
-      }
-      if (options.scopeKind !== undefined) {
-        if (options.scopeKind !== 'general' && options.scopeKind !== 'topic') {
-          throw new SecretaryError(
-            'MEMORY_INVALID_INPUT',
-            'query.scopeKind must be "general" or "topic".'
-          );
-        }
-        scopeKindFilter = options.scopeKind;
-      }
-      if (options.topic !== undefined) {
-        if (scopeKindFilter === 'general') {
-          throw new SecretaryError(
-            'MEMORY_INVALID_INPUT',
-            'query.topic cannot be combined with scopeKind "general".'
-          );
-        }
-        topicFilter = validateBoundedTrimmedText(
-          options.topic,
-          'query.topic',
-          MAX_MEMORY_TOPIC_CODE_POINTS
-        );
-        scopeKindFilter = 'topic';
-      }
-      if (options.status !== undefined) {
-        if (
-          typeof options.status !== 'string' ||
-          (options.status !== 'all' && !VALID_STATUSES.has(options.status as MemoryNoteStatus))
-        ) {
-          throw new SecretaryError(
-            'MEMORY_INVALID_INPUT',
-            'query.status must be "active", "deprecated", or "all".'
-          );
-        }
-        statusFilter = options.status as MemoryNoteStatus | 'all';
-      }
-      if (options.source !== undefined) {
-        sourceFilter = validateSource(options.source);
-      }
-      if (options.limit !== undefined) {
-        limit = validatePositiveSafeInt(options.limit, 'query.limit');
-        if (limit > MAX_MEMORY_QUERY_LIMIT) {
-          throw new SecretaryError(
-            'MEMORY_INVALID_INPUT',
-            `query.limit must not exceed ${MAX_MEMORY_QUERY_LIMIT}.`
-          );
-        }
-      }
-      if (options.offset !== undefined) {
-        offset = validateNonNegativeSafeInt(options.offset, 'query.offset');
-      }
+      assertAllowedKeys(options as Record<string, unknown>, ALLOWED_QUERY_KEYS, 'queryOptions');
+      filters = parseMemoryFilterAndPageOptions(options as Record<string, unknown>, 'query', {
+        defaultLimit: DEFAULT_MEMORY_QUERY_LIMIT,
+        maxLimit: MAX_MEMORY_QUERY_LIMIT,
+      });
     }
 
     const snap = this.#snapshot;
     const matched = snap.notes
-      .filter((note) => {
-        if (statusFilter !== 'all' && note.status !== statusFilter) {
-          return false;
-        }
-        if (categoryFilter !== undefined && note.category !== categoryFilter) {
-          return false;
-        }
-        if (sourceFilter !== undefined && note.source !== sourceFilter) {
-          return false;
-        }
-        if (scopeKindFilter !== undefined && note.scope.kind !== scopeKindFilter) {
-          return false;
-        }
-        if (topicFilter !== undefined) {
-          if (note.scope.kind !== 'topic' || note.scope.topic !== topicFilter) {
-            return false;
-          }
-        }
-        return true;
-      })
+      .filter((note) => matchesMemoryFilters(note, filters))
       .sort(compareNotesForQuery);
 
-    const page = matched.slice(offset, offset + limit).map(toNoteSummary);
+    const page = matched.slice(filters.offset, filters.offset + filters.limit).map(toNoteSummary);
     return deepFreezeClone({
       items: page,
       total: matched.length,
-      limit,
-      offset,
-      hasMore: offset + page.length < matched.length,
+      limit: filters.limit,
+      offset: filters.offset,
+      hasMore: filters.offset + page.length < matched.length,
       storeVersion: snap.storeVersion,
     });
+  }
+
+  #ensureSearchIndex(): MemorySearchIndex {
+    const snap = this.#snapshot;
+    if (this.#searchIndex && this.#searchIndex.storeVersion === snap.storeVersion) {
+      return this.#searchIndex;
+    }
+    const built = buildMemorySearchIndex(snap);
+    this.#searchIndex = built;
+    return built;
+  }
+
+  async search(options: MemorySearchOptions): Promise<MemorySearchResult> {
+    this.#assertOpenForCall();
+    this.#assertAvailable();
+    const validated = validateMemorySearchOptions(options);
+    const snap = this.#snapshot;
+    const index = this.#ensureSearchIndex();
+    return executeMemorySearch(snap, index, validated);
+  }
+
+  async buildContext(options?: MemoryBuildContextOptions): Promise<MemoryContextSnapshot> {
+    this.#assertOpenForCall();
+    this.#assertAvailable();
+    const budget = validateBuildContextOptions(options);
+    const snap = this.#snapshot;
+    const budgetKey = `${budget.maxProfileItems}:${budget.maxProfileChars}:${budget.maxCatalogItems}:${budget.maxCatalogChars}`;
+    if (
+      this.#contextCache &&
+      this.#contextCache.storeVersion === snap.storeVersion &&
+      this.#contextCache.budgetKey === budgetKey
+    ) {
+      return this.#contextCache.snapshot;
+    }
+    const built = buildMemoryContextSnapshot(snap, budget);
+    this.#contextCache = {
+      storeVersion: snap.storeVersion,
+      budgetKey,
+      snapshot: built,
+    };
+    return built;
   }
 
   async read(
@@ -1581,6 +1453,8 @@ export class MemoryStore {
         this.persistStoreFile(this.#storePath, validated);
         this.#snapshot = validated;
         this.#storeExists = true;
+        this.#searchIndex = undefined;
+        this.#contextCache = undefined;
       }
       return outcome.result;
     });
@@ -1604,5 +1478,7 @@ export class MemoryStore {
     this.#closing = true;
     await this.#tail;
     this.#closed = true;
+    this.#searchIndex = undefined;
+    this.#contextCache = undefined;
   }
 }

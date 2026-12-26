@@ -15,6 +15,22 @@ export const MAX_MEMORY_EVIDENCE_LABEL_CODE_POINTS = 160;
 export const DEFAULT_MEMORY_QUERY_LIMIT = 50;
 export const MAX_MEMORY_QUERY_LIMIT = 100;
 
+export const DEFAULT_MEMORY_SEARCH_LIMIT = 20;
+export const MAX_MEMORY_SEARCH_LIMIT = 100;
+export const MAX_MEMORY_SEARCH_QUERY_CODE_POINTS = 1_000;
+export const MEMORY_BM25_K1 = 1.2;
+export const MEMORY_BM25_B = 0.75;
+
+export const MEMORY_CONTEXT_LABEL = 'secretary-memory-context' as const;
+export const DEFAULT_MEMORY_CONTEXT_PROFILE_ITEMS = 6;
+export const MAX_MEMORY_CONTEXT_PROFILE_ITEMS = 12;
+export const DEFAULT_MEMORY_CONTEXT_PROFILE_CHARS = 1_600;
+export const MAX_MEMORY_CONTEXT_PROFILE_CHARS = 3_200;
+export const DEFAULT_MEMORY_CONTEXT_CATALOG_ITEMS = 16;
+export const MAX_MEMORY_CONTEXT_CATALOG_ITEMS = 40;
+export const DEFAULT_MEMORY_CONTEXT_CATALOG_CHARS = 2_400;
+export const MAX_MEMORY_CONTEXT_CATALOG_CHARS = 4_800;
+
 export type MemoryNoteStatus = 'active' | 'deprecated';
 
 export type MemoryNoteCategory = 'profile' | 'preference' | 'rule' | 'decision' | 'experience';
@@ -212,9 +228,71 @@ export interface MemoryWriteOptions {
   readonly authority?: MemoryWriteAuthority;
 }
 
+export interface MemorySearchOptions {
+  readonly query: string;
+  readonly category?: MemoryNoteCategory;
+  readonly scopeKind?: 'general' | 'topic';
+  readonly topic?: string;
+  readonly status?: MemoryNoteStatus | 'all';
+  readonly source?: MemoryNoteSource;
+  readonly limit?: number;
+  readonly offset?: number;
+}
+
+export interface MemorySearchHit {
+  readonly note: MemoryNoteSummary;
+  readonly score: number;
+  readonly matchedTerms: readonly string[];
+}
+
+export interface MemorySearchResult {
+  readonly query: string;
+  readonly normalizedTerms: readonly string[];
+  readonly items: readonly MemorySearchHit[];
+  readonly total: number;
+  readonly limit: number;
+  readonly offset: number;
+  readonly hasMore: boolean;
+  readonly storeVersion: number;
+}
+
+export interface MemoryBuildContextOptions {
+  readonly maxProfileItems?: number;
+  readonly maxProfileChars?: number;
+  readonly maxCatalogItems?: number;
+  readonly maxCatalogChars?: number;
+}
+
+export interface MemoryContextEntry {
+  readonly memoryId: string;
+  readonly revision: number;
+  readonly category: MemoryNoteCategory;
+  readonly scope: MemoryScope;
+  readonly source: MemoryNoteSource;
+  readonly applicability?: string;
+  readonly title: string;
+  readonly summary: string;
+  readonly contentCodePoints: number;
+  readonly updatedAt: string;
+}
+
+export interface MemoryContextSnapshot {
+  readonly label: typeof MEMORY_CONTEXT_LABEL;
+  readonly storeVersion: number;
+  readonly totalActiveCount: number;
+  readonly profileItems: readonly MemoryContextEntry[];
+  readonly catalogItems: readonly MemoryContextEntry[];
+  readonly profileOmittedCount: number;
+  readonly catalogOmittedCount: number;
+  readonly hasMoreCatalog: boolean;
+  readonly text: string;
+}
+
 export interface SecretaryMemoryHandle {
   status(): Promise<MemoryStatus>;
   query(options?: MemoryQueryOptions): Promise<MemoryQueryResult>;
+  search(options: MemorySearchOptions): Promise<MemorySearchResult>;
+  buildContext(options?: MemoryBuildContextOptions): Promise<MemoryContextSnapshot>;
   read(memoryId: string, options?: MemoryReadOptions): Promise<MemoryReadResult | undefined>;
   create(input: MemoryCreateInput, options?: MemoryWriteOptions): Promise<MemoryNote>;
   update(input: MemoryUpdateInput, options?: MemoryWriteOptions): Promise<MemoryNote>;
