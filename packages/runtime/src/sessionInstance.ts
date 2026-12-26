@@ -132,6 +132,7 @@ import type {
   RuntimeSendOptions,
   RuntimeSendResult,
   RuntimeSession,
+  RuntimeStopExecutionResult,
   RuntimeWithdrawResult,
   SessionGoal,
 } from './types.js';
@@ -144,6 +145,8 @@ function mapQueueCancelToReasonCode(
   switch (reason) {
     case 'session_aborted':
       return 'SESSION_ABORTED';
+    case 'execution_stopped':
+      return 'EXECUTION_STOPPED';
     case 'caller_signal_aborted':
       return 'CALLER_SIGNAL_ABORTED';
     case 'session_unloaded':
@@ -1247,6 +1250,9 @@ export class RuntimeSessionImpl implements RuntimeSession {
     ) {
       return 'goal_stale';
     }
+    if (params.active.executionStopped && !params.active.sessionAborted) {
+      return 'execution_stopped';
+    }
     return 'session_aborted';
   }
 
@@ -1918,9 +1924,11 @@ export class RuntimeSessionImpl implements RuntimeSession {
                   ? 'MAX_TOOL_CALLS_PER_RUN'
                   : active.sessionAborted
                     ? 'SESSION_ABORTED'
-                    : params.callerSignalAborted?.()
-                      ? 'CALLER_SIGNAL_ABORTED'
-                      : 'EXECUTION_ABORTED'
+                    : active.executionStopped
+                      ? 'EXECUTION_STOPPED'
+                      : params.callerSignalAborted?.()
+                        ? 'CALLER_SIGNAL_ABORTED'
+                        : 'EXECUTION_ABORTED'
                 : hostStopReason === 'error'
                   ? 'MODEL_OR_GATEWAY_ERROR'
                   : 'EXECUTION_FAILED';
@@ -3149,6 +3157,99 @@ export class RuntimeSessionImpl implements RuntimeSession {
     }
 
     return { clearedQueueCount, abortedActiveRun: true };
+  }
+
+  async stopExecution(expectedExecutionId: string): Promise<RuntimeStopExecutionResult> {
+    if (
+      typeof expectedExecutionId !== 'string' ||
+      expectedExecutionId.includes('\0') ||
+      expectedExecutionId.trim().length === 0
+    ) {
+      throw new RuntimeError(
+        'INVALID_CONFIG',
+        'expectedExecutionId must be a non-empty string without NUL bytes.'
+      );
+    }
+    const executionId = expectedExecutionId.trim();
+
+    const state = this.#state;
+    if (this.#isRuntimeClosed() || state.phase === 'unloading' || state.phase === 'unloaded') {
+      return Object.freeze({
+        executionId,
+        stopRequested: false,
+        alreadyStopping: false,
+        reason: 'session_unloaded',
+      });
+    }
+
+    if (state.phase !== 'running' && state.phase !== 'aborting') {
+      return Object.freeze({
+        executionId,
+        stopRequested: false,
+        alreadyStopping: false,
+        reason: 'not_active',
+      });
+    }
+
+    const active = state.active;
+    if (active.executionId !== executionId) {
+      return Object.freeze({
+        executionId,
+        stopRequested: false,
+        alreadyStopping: false,
+        reason: 'execution_mismatch',
+      });
+    }
+
+    const stage = active.executionStage;
+    if (
+      stage === 'host_finished' &&
+      state.phase === 'running' &&
+      !active.abortController.signal.aborted
+    ) {
+      return Object.freeze({
+        executionId,
+        stopRequested: false,
+        alreadyStopping: false,
+        reason: 'already_finished',
+        kind: active.kind,
+        stage,
+      });
+    }
+
+    if (state.phase === 'aborting' || active.abortController.signal.aborted) {
+      return Object.freeze({
+        executionId,
+        stopRequested: false,
+        alreadyStopping: true,
+        reason: 'already_stopping',
+        kind: active.kind,
+        stage,
+      });
+    }
+
+    // Atomic identity match + transition + cancel dispatch before any await:
+    // preserves queued FIFO deliveries, DeliveryLedger, #abortEpoch, #pendingAutoContinuation, and Goal state.
+    this.#state = { phase: 'aborting', active };
+    active.executionStopped = true;
+    this.#approvalCoordinator?.cancelAllPending('execution_stopped');
+    active.abortController.abort();
+    if (
+      active.executionStage === 'in_host' &&
+      !active.hostInstance.isDisposed &&
+      this.#phase() === 'aborting'
+    ) {
+      void this.#hostSession.abort().catch(() => undefined);
+    }
+
+    return Object.freeze({
+      executionId,
+      stopRequested: true,
+      alreadyStopping: false,
+      reason: 'stop_requested',
+      kind: active.kind,
+      stage,
+    });
   }
 
   async resolveInterruption(options: ResolveInterruptionOptions): Promise<PersistedSessionSummary> {

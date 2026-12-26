@@ -89,6 +89,7 @@ export interface ActiveRunHandle {
   preemptedByUser?: boolean;
   userAborted?: boolean;
   sessionAborted?: boolean;
+  executionStopped?: boolean;
   toolCallCount?: number;
   toolCallLimitExceeded?: boolean;
   approvalRejectedInRun?: boolean;

@@ -70,6 +70,7 @@ export type SessionBusyPolicy = 'queue' | 'reject';
 
 export type QueueCancellationReason =
   | 'session_aborted'
+  | 'execution_stopped'
   | 'caller_signal_aborted'
   | 'session_unloaded'
   | 'runtime_closed'
@@ -618,6 +619,23 @@ export interface RuntimeAbortResult {
   readonly abortedActiveRun: boolean;
 }
 
+export type RuntimeStopExecutionReason =
+  | 'stop_requested'
+  | 'already_stopping'
+  | 'already_finished'
+  | 'not_active'
+  | 'execution_mismatch'
+  | 'session_unloaded';
+
+export interface RuntimeStopExecutionResult {
+  readonly executionId: string;
+  readonly stopRequested: boolean;
+  readonly alreadyStopping: boolean;
+  readonly reason: RuntimeStopExecutionReason;
+  readonly kind?: 'prompt' | 'compact';
+  readonly stage?: RuntimeRunStage;
+}
+
 export type InterruptionResolutionStrategy =
   'acknowledge' | 'close-unpaired-tool-calls' | 'discard-unsettled-turn';
 
@@ -671,6 +689,7 @@ export interface RuntimeSession {
   withdrawDelivery(deliveryId: string): RuntimeWithdrawResult;
   compact(options?: EngineCompactOptions): Promise<EngineCompactResult>;
   abort(): Promise<RuntimeAbortResult>;
+  stopExecution(expectedExecutionId: string): Promise<RuntimeStopExecutionResult>;
 
   getPendingApprovals(): readonly RuntimePendingApproval[];
   resolveApproval(options: ResolveToolApprovalOptions): Promise<RuntimeResolveApprovalResult>;

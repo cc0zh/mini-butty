@@ -939,10 +939,16 @@ export class SessionApprovalCoordinator {
     return true;
   }
 
-  cancelAllPending(reason: 'session_aborted' | 'session_unloaded' | 'runtime_closed'): void {
+  cancelAllPending(
+    reason: 'session_aborted' | 'execution_stopped' | 'session_unloaded' | 'runtime_closed'
+  ): void {
     const entries = [...this.#pending.values()];
-    const outcome: ApprovalResolutionStatus = reason === 'session_aborted' ? 'aborted' : 'unloaded';
-    const hostCode = reason === 'session_aborted' ? 'EXECUTION_ABORTED' : 'SESSION_DISPOSED';
+    const outcome: ApprovalResolutionStatus =
+      reason === 'session_aborted' || reason === 'execution_stopped' ? 'aborted' : 'unloaded';
+    const hostCode =
+      reason === 'session_aborted' || reason === 'execution_stopped'
+        ? 'EXECUTION_ABORTED'
+        : 'SESSION_DISPOSED';
     for (const entry of entries) {
       this.#finalizePendingEntry(entry, {
         hostResult: { approved: false, waited: true, code: hostCode },

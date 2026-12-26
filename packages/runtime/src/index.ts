@@ -101,6 +101,8 @@ export type {
   RuntimeSessionPhase,
   RuntimeSessionSummary,
   RuntimeStatusEventType,
+  RuntimeStopExecutionReason,
+  RuntimeStopExecutionResult,
   RuntimeSubscribeOptions,
   RuntimeToolsInput,
   RuntimeTracesFile,

@@ -169,6 +169,7 @@ export function mapCancellationReasonToStopReason(
     case 'pre_exec_write_failed':
       return 'run_not_settled';
     case 'session_aborted':
+    case 'execution_stopped':
     case 'caller_signal_aborted':
     case 'delivery_withdrawn':
       return 'run_aborted';

@@ -294,3 +294,16 @@ if (sendRes.executed && sendRes.executionId) {
     - `listExecutionTraces({ projectId, sessionId, runId?, deliveryId?, limit? })` 明确仅作**最近 64 条窗口内的候选筛选**，而非全历史唯一定位；
     - **零条正文 vs 歧义（`ambiguous`）**：该次执行已结算且证明无可见助手回复（`entryAssociation: 'none'`）时 `readExecutionMessages` 正常返回 `{ status: 'resolved', items: [], unavailableEntries: [] }`；仅当多条记录意外共享同一 `executionId` 时才返回 `status: 'ambiguous'`（`getExecutionTrace` 同理）；被 `discard-unsettled-turn` / `context_edit(null)` 舍弃、落入旁支、无边界证据（`boundary_unprovable`）或未结算超时（`execution_unsettled`）均明确报告，绝不虚报。
   - 兼容无 `traces.json` 的旧版 `dataDir`；`traces.json` 写失败或历史文件损坏绝不阻止运行时启动、绝不中断会话或错标 `interrupted`、绝不重放工具或影响 Goal 结算（损坏文件保留原样并在 Trace 查询时显式返回 `trace_store_corrupt`）。不包含全量事件持久化、回放引擎、监控面板、Eval 框架或数据库。
+
+19. **M4.1 精确执行定向停止（`session.stopExecution(expectedExecutionId)`）**
+
+- **获取目标 ID**：
+  - 仅使用精确 `executionId`（绝不降级按 `runId`、`deliveryId`、`sessionId` 或“最近执行”猜测）：
+    - `session.deliver()` 在会话空闲即时执行（`initialStatus === 'running'`）时在回执 `receipt.executionId` 直接返回；排队项（`initialStatus === 'queued'`）在出队执行前尚无 `executionId`（如需撤回未出队消息，请使用 `session.withdrawDelivery(deliveryId)`）。
+    - 任意实际调度的执行（含排队后出队的 `prompt`、自动续跑 `internal_continuation` 与手动 `compact()`）均可通过 `runtime.subscribe()`（`run_started`、`approval_requested` 或 `includeExecutionDetails` 明细事件）及实时查询 `runtime.getSession()` / `listSessions()` 的 `activeRun.executionId` 获取。
+- **区分请求发出与真正结算**：
+  - `stopExecution(expectedExecutionId)` 在同一同步不可交错边界内完成身份匹配与取消发出：空白/含 NUL/非字符串输入抛出 `INVALID_CONFIG`；已卸载/关闭返回 `session_unloaded`；无活动执行返回 `not_active`；活动执行已切换为其他 `executionId`（即使复用同 `runId`/`deliveryId`）返回 `execution_mismatch`；Host 已结束正在结算（`host_finished`）返回 `already_finished` 且绝不误拒已完成的 Goal 声明；已在停返回 `already_stopping`；命中则立即发出取消并返回 `{ executionId, stopRequested: true, alreadyStopping: false, reason: 'stop_requested', kind, stage }`，不会阻塞等待不响应的工具。
+  - `stopRequested: true` 仅代表取消请求已发出，**是否真正停止及终态真相**须以 `receipt.result` / `send()` 返回值、`run_settled`（`pre_host` 未启动阶段为 `delivery_cancelled`）或 `runtime.getExecutionTrace({ executionId })` 中的 `outcome`、`executed`、`settled`、`stage` 与 `reasonCode`（如 `EXECUTION_STOPPED`）为准。
+- **队列与边界保证**：
+  - 仅停止命中的当前执行：保留内存 FIFO 队列中其他已受理投递与 `DeliveryLedger` 去重/撤回状态，待当前执行安全收敛后按原顺序继续出队；不改变 `session.abort()` 的中止+清队+禁止随后续跑契约。
+  - 命中并取消的当次执行不会自动复活或继续触发自动续跑；无匹配或在两轮之间无活动执行时调用不会抑制 pending continuation，也不会改写 Goal 正文或状态；当前所有具 `executionId` 的活动执行类型（`prompt` 用户消息、`internal_continuation` 与手动 `compact()`）均支持定向停止。
