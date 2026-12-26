@@ -5,6 +5,7 @@ import {
   type EngineRunResult,
   type RunInputCacheStats,
 } from '@mini-butty/engine';
+import { isPlainObject } from '@mini-butty/shared';
 import { RuntimeError, type RuntimeErrorCode } from './errors.js';
 import { validateIdentifier } from './storage.js';
 import type {
@@ -50,14 +51,6 @@ function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
     'then' in value &&
     typeof (value as { then?: unknown }).then === 'function'
   );
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return false;
-  }
-  const proto = Object.getPrototypeOf(value) as unknown;
-  return proto === Object.prototype || proto === null;
 }
 
 export function isExecutionDetailEventType(type: RuntimeEventType): boolean {

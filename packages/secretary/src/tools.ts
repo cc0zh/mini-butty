@@ -1,5 +1,6 @@
 import type { HostToolDefinition, HostToolRegistration } from '@mini-butty/engine';
 import type { RuntimeStopExecutionResult } from '@mini-butty/runtime';
+import { isPlainObject } from '@mini-butty/shared';
 import { SecretaryError } from './errors.js';
 import type {
   CancelWorkOptions,
@@ -173,13 +174,7 @@ export interface SecretaryToolCoordinator {
   setWorkFocus(sessionId: string | null): Promise<SetWorkFocusResult>;
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return false;
-  }
-  const proto = Object.getPrototypeOf(value) as unknown;
-  return proto === Object.prototype || proto === null;
-}
+const isPlainRecord = isPlainObject;
 
 function assertAllowedKeys(
   raw: unknown,

@@ -1,5 +1,9 @@
+import { countCodePoints, truncateCodePoints } from '@mini-butty/shared';
 import { SecretaryError } from '../errors.js';
 import { isPlainObject } from '../storage.js';
+
+export { countCodePoints, truncateCodePoints };
+
 import {
   MAX_MEMORY_TOPIC_CODE_POINTS,
   type MemoryNoteCategory,
@@ -30,28 +34,6 @@ export function assertAllowedKeys(
       throw new SecretaryError(errorCode, `Unexpected field "${key}" in ${label}.`);
     }
   }
-}
-
-export function countCodePoints(text: string): number {
-  let count = 0;
-  for (const _cp of text) {
-    count += 1;
-  }
-  return count;
-}
-
-export function truncateCodePoints(text: string, maxCodePoints: number): string {
-  if (maxCodePoints <= 0) {
-    return '';
-  }
-  const points = Array.from(text);
-  if (points.length <= maxCodePoints) {
-    return text;
-  }
-  if (maxCodePoints === 1) {
-    return points[0] ?? '';
-  }
-  return `${points.slice(0, maxCodePoints - 1).join('')}…`;
 }
 
 export function validateBoundedTrimmedText(

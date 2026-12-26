@@ -7,6 +7,7 @@ import type {
   HostToolApprovalResult,
   HostToolTargetInspection,
 } from '@mini-butty/engine';
+import { REDACTED_VALUE, truncateCodePoints as sharedTruncateCodePoints } from '@mini-butty/shared';
 import { RuntimeError } from './errors.js';
 import type { RuntimeEventPayload } from './events.js';
 import { parseStrictIsoTimestampMs } from './goalResults.js';
@@ -95,12 +96,7 @@ export interface NormalizedRuntimeApprovalConfig {
 }
 
 function truncateCodePoints(text: string, maxCodePoints: number): string {
-  const points = Array.from(text);
-  if (points.length <= maxCodePoints) {
-    return text;
-  }
-  const keep = Math.max(1, maxCodePoints - 3);
-  return `${points.slice(0, keep).join('')}...`;
+  return sharedTruncateCodePoints(text, maxCodePoints, { ellipsis: '...' });
 }
 
 function sanitizeDisplayText(
@@ -111,7 +107,7 @@ function sanitizeDisplayText(
   const withoutNul = raw.replace(/\0/g, '');
   const scrubbed = scrubText(withoutNul).trim();
   if (scrubbed.length === 0) {
-    return '[REDACTED]';
+    return REDACTED_VALUE;
   }
   return truncateCodePoints(scrubbed, maxCodePoints);
 }

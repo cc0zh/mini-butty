@@ -1,4 +1,8 @@
 import type { TransientContextItem } from '@mini-butty/engine';
+import {
+  truncateCodePoints as sharedTruncateCodePoints,
+  truncateHeadTailCodePoints,
+} from '@mini-butty/shared';
 import type { SecretaryWorkerSummary, SecretaryWorkListSortOrder } from './types.js';
 
 export const WORK_INDEX_CONTEXT_LABEL = 'secretary-work-index';
@@ -6,29 +10,7 @@ export const MAX_WORK_INDEX_ITEMS = 12;
 export const MAX_WORK_INDEX_CHARS = 4_000;
 
 function truncateCodePoints(text: string, maxCodePoints: number): string {
-  const singleLine = text.replace(/\s+/gu, ' ').trim();
-  const points = [...singleLine];
-  if (points.length <= maxCodePoints) {
-    return singleLine;
-  }
-  if (maxCodePoints <= 1) {
-    return points.slice(0, maxCodePoints).join('');
-  }
-  return `${points.slice(0, maxCodePoints - 1).join('')}…`;
-}
-
-function truncateHeadTailCodePoints(text: string, maxCodePoints: number): string {
-  const singleLine = text.replace(/\s+/gu, ' ').trim();
-  const points = [...singleLine];
-  if (points.length <= maxCodePoints) {
-    return singleLine;
-  }
-  if (maxCodePoints <= 5) {
-    return truncateCodePoints(singleLine, maxCodePoints);
-  }
-  const headLen = Math.floor((maxCodePoints - 1) * 0.45);
-  const tailLen = maxCodePoints - 1 - headLen;
-  return `${points.slice(0, headLen).join('')}…${points.slice(points.length - tailLen).join('')}`;
+  return sharedTruncateCodePoints(text, maxCodePoints, { collapseWhitespace: true });
 }
 
 function isWorkerPriorityActive(worker: SecretaryWorkerSummary): boolean {

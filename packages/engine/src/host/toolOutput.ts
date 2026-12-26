@@ -1,5 +1,8 @@
 import type { ImageContent, TextContent } from '@earendil-works/pi-ai';
+import { sliceHeadUtf8, sliceTailUtf8 } from '@mini-butty/shared';
 import type { HostToolOutputOptions } from './types.js';
+
+export { sliceHeadUtf8, sliceTailUtf8 };
 
 /** Default UTF-8 byte budget for a single Host custom tool result (32 KiB). */
 export const DEFAULT_TOOL_OUTPUT_MAX_BYTES = 32 * 1024;
@@ -31,89 +34,6 @@ export interface ToolContentBlock {
 export interface ToolResultLike {
   readonly content: readonly (TextContent | ImageContent | ToolContentBlock)[];
   readonly details?: unknown;
-}
-
-function utf8BytesOfCodePoint(cp: number): number {
-  if (cp <= 0x7f) {
-    return 1;
-  }
-  if (cp <= 0x7ff) {
-    return 2;
-  }
-  if (cp <= 0xffff) {
-    return 3;
-  }
-  return 4;
-}
-
-function isHighSurrogate(code: number): boolean {
-  return code >= 0xd800 && code <= 0xdbff;
-}
-
-function isLowSurrogate(code: number): boolean {
-  return code >= 0xdc00 && code <= 0xdfff;
-}
-
-/**
- * Slices a UTF-8 byte-bounded prefix from `text` on Unicode code-point boundaries,
- * never splitting multi-byte UTF-8 sequences or UTF-16 surrogate pairs.
- */
-export function sliceHeadUtf8(text: string, maxBytes: number): string {
-  if (maxBytes <= 0 || text.length === 0) {
-    return '';
-  }
-  let usedBytes = 0;
-  let index = 0;
-  while (index < text.length) {
-    const code = text.charCodeAt(index);
-    let step = 1;
-    let bytes: number;
-    if (
-      isHighSurrogate(code) &&
-      index + 1 < text.length &&
-      isLowSurrogate(text.charCodeAt(index + 1))
-    ) {
-      step = 2;
-      bytes = 4;
-    } else {
-      bytes = utf8BytesOfCodePoint(code);
-    }
-    if (usedBytes + bytes > maxBytes) {
-      break;
-    }
-    usedBytes += bytes;
-    index += step;
-  }
-  return text.slice(0, index);
-}
-
-/**
- * Slices a UTF-8 byte-bounded suffix from `text` on Unicode code-point boundaries,
- * never splitting multi-byte UTF-8 sequences or UTF-16 surrogate pairs.
- */
-export function sliceTailUtf8(text: string, maxBytes: number): string {
-  if (maxBytes <= 0 || text.length === 0) {
-    return '';
-  }
-  let usedBytes = 0;
-  let index = text.length;
-  while (index > 0) {
-    const prevCode = text.charCodeAt(index - 1);
-    let step = 1;
-    let bytes: number;
-    if (isLowSurrogate(prevCode) && index >= 2 && isHighSurrogate(text.charCodeAt(index - 2))) {
-      step = 2;
-      bytes = 4;
-    } else {
-      bytes = utf8BytesOfCodePoint(prevCode);
-    }
-    if (usedBytes + bytes > maxBytes) {
-      break;
-    }
-    usedBytes += bytes;
-    index -= step;
-  }
-  return text.slice(index);
 }
 
 /**

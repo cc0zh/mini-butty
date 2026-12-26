@@ -24,6 +24,7 @@ import {
   type TransientContextInput,
   type TransientContextItem,
 } from '@mini-butty/engine';
+import { createSecretValuesSupplier } from '@mini-butty/shared';
 import {
   type NormalizedRuntimeApprovalConfig,
   type SerializedApprovalRuleStore,
@@ -263,26 +264,11 @@ function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
 function buildCombinedSecretValues(
   options: RuntimeHostSessionOptions
 ): (() => Iterable<string>) | undefined {
-  const extraSecrets = options.redaction?.secretValues;
   const credStore = options.credentials;
-  if (!extraSecrets && !credStore) {
-    return undefined;
-  }
-  return () => {
-    const out = new Set<string>();
-    if (credStore) {
-      for (const value of credStore.getSecretValues()) {
-        out.add(value);
-      }
-    }
-    if (extraSecrets) {
-      const values = typeof extraSecrets === 'function' ? extraSecrets() : extraSecrets;
-      for (const value of values) {
-        out.add(value);
-      }
-    }
-    return out;
-  };
+  return createSecretValuesSupplier([
+    credStore ? () => credStore.getSecretValues() : undefined,
+    options.redaction?.secretValues,
+  ]);
 }
 
 function getHostToolInputName(entry: HostToolInput): string | undefined {

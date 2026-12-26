@@ -12,6 +12,13 @@ import type {
   RuntimeToolContext,
   SessionRuntime,
 } from '@mini-butty/runtime';
+import {
+  collectSecretValues,
+  DATA_BEGIN_TAG,
+  DATA_END_TAG,
+  escapeDataDelimiters,
+  truncateCodePoints as sharedTruncateCodePoints,
+} from '@mini-butty/shared';
 import { SecretaryError } from './errors.js';
 import { scrubTextWithSecrets } from './questions.js';
 import { getCurrentStage } from './reconcile.js';
@@ -162,26 +169,15 @@ export function toTurnObservedFollowUpSnapshot(
 }
 
 function truncateCodePoints(text: string, maxChars: number): string {
-  const cleaned = text.replace(/\s+/gu, ' ').trim();
-  const points = [...cleaned];
-  if (points.length <= maxChars) {
-    return cleaned;
-  }
-  if (maxChars <= 1) {
-    return points.slice(0, maxChars).join('');
-  }
-  return `${points.slice(0, maxChars - 1).join('')}…`;
+  return sharedTruncateCodePoints(text, maxChars, { collapseWhitespace: true });
 }
 
 function truncateBodyCodePoints(text: string, maxChars: number): string {
-  const points = [...text.trim()];
-  if (points.length <= maxChars) {
-    return text.trim();
-  }
+  const trimmed = text.trim();
   if (maxChars <= 4) {
-    return points.slice(0, maxChars).join('');
+    return sharedTruncateCodePoints(trimmed, maxChars, { ellipsis: '' });
   }
-  return `${points.slice(0, maxChars - 1).join('')}…`;
+  return sharedTruncateCodePoints(trimmed, maxChars);
 }
 
 export function extractSubstantiveDeliverableText(result: SecretaryWorkResultView): string {
@@ -668,21 +664,14 @@ export function buildFollowUpDispatchBrief(params: {
   readonly getSecretValuesForSession?: (sessionId: string) => Iterable<string>;
   readonly targetSecretValues?: () => Iterable<string>;
 }): string {
-  const secretSet = new Set<string>();
-  const collectSecrets = (iter: Iterable<string> | undefined) => {
-    if (!iter) return;
-    for (const val of iter) {
-      if (typeof val === 'string' && val.length >= 3) {
-        secretSet.add(val);
-      }
-    }
-  };
-  if (params.getSecretValuesForSession) {
-    for (const src of params.resolvedSources) {
-      collectSecrets(params.getSecretValuesForSession(src.snapshot.sessionId));
-    }
-  }
-  collectSecrets(params.targetSecretValues?.());
+  const secretSet = collectSecretValues([
+    ...(params.getSecretValuesForSession
+      ? params.resolvedSources.map((src) =>
+          params.getSecretValuesForSession?.(src.snapshot.sessionId)
+        )
+      : []),
+    params.targetSecretValues,
+  ]);
   const secretSupplier = secretSet.size > 0 ? () => secretSet : undefined;
 
   const lines: string[] = [
@@ -728,9 +717,9 @@ export function buildFollowUpDispatchBrief(params: {
     ].join(' ');
 
     lines.push(`--- Source ${i + 1}: "${truncateCodePoints(snapshot.title, 48)}" (${refs}) ---`);
-    lines.push('<DATA_BEGIN>');
-    lines.push(bounded);
-    lines.push('<DATA_END>');
+    lines.push(DATA_BEGIN_TAG);
+    lines.push(escapeDataDelimiters(bounded));
+    lines.push(DATA_END_TAG);
   }
 
   return lines.join('\n');
@@ -765,7 +754,10 @@ export function buildReviewerBrief(params: {
     '- You MUST call submit_review_verdict({ verdict: "pass" | "revise" | "blocked", summary, issues?, candidateRef }) with the exact candidateRef above before finishing.',
     '',
     '<CANDIDATE_DATA_BEGIN>',
-    bounded,
+    escapeDataDelimiters(bounded, {
+      beginTag: '<CANDIDATE_DATA_BEGIN>',
+      endTag: '<CANDIDATE_DATA_END>',
+    }),
     '<CANDIDATE_DATA_END>',
   ].join('\n');
 }

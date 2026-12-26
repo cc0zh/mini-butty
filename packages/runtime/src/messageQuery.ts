@@ -3,7 +3,11 @@ import type {
   PersistedAssistantEntryLookupResult,
   PersistedVisibleMessageRecord,
 } from '@mini-butty/engine';
+import { countCodePoints, sliceCodePoints } from '@mini-butty/shared';
 import { RuntimeError } from './errors.js';
+
+export { countCodePoints, sliceCodePoints };
+
 import type {
   ExecutionUnavailableEntry,
   ReadExecutionMessagesOptions,
@@ -143,49 +147,6 @@ export function parseReadSessionMessageQuery(
     entryId,
     offset,
     maxChars,
-  };
-}
-
-/**
- * Counts Unicode code points in `text` without splitting UTF-16 surrogate pairs.
- */
-export function countCodePoints(text: string): number {
-  let count = 0;
-  for (let i = 0; i < text.length; ) {
-    const cp = text.codePointAt(i);
-    i += cp !== undefined && cp > 0xffff ? 2 : 1;
-    count += 1;
-  }
-  return count;
-}
-
-/**
- * Slices up to `maxCodePoints` Unicode code points starting at `startCodePoint`,
- * preserving surrogate pairs and returning exact code-point counts taken.
- */
-export function sliceCodePoints(
-  text: string,
-  startCodePoint: number,
-  maxCodePoints: number
-): { readonly text: string; readonly taken: number; readonly hasMore: boolean } {
-  let i = 0;
-  let cpIndex = 0;
-  while (i < text.length && cpIndex < startCodePoint) {
-    const cp = text.codePointAt(i);
-    i += cp !== undefined && cp > 0xffff ? 2 : 1;
-    cpIndex += 1;
-  }
-  const utf16Start = i;
-  let taken = 0;
-  while (i < text.length && taken < maxCodePoints) {
-    const cp = text.codePointAt(i);
-    i += cp !== undefined && cp > 0xffff ? 2 : 1;
-    taken += 1;
-  }
-  return {
-    text: text.slice(utf16Start, i),
-    taken,
-    hasMore: i < text.length,
   };
 }
 

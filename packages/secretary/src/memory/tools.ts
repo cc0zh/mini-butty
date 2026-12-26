@@ -1,5 +1,6 @@
 import type { HostToolDefinition, HostToolRegistration } from '@mini-butty/engine';
 import type { RuntimeActiveRunSnapshot, RuntimeToolContext } from '@mini-butty/runtime';
+import { fitCodePointsToUtf8ByteBudget, serializeUntrustedJson } from '@mini-butty/shared';
 import { SecretaryError } from '../errors.js';
 import { isPlainObject } from '../storage.js';
 import { countCodePoints, truncateCodePoints } from './shared.js';
@@ -133,14 +134,6 @@ export interface MemoryToolCoordinator {
   searchOrBrowse(params: MemoryToolSearchParams): Promise<MemoryToolSearchOutcome>;
   readMemory(params: MemoryToolReadParams): Promise<MemoryReadResult>;
   writeMemory(params: MemoryToolWriteParams, signal?: AbortSignal): Promise<MemoryToolWriteOutcome>;
-}
-
-function serializeUntrustedJson(payload: unknown): string {
-  return JSON.stringify(payload, null, 2)
-    .replace(/</gu, '\\u003c')
-    .replace(/>/gu, '\\u003e')
-    .replace(/\u2028/gu, '\\u2028')
-    .replace(/\u2029/gu, '\\u2029');
 }
 
 function assertAllowedKeys(
@@ -571,34 +564,16 @@ function fitReadOutputToBudget(result: MemoryReadResult): {
     };
   }
 
-  const codePoints = Array.from(result.content);
-  if (codePoints.length === 0) {
-    const payload = buildPayload(header, '', 0, false);
-    return { json: serializeUntrustedJson(payload), payload };
-  }
-
-  let lo = 1;
-  let hi = codePoints.length;
-  let best = 1;
-  while (lo <= hi) {
-    const mid = Math.floor((lo + hi) / 2);
-    const slice = codePoints.slice(0, mid).join('');
-    const candidate = buildPayload(header, slice, mid, mid < codePoints.length);
-    if (
-      Buffer.byteLength(serializeUntrustedJson(candidate), 'utf8') <= MAX_MEMORY_TOOL_OUTPUT_BYTES
-    ) {
-      best = mid;
-      lo = mid + 1;
-    } else {
-      hi = mid - 1;
-    }
-  }
-
-  const finalSlice = codePoints.slice(0, best).join('');
-  const finalPayload = buildPayload(header, finalSlice, best, best < codePoints.length);
+  const fitted = fitCodePointsToUtf8ByteBudget({
+    content: result.content,
+    maxBytes: MAX_MEMORY_TOOL_OUTPUT_BYTES,
+    buildPayload: (slice, returnedCodePoints, truncated) =>
+      buildPayload(header, slice, returnedCodePoints, truncated),
+    serialize: serializeUntrustedJson,
+  });
   return {
-    json: serializeUntrustedJson(finalPayload),
-    payload: finalPayload,
+    json: fitted.serialized,
+    payload: fitted.payload,
   };
 }
 

@@ -48,8 +48,11 @@ describe('[Module Boundary] Secretary isolation from Pi internals, Runtime inter
       expect(content, `${fileName} must not import @earendil-works/pi-*`).not.toMatch(
         /@earendil-works\/pi-/
       );
-      expect(content, `${fileName} must not import runtime/engine internal paths`).not.toMatch(
-        /packages\/(?:runtime|engine)\/src|\.\.\/\.\.\/(?:runtime|engine)/
+      expect(
+        content,
+        `${fileName} must not import runtime/engine/shared internal paths`
+      ).not.toMatch(
+        /packages\/(?:runtime|engine|shared)\/src|\.\.\/\.\.\/(?:runtime|engine|shared)/
       );
       expect(content, `${fileName} must not call .getMessages()`).not.toMatch(/\.getMessages\s*\(/);
     }
