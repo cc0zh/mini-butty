@@ -85,6 +85,38 @@ export type SecretaryDeliveryKind =
 
 export type SecretaryDeliveryStatus = 'undelivered' | 'delivered';
 
+export interface SecretaryDeliverySource {
+  readonly sessionId: string;
+  readonly assignmentSeq: number;
+  readonly title: string;
+  readonly stageVersion: number;
+  readonly requirementRevision: number;
+  readonly executionId?: string;
+  readonly resultId?: string;
+  readonly verificationStatus: SecretaryVerificationStatus;
+  readonly inspected: boolean;
+}
+
+export interface PersistedDeliveryBundle {
+  readonly bundleId: string;
+  readonly sessionIds: readonly string[];
+  readonly deliveryNote?: string;
+  readonly originalUserRequest: string;
+  readonly status: 'waiting' | 'delivered';
+  readonly deliveryEventId?: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface DeliveryWaitResult {
+  readonly bundleId: string;
+  readonly sessionIds: readonly string[];
+  readonly status: 'waiting' | 'ready';
+  readonly withdrawnReviewCount: number;
+  readonly deliveryNote?: string;
+  readonly updatedAt: string;
+}
+
 export interface SecretaryDeliveryRecord {
   readonly deliveryEventId: string;
   readonly sessionId: string;
@@ -94,6 +126,8 @@ export interface SecretaryDeliveryRecord {
   readonly requirementRevision: number;
   readonly executionId?: string;
   readonly resultId?: string;
+  readonly bundleId?: string;
+  readonly sources?: readonly SecretaryDeliverySource[];
   readonly kind: SecretaryDeliveryKind;
   readonly summary: string;
   readonly verificationStatus: SecretaryVerificationStatus;
@@ -212,6 +246,7 @@ export interface SecretaryStoreFile {
   readonly updatedAt: string;
   readonly workers: Record<string, PersistedManagedWorkerRecord>;
   readonly deliveries?: readonly SecretaryDeliveryRecord[];
+  readonly deliveryBundles?: readonly PersistedDeliveryBundle[];
 }
 
 export interface WorkerSessionBuildContext {
@@ -285,6 +320,7 @@ export interface SecretaryWorkerSummary {
   readonly requirementHistory: readonly PersistedRequirementHistoryEntry[];
   readonly hasPendingDispatch: boolean;
   readonly pendingRequirementRevision?: number;
+  readonly waitBundleId?: string;
   readonly workStatus: SecretaryWorkStatus;
   readonly pausedAt?: string;
   readonly pausedReason?: string;

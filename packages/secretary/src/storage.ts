@@ -17,12 +17,14 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, resolve, sep, win32 } from 'node:path';
 import { SecretaryError } from './errors.js';
 import type {
+  PersistedDeliveryBundle,
   PersistedManagedWorkerRecord,
   PersistedPendingDispatch,
   PersistedRequirementHistoryEntry,
   PersistedWorkerStageRecord,
   SecretaryDeliveryKind,
   SecretaryDeliveryRecord,
+  SecretaryDeliverySource,
   SecretaryDeliveryStatus,
   SecretarySendMode,
   SecretaryStageSettlementStatus,
@@ -36,6 +38,7 @@ export const SECRETARY_LOCK_FILENAME = 'secretary.lock';
 export const SECRETARY_RUNTIME_SUBDIR = 'runtime';
 export const MAX_RETAINED_STAGES_PER_WORKER = 16;
 export const MAX_RETAINED_DELIVERIES = 64;
+export const MAX_RETAINED_DELIVERY_BUNDLES = 32;
 export const MAX_RETAINED_REQUIREMENT_HISTORY = 12;
 
 const SAFE_ID_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9])?$/u;
@@ -358,6 +361,83 @@ function validateToolFailureSummary(raw: unknown, context: string): SecretaryToo
   };
 }
 
+function validateDeliverySource(raw: unknown, context: string): SecretaryDeliverySource {
+  if (!isPlainObject(raw)) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid delivery source in ${context}.`);
+  }
+  if (
+    !isNonEmptySafeString(raw.sessionId) ||
+    typeof raw.assignmentSeq !== 'number' ||
+    !Number.isSafeInteger(raw.assignmentSeq) ||
+    raw.assignmentSeq < 1 ||
+    !isNonEmptySafeString(raw.title) ||
+    typeof raw.stageVersion !== 'number' ||
+    !Number.isSafeInteger(raw.stageVersion) ||
+    raw.stageVersion < 1 ||
+    typeof raw.requirementRevision !== 'number' ||
+    !Number.isSafeInteger(raw.requirementRevision) ||
+    raw.requirementRevision < 1 ||
+    typeof raw.verificationStatus !== 'string'
+  ) {
+    throw new SecretaryError('STORE_CORRUPT', `Malformed delivery source in ${context}.`);
+  }
+  if (raw.executionId !== undefined && !isNonEmptySafeString(raw.executionId)) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid source executionId in ${context}.`);
+  }
+  if (raw.resultId !== undefined && !isNonEmptySafeString(raw.resultId)) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid source resultId in ${context}.`);
+  }
+  return {
+    sessionId: validateSafeId('sessionId', raw.sessionId),
+    assignmentSeq: raw.assignmentSeq,
+    title: raw.title,
+    stageVersion: raw.stageVersion,
+    requirementRevision: raw.requirementRevision,
+    ...(raw.executionId !== undefined ? { executionId: raw.executionId } : {}),
+    ...(raw.resultId !== undefined ? { resultId: raw.resultId } : {}),
+    verificationStatus: raw.verificationStatus as SecretaryDeliverySource['verificationStatus'],
+    inspected: raw.inspected === true,
+  };
+}
+
+function validateDeliveryBundle(raw: unknown, context: string): PersistedDeliveryBundle {
+  if (!isPlainObject(raw)) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid delivery bundle in ${context}.`);
+  }
+  if (
+    !isNonEmptySafeString(raw.bundleId) ||
+    !Array.isArray(raw.sessionIds) ||
+    raw.sessionIds.length < 1 ||
+    typeof raw.originalUserRequest !== 'string' ||
+    raw.originalUserRequest.includes('\0') ||
+    (raw.status !== 'waiting' && raw.status !== 'delivered') ||
+    !isNonEmptySafeString(raw.createdAt) ||
+    !isNonEmptySafeString(raw.updatedAt)
+  ) {
+    throw new SecretaryError('STORE_CORRUPT', `Malformed delivery bundle in ${context}.`);
+  }
+  const sessionIds = raw.sessionIds.map((id) => validateSafeId('sessionId', id));
+  if (
+    raw.deliveryNote !== undefined &&
+    (typeof raw.deliveryNote !== 'string' || raw.deliveryNote.includes('\0'))
+  ) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid deliveryNote in ${context}.`);
+  }
+  if (raw.deliveryEventId !== undefined && !isNonEmptySafeString(raw.deliveryEventId)) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid deliveryEventId in ${context}.`);
+  }
+  return {
+    bundleId: raw.bundleId,
+    sessionIds,
+    ...(raw.deliveryNote !== undefined ? { deliveryNote: raw.deliveryNote } : {}),
+    originalUserRequest: raw.originalUserRequest,
+    status: raw.status,
+    ...(raw.deliveryEventId !== undefined ? { deliveryEventId: raw.deliveryEventId } : {}),
+    createdAt: raw.createdAt,
+    updatedAt: raw.updatedAt,
+  };
+}
+
 function validateDeliveryRecord(raw: unknown, context: string): SecretaryDeliveryRecord {
   if (!isPlainObject(raw)) {
     throw new SecretaryError('STORE_CORRUPT', `Invalid delivery record in ${context}.`);
@@ -390,6 +470,17 @@ function validateDeliveryRecord(raw: unknown, context: string): SecretaryDeliver
   if (raw.resultId !== undefined && !isNonEmptySafeString(raw.resultId)) {
     throw new SecretaryError('STORE_CORRUPT', `Invalid delivery resultId in ${context}.`);
   }
+  if (raw.bundleId !== undefined && !isNonEmptySafeString(raw.bundleId)) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid delivery bundleId in ${context}.`);
+  }
+  const sources =
+    raw.sources !== undefined
+      ? Array.isArray(raw.sources)
+        ? raw.sources.map((s, idx) => validateDeliverySource(s, `${context}.sources[${idx}]`))
+        : (() => {
+            throw new SecretaryError('STORE_CORRUPT', `Invalid delivery sources in ${context}.`);
+          })()
+      : undefined;
   return {
     deliveryEventId: raw.deliveryEventId,
     sessionId: validateSafeId('sessionId', raw.sessionId),
@@ -399,6 +490,8 @@ function validateDeliveryRecord(raw: unknown, context: string): SecretaryDeliver
     requirementRevision: raw.requirementRevision,
     ...(raw.executionId !== undefined ? { executionId: raw.executionId } : {}),
     ...(raw.resultId !== undefined ? { resultId: raw.resultId } : {}),
+    ...(raw.bundleId !== undefined ? { bundleId: raw.bundleId } : {}),
+    ...(sources !== undefined ? { sources } : {}),
     kind: raw.kind as SecretaryDeliveryKind,
     summary: raw.summary,
     verificationStatus: raw.verificationStatus as SecretaryDeliveryRecord['verificationStatus'],
@@ -782,6 +875,16 @@ export function validateSecretaryStoreFile(raw: unknown): SecretaryStoreFile {
     }
   }
 
+  const deliveryBundles: PersistedDeliveryBundle[] = [];
+  if (raw.deliveryBundles !== undefined) {
+    if (!Array.isArray(raw.deliveryBundles)) {
+      throw new SecretaryError('STORE_CORRUPT', 'secretary.json deliveryBundles must be an array.');
+    }
+    for (let i = 0; i < raw.deliveryBundles.length; i += 1) {
+      deliveryBundles.push(validateDeliveryBundle(raw.deliveryBundles[i], `deliveryBundles[${i}]`));
+    }
+  }
+
   return {
     schemaVersion: 1,
     secretarySessionId,
@@ -792,6 +895,7 @@ export function validateSecretaryStoreFile(raw: unknown): SecretaryStoreFile {
     updatedAt: raw.updatedAt,
     workers,
     ...(deliveries.length > 0 ? { deliveries } : {}),
+    ...(deliveryBundles.length > 0 ? { deliveryBundles } : {}),
   };
 }
 
@@ -830,6 +934,21 @@ export function appendBoundedDelivery(
     return list;
   }
   return list.slice(list.length - MAX_RETAINED_DELIVERIES);
+}
+
+export function appendBoundedDeliveryBundle(
+  existing: readonly PersistedDeliveryBundle[] | undefined,
+  nextBundle: PersistedDeliveryBundle
+): PersistedDeliveryBundle[] {
+  const list = (existing ?? []).filter((b) => b.bundleId !== nextBundle.bundleId);
+  list.push(nextBundle);
+  if (list.length <= MAX_RETAINED_DELIVERY_BUNDLES) {
+    return list;
+  }
+  const waiting = list.filter((b) => b.status === 'waiting');
+  const delivered = list.filter((b) => b.status === 'delivered');
+  const keepDelivered = Math.max(0, MAX_RETAINED_DELIVERY_BUNDLES - waiting.length);
+  return [...delivered.slice(delivered.length - keepDelivered), ...waiting];
 }
 
 export class SerializedSecretaryStore {
@@ -910,6 +1029,7 @@ export class SerializedSecretaryStore {
       updatedAt: string;
       workers: Record<string, PersistedManagedWorkerRecord>;
       deliveries?: SecretaryDeliveryRecord[];
+      deliveryBundles?: PersistedDeliveryBundle[];
     }) => T
   ): Promise<T> {
     if (this.#closed) {
@@ -929,6 +1049,7 @@ export class SerializedSecretaryStore {
         updatedAt: string;
         workers: Record<string, PersistedManagedWorkerRecord>;
         deliveries?: SecretaryDeliveryRecord[];
+        deliveryBundles?: PersistedDeliveryBundle[];
       };
       const result = mutator(draft);
       const next: SecretaryStoreFile = {

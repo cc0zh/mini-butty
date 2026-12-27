@@ -331,17 +331,24 @@ export function buildBoundedTracesPage(params: {
   readonly offset: number;
   readonly limit: number;
   readonly maxBytes: number;
+  readonly beforeExecutionId?: string;
 }): {
   readonly traces: readonly RuntimeExecutionTrace[];
   readonly offset: number;
   readonly totalAvailable: number;
   readonly hasMore: boolean;
   readonly nextTraceOffset?: number;
+  readonly nextBeforeExecutionId?: string;
   readonly truncated: boolean;
 } {
-  const { allTraces, offset, limit, maxBytes } = params;
+  const { allTraces, offset, limit, maxBytes, beforeExecutionId } = params;
   const totalAvailable = allTraces.length;
-  const sliced = allTraces.slice(offset, offset + limit);
+  let effectiveOffset = offset;
+  if (beforeExecutionId !== undefined) {
+    const anchorIdx = allTraces.findIndex((t) => t.executionId === beforeExecutionId);
+    effectiveOffset = anchorIdx >= 0 ? anchorIdx + 1 : totalAvailable;
+  }
+  const sliced = allTraces.slice(effectiveOffset, effectiveOffset + limit);
   const kept: RuntimeExecutionTrace[] = [];
   // Reserve conservative headroom for JSON envelope fields.
   const envelopeOverhead = 512;
@@ -366,14 +373,16 @@ export function buildBoundedTracesPage(params: {
     usedBytes += bytes;
   }
 
-  const nextOffset = offset + kept.length;
+  const nextOffset = effectiveOffset + kept.length;
   const hasMore = nextOffset < totalAvailable;
+  const lastKept = kept[kept.length - 1];
   return {
     traces: Object.freeze(kept),
-    offset,
+    offset: effectiveOffset,
     totalAvailable,
     hasMore,
     ...(hasMore ? { nextTraceOffset: nextOffset } : {}),
+    ...(hasMore && lastKept?.executionId ? { nextBeforeExecutionId: lastKept.executionId } : {}),
     truncated,
   };
 }

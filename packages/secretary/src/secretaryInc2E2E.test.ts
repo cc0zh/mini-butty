@@ -501,9 +501,10 @@ describe('[Contract / Increment 2 E2E] Parallel order, send modes, pause/resume/
     expect(bgModeErr).toContain('mode="followup"');
     await withTimeout(finalDelivered.promise, 5000, 'r3 final delivered');
 
-    expect(executedW1Instructions).toContain('EXEC_LATEST_R3_ONCE');
-    expect(executedW1Instructions).not.toContain('ADD_NOTE_R2_SKIPPED');
-    expect(executedW1Instructions.filter((x) => x === 'EXEC_LATEST_R3_ONCE')).toHaveLength(1);
+    expect(executedW1Instructions.some((x) => x.includes('EXEC_LATEST_R3_ONCE'))).toBe(true);
+    expect(executedW1Instructions.some((x) => x.includes('ONLY_LATEST_R3_EFFECTIVE'))).toBe(true);
+    expect(executedW1Instructions.some((x) => x.includes('ADD_NOTE_R2_SKIPPED'))).toBe(false);
+    expect(executedW1Instructions.filter((x) => x.includes('EXEC_LATEST_R3_ONCE'))).toHaveLength(1);
 
     const detailAfterR3 = await app.getWorkDetail(w1Id);
     expect(detailAfterR3.summary.requirementRevision).toBe(3);

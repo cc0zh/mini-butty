@@ -7,6 +7,7 @@ import type {
 } from '@mini-butty/runtime';
 import { DEFAULT_TRACE_MAX_BYTES, MAX_TRACE_MAX_BYTES, MIN_TRACE_MAX_BYTES } from './searchRead.js';
 import type {
+  DeliveryWaitResult,
   SecretarySendMode,
   SecretaryWorkerSummary,
   SecretaryWorkProcessView,
@@ -86,6 +87,7 @@ export interface SessionReadToolParams {
   readonly traceLimit?: number;
   readonly traceOffset?: number;
   readonly traceMaxBytes?: number;
+  readonly beforeExecutionId?: string;
 }
 
 export type SessionReadToolResult =
@@ -138,6 +140,7 @@ export type SessionReadToolResult =
       readonly totalReturned: number;
       readonly hasMore: boolean;
       readonly nextTraceOffset?: number;
+      readonly nextBeforeExecutionId?: string;
       readonly truncated: boolean;
       readonly tracesUnavailableReason?: string;
     };
@@ -174,10 +177,17 @@ export type SessionControlToolParams =
   | {
       readonly sessionId: string;
       readonly action: 'resume';
+      readonly reason?: string;
     }
   | {
       readonly sessionId: string;
       readonly action: 'cancel';
+      readonly reason?: string;
+    }
+  | {
+      readonly sessionId: string;
+      readonly action: 'wait_for';
+      readonly waitForSessionIds: readonly string[];
       readonly reason?: string;
     };
 
@@ -201,6 +211,11 @@ export type SessionControlToolResult =
       readonly action: 'pause' | 'resume' | 'cancel';
       readonly sessionId: string;
       readonly result: WorkControlResult;
+    }
+  | {
+      readonly action: 'wait_for';
+      readonly sessionId: string;
+      readonly result: DeliveryWaitResult;
     };
 
 export interface SecretaryToolCoordinator {
@@ -365,9 +380,17 @@ export function createSecretaryTools(
     'traceLimit',
     'traceOffset',
     'traceMaxBytes',
+    'beforeExecutionId',
   ]);
   const searchAllowed = new Set(['query', 'scope', 'sessionId', 'limit', 'maxMessagesPerSession']);
-  const controlAllowed = new Set(['sessionId', 'action', 'executionId', 'deliveryId', 'reason']);
+  const controlAllowed = new Set([
+    'sessionId',
+    'action',
+    'executionId',
+    'deliveryId',
+    'waitForSessionIds',
+    'reason',
+  ]);
   const validSendModes = new Set<SecretarySendMode>(['followup', 'supplement', 'revise']);
 
   const validReadViews = new Set<SessionReadView>([
@@ -504,6 +527,7 @@ export function createSecretaryTools(
       MIN_TRACE_MAX_BYTES,
       MAX_TRACE_MAX_BYTES
     );
+    const beforeExecutionId = readOptionalString(obj, 'beforeExecutionId', 'session_read', 256);
 
     if (beforeEntryId !== undefined && aroundEntryId !== undefined) {
       throw new Error(
@@ -536,6 +560,7 @@ export function createSecretaryTools(
       ...(traceLimit !== undefined ? { traceLimit } : {}),
       ...(traceOffset !== undefined ? { traceOffset } : {}),
       ...(traceMaxBytes !== undefined ? { traceMaxBytes } : {}),
+      ...(beforeExecutionId !== undefined ? { beforeExecutionId } : {}),
     };
   };
 
@@ -587,7 +612,11 @@ export function createSecretaryTools(
     const action = readRequiredString(obj, 'action', 'session_control', 32);
     if (action === 'stop_execution') {
       const executionId = readRequiredString(obj, 'executionId', 'session_control', 256);
-      if (obj.deliveryId !== undefined || obj.reason !== undefined) {
+      if (
+        obj.deliveryId !== undefined ||
+        obj.reason !== undefined ||
+        obj.waitForSessionIds !== undefined
+      ) {
         throw new Error(
           'Invalid session_control arguments: action="stop_execution" accepts only sessionId, action, executionId.'
         );
@@ -596,36 +625,85 @@ export function createSecretaryTools(
     }
     if (action === 'withdraw_delivery') {
       const deliveryId = readRequiredString(obj, 'deliveryId', 'session_control', 256);
-      if (obj.executionId !== undefined || obj.reason !== undefined) {
+      if (
+        obj.executionId !== undefined ||
+        obj.reason !== undefined ||
+        obj.waitForSessionIds !== undefined
+      ) {
         throw new Error(
           'Invalid session_control arguments: action="withdraw_delivery" accepts only sessionId, action, deliveryId.'
         );
       }
       return { sessionId, action: 'withdraw_delivery', deliveryId };
     }
-    if (action === 'stop_work' || action === 'cancel' || action === 'pause') {
+    if (
+      action === 'stop_work' ||
+      action === 'cancel' ||
+      action === 'pause' ||
+      action === 'resume'
+    ) {
       const reason = readOptionalString(obj, 'reason', 'session_control', 500);
-      if (obj.executionId !== undefined || obj.deliveryId !== undefined) {
+      if (
+        obj.executionId !== undefined ||
+        obj.deliveryId !== undefined ||
+        obj.waitForSessionIds !== undefined
+      ) {
         throw new Error(
           `Invalid session_control arguments: action="${action}" accepts only sessionId, action, reason.`
         );
       }
       return { sessionId, action, ...(reason !== undefined ? { reason } : {}) };
     }
-    if (action === 'resume') {
-      if (
-        obj.executionId !== undefined ||
-        obj.deliveryId !== undefined ||
-        obj.reason !== undefined
-      ) {
+    if (action === 'wait_for') {
+      const reason = readOptionalString(obj, 'reason', 'session_control', 500);
+      if (obj.executionId !== undefined || obj.deliveryId !== undefined) {
         throw new Error(
-          'Invalid session_control arguments: action="resume" accepts only sessionId and action.'
+          'Invalid session_control arguments: action="wait_for" accepts only sessionId, action, waitForSessionIds, reason.'
         );
       }
-      return { sessionId, action: 'resume' };
+      if (!Array.isArray(obj.waitForSessionIds) || obj.waitForSessionIds.length === 0) {
+        throw new Error(
+          'Invalid session_control arguments: action="wait_for" requires a non-empty waitForSessionIds array.'
+        );
+      }
+      if (obj.waitForSessionIds.length > 12) {
+        throw new Error(
+          'Invalid session_control arguments: waitForSessionIds supports at most 12 entries.'
+        );
+      }
+      const seen = new Set<string>();
+      const waitForSessionIds: string[] = [];
+      for (const item of obj.waitForSessionIds) {
+        if (typeof item !== 'string' || item.includes('\0') || item.trim().length === 0) {
+          throw new Error(
+            'Invalid session_control arguments: waitForSessionIds entries must be non-empty sessionId strings.'
+          );
+        }
+        const trimmed = item.trim();
+        if (trimmed.length > 128) {
+          throw new Error(
+            'Invalid session_control arguments: waitForSessionIds entry exceeds maximum length of 128.'
+          );
+        }
+        if (trimmed !== sessionId && !seen.has(trimmed)) {
+          seen.add(trimmed);
+          waitForSessionIds.push(trimmed);
+        }
+      }
+      if (waitForSessionIds.length === 0) {
+        throw new Error(
+          'Invalid session_control arguments: waitForSessionIds must include at least one other managed sessionId.'
+        );
+      }
+      return {
+        sessionId,
+        action: 'wait_for',
+        waitForSessionIds,
+        ...(reason !== undefined ? { reason } : {}),
+      };
     }
     throw new Error(
-      'Invalid session_control arguments: "action" must be one of pause, resume, cancel, stop_work, withdraw_delivery, stop_execution.'
+      'Invalid session_control arguments: "action" must be one of pause, resume, cancel, stop_work, wait_for, withdraw_delivery, stop_execution.'
     );
   };
 
@@ -919,6 +997,13 @@ export function createSecretaryTools(
             maximum: MAX_TRACE_MAX_BYTES,
             description: `Optional UTF-8 byte budget for view="traces" valid JSON output (default ${DEFAULT_TRACE_MAX_BYTES}).`,
           },
+          beforeExecutionId: {
+            type: 'string',
+            minLength: 1,
+            maxLength: 256,
+            description:
+              'Optional executionId cursor from nextBeforeExecutionId for stable cross-turn view="traces" pagination.',
+          },
         },
         required: ['sessionId'],
         additionalProperties: false,
@@ -1022,12 +1107,19 @@ export function createSecretaryTools(
   };
 
   const controlTool: HostToolRegistration = {
-    observableArgs: ['sessionId', 'action', 'executionId', 'deliveryId', 'reason'],
+    observableArgs: [
+      'sessionId',
+      'action',
+      'executionId',
+      'deliveryId',
+      'waitForSessionIds',
+      'reason',
+    ],
     tool: {
       name: 'session_control',
       label: 'Control Worker Session',
       description:
-        'User-turn only. Scoped control for one managed worker session (other works and foreground chat are unaffected): action="pause" (pauses active run/queue/reviews/Goal; new user-turn session_send holds only the latest pending requirement), action="resume" (resumes paused work & executes latest pending requirement once), action="cancel" / "stop_work" (cancels work & suppresses late results), action="withdraw_delivery" (cancels one queued deliveryId while preserving still-valid predecessor), or action="stop_execution" (requires exact active executionId).',
+        'User-turn only. Scoped control for one managed worker session (other works and foreground chat are unaffected): action="pause" (pauses active run/queue/reviews/Goal and preserves unfinished work for resume), action="resume" (accepts optional reason; resumes paused work & executes pending/interrupted work once), action="cancel" / "stop_work" (cancels work & suppresses late results), action="wait_for" (symmetrically associates this session with waitForSessionIds so no premature delivery fires until all settle/stop/fail, then delivers once per latest instruction), action="withdraw_delivery" (cancels one queued deliveryId while preserving still-valid predecessor), or action="stop_execution" (requires exact active executionId).',
       parameters: {
         type: 'object',
         properties: {
@@ -1039,7 +1131,15 @@ export function createSecretaryTools(
           },
           action: {
             type: 'string',
-            enum: ['pause', 'resume', 'cancel', 'stop_work', 'withdraw_delivery', 'stop_execution'],
+            enum: [
+              'pause',
+              'resume',
+              'cancel',
+              'stop_work',
+              'wait_for',
+              'withdraw_delivery',
+              'stop_execution',
+            ],
             description: 'Control action to perform on the target worker session.',
           },
           executionId: {
@@ -1055,11 +1155,20 @@ export function createSecretaryTools(
             maxLength: 256,
             description: 'Exact queued deliveryId (required for action="withdraw_delivery").',
           },
+          waitForSessionIds: {
+            type: 'array',
+            items: { type: 'string', minLength: 1, maxLength: 128 },
+            minItems: 1,
+            maxItems: 12,
+            description:
+              'Other managed worker sessionIds to wait for and combine into a single delivery (required for action="wait_for").',
+          },
           reason: {
             type: 'string',
             minLength: 1,
             maxLength: 500,
-            description: 'Optional brief reason for pause / cancel / stop_work.',
+            description:
+              'Optional brief reason / combined delivery note for pause / resume / cancel / stop_work / wait_for.',
           },
         },
         required: ['sessionId', 'action'],

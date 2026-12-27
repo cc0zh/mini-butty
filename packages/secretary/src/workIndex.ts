@@ -91,7 +91,8 @@ export function buildBoundedWorkIndexContext(params: {
     const pendingReqPart = worker.hasPendingDispatch
       ? ` pendingReq=r${worker.pendingRequirementRevision ?? worker.requirementRevision}`
       : '';
-    const line = `- [#${worker.assignmentSeq}] "${titlePreview}" sessionId=${worker.sessionId} reqRev=r${worker.requirementRevision} stage=v${worker.stageVersion} work=${worker.workStatus} settlement=${worker.settlement} phase=${worker.runtimeStatus.phase} verify=${worker.verificationStatus} delivery=${worker.deliveryStatus} result=${worker.resultAvailable ? 'yes' : 'no'} profile=${worker.capabilityProfileRef}${goalPart}${pendingReqPart}${followUpPart}${execPart} | req="${reqPreview}"`;
+    const waitBundlePart = worker.waitBundleId ? ` waitBundle=${worker.waitBundleId}` : '';
+    const line = `- [#${worker.assignmentSeq}] "${titlePreview}" sessionId=${worker.sessionId} reqRev=r${worker.requirementRevision} stage=v${worker.stageVersion} work=${worker.workStatus} settlement=${worker.settlement} phase=${worker.runtimeStatus.phase} verify=${worker.verificationStatus} delivery=${worker.deliveryStatus} result=${worker.resultAvailable ? 'yes' : 'no'} profile=${worker.capabilityProfileRef}${goalPart}${pendingReqPart}${waitBundlePart}${followUpPart}${execPart} | req="${reqPreview}"`;
 
     if (totalChars + 1 + line.length > MAX_WORK_INDEX_CHARS) {
       break;
