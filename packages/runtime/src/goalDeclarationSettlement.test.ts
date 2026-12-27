@@ -1417,7 +1417,11 @@ describe('[Runtime Contract] Stage 3.3.2-B Goal declaration tools, batch adjudic
     expect(rWriteFail.executed && rWriteFail.outcome === 'completed' && rWriteFail.settled).toBe(
       true
     );
-    expect(session.status).toBe('idle');
+    expect(session.status).toBe('interrupted');
+    expect(session.getInterruption()).toMatchObject({
+      reason: 'unsettled_goal',
+      requiresExplicitHandling: true,
+    });
     if (rWriteFail.executed) {
       expect(rWriteFail.goalSettlement).toEqual({
         status: 'rejected',
@@ -1430,9 +1434,9 @@ describe('[Runtime Contract] Stage 3.3.2-B Goal declaration tools, batch adjudic
     expect(writeFailEvents[0]).toMatchObject({
       type: 'run_settled',
       outcome: 'completed',
-      settled: true,
-      sessionStatus: 'idle',
-      interrupted: false,
+      settled: false,
+      sessionStatus: 'interrupted',
+      interrupted: true,
       goalSettlement: {
         status: 'rejected',
         reason: 'write_failed',
@@ -1445,6 +1449,7 @@ describe('[Runtime Contract] Stage 3.3.2-B Goal declaration tools, batch adjudic
     ).toBe('active');
     rmSync(goalsPath, { recursive: true });
     renameSync(goalsBackup, goalsPath);
+    await session.resolveInterruption({ strategy: 'acknowledge' });
 
     // 7. index.json WRITE_FAILED -> interrupted, Goal NOT committed
     const indexPath = join(env.dataDir, 'index.json');

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { RuntimeError } from './errors.js';
 import {
   buildGoalResult,
+  cloneAndFreezeGoalResult,
   findGoalResultForLookup,
   generateUniqueResultId,
   parseStrictIsoTimestampMs,
@@ -11,7 +12,9 @@ import {
 } from './goalResults.js';
 import { freezeGoalSettlement, isValidGoalDeclarationFinalText } from './goalTools.js';
 import {
+  appendJsonlLinesWithFsync,
   isPlainObject,
+  resolveAndVerifyGoalsArchivePath,
   validateIdentifier,
   validateWorkspace,
   verifySessionOwnership,
@@ -36,9 +39,141 @@ import type {
   UpdateSessionGoalOptions,
 } from './types.js';
 
-const GOALS_FILENAME = 'goals.json';
+export const GOALS_FILENAME = 'goals.json';
+export const MAX_TERMINAL_GOALS_PER_SESSION = 64;
 const GOALS_V1_TOP_LEVEL_KEYS = new Set(['schemaVersion', 'updatedAt', 'sessions']);
 const GOALS_V2_TOP_LEVEL_KEYS = new Set(['schemaVersion', 'updatedAt', 'sessions', 'results']);
+const ARCHIVED_GOAL_ENTRY_ALLOWED_KEYS = new Set(['schemaVersion', 'archivedAt', 'goal', 'result']);
+
+export interface ArchivedGoalEntry {
+  readonly schemaVersion: 1;
+  readonly archivedAt: string;
+  readonly goal: SessionGoal;
+  readonly result?: GoalResult;
+}
+
+export interface SerializedGoalStoreOptions {
+  readonly maxTerminalGoalsPerSession?: number;
+}
+
+function validateMaxTerminalGoalsPerSession(value: number | undefined): number {
+  if (value === undefined) {
+    return MAX_TERMINAL_GOALS_PER_SESSION;
+  }
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+    throw new RuntimeError(
+      'INVALID_CONFIG',
+      `Invalid maxTerminalGoalsPerSession "${String(value)}": expected a positive safe integer.`
+    );
+  }
+  return value;
+}
+
+export function readSessionGoalsArchive(
+  dataDir: string,
+  record: PersistedSessionRecord,
+  indexSnapshot: RuntimeIndexFile
+): readonly ArchivedGoalEntry[] {
+  const { resolvedFile } = resolveAndVerifyGoalsArchivePath(dataDir, record);
+  if (!existsSync(resolvedFile)) {
+    return [];
+  }
+
+  let rawText: string;
+  try {
+    rawText = readFileSync(resolvedFile, 'utf8');
+  } catch (error) {
+    throw new RuntimeError(
+      'GOAL_STORE_CORRUPT',
+      `Failed to read goals archive "${resolvedFile}": ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error }
+    );
+  }
+
+  const byGoalId = new Map<string, ArchivedGoalEntry>();
+  const lines = rawText.split('\n');
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]?.trim() ?? '';
+    if (line.length === 0) {
+      continue;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch (error) {
+      throw new RuntimeError(
+        'GOAL_STORE_CORRUPT',
+        `Goals archive "${resolvedFile}" line ${i + 1} contains invalid JSON.`,
+        { cause: error }
+      );
+    }
+    if (
+      !isPlainObject(parsed) ||
+      parsed.schemaVersion !== 1 ||
+      typeof parsed.archivedAt !== 'string' ||
+      !isPlainObject(parsed.goal)
+    ) {
+      throw new RuntimeError(
+        'GOAL_STORE_CORRUPT',
+        `Goals archive "${resolvedFile}" line ${i + 1} has invalid entry structure.`
+      );
+    }
+    for (const key of Object.keys(parsed)) {
+      if (!ARCHIVED_GOAL_ENTRY_ALLOWED_KEYS.has(key)) {
+        throw new RuntimeError(
+          'GOAL_STORE_CORRUPT',
+          `Goals archive "${resolvedFile}" line ${i + 1} has unexpected field "${key}".`
+        );
+      }
+    }
+    parseStrictIsoTimestampMs(parsed.archivedAt, `goals archive "${resolvedFile}" archivedAt`);
+    const entrySchemaVersion: 1 | 2 = parsed.result !== undefined ? 2 : 1;
+    const goal = validatePersistedGoalRecord(
+      record.sessionId,
+      parsed.goal,
+      record,
+      new Set<string>(),
+      entrySchemaVersion,
+      new Set<string>()
+    );
+    if (!isTerminalGoalStatus(goal.status)) {
+      throw new RuntimeError(
+        'GOAL_STORE_CORRUPT',
+        `Goals archive "${resolvedFile}" line ${i + 1} contains non-terminal goal "${goal.goalId}" (${goal.status}).`
+      );
+    }
+
+    let validatedResult: GoalResult | undefined;
+    if (parsed.result !== undefined) {
+      if (goal.resultId === undefined) {
+        throw new RuntimeError(
+          'GOAL_STORE_CORRUPT',
+          `Goals archive "${resolvedFile}" line ${i + 1} carries result without goal.resultId.`
+        );
+      }
+      validatedResult = validatePersistedGoalResultRecord({
+        resultIdKey: goal.resultId,
+        value: parsed.result,
+        goalsById: new Map([[goal.goalId, goal]]),
+        indexSnapshot,
+      });
+    } else if (goal.resultId !== undefined) {
+      throw new RuntimeError(
+        'GOAL_STORE_CORRUPT',
+        `Goals archive "${resolvedFile}" line ${i + 1} goal "${goal.goalId}" references missing archived GoalResult "${goal.resultId}".`
+      );
+    }
+
+    byGoalId.set(goal.goalId, {
+      schemaVersion: 1,
+      archivedAt: parsed.archivedAt,
+      goal,
+      ...(validatedResult !== undefined ? { result: validatedResult } : {}),
+    });
+  }
+
+  return [...byGoalId.values()];
+}
 
 function validateGoalTimestampsAndStatus(params: {
   readonly goalId: string;
@@ -796,14 +931,34 @@ export function getActiveGoalFromSnapshot(
 export class SerializedGoalStore {
   readonly #dataDir: string;
   readonly #getIndexSnapshot: () => RuntimeIndexFile;
+  readonly #maxTerminalGoalsPerSession: number;
+  readonly #archivedGoalIds = new Set<string>();
   #tail: Promise<void> = Promise.resolve();
   #cached: RuntimeGoalsFile;
   #closed = false;
 
-  constructor(dataDir: string, getIndexSnapshot: () => RuntimeIndexFile) {
+  constructor(
+    dataDir: string,
+    getIndexSnapshot: () => RuntimeIndexFile,
+    options?: SerializedGoalStoreOptions
+  ) {
     this.#dataDir = dataDir;
     this.#getIndexSnapshot = getIndexSnapshot;
-    this.#cached = readAndValidateGoalsFile(dataDir, getIndexSnapshot());
+    this.#maxTerminalGoalsPerSession = validateMaxTerminalGoalsPerSession(
+      options?.maxTerminalGoalsPerSession
+    );
+    const initialIndex = getIndexSnapshot();
+    this.#cached = readAndValidateGoalsFile(dataDir, initialIndex);
+    this.#indexExistingArchives(initialIndex);
+  }
+
+  #indexExistingArchives(indexSnapshot: RuntimeIndexFile): void {
+    for (const record of Object.values(indexSnapshot.sessions)) {
+      const entries = readSessionGoalsArchive(this.#dataDir, record, indexSnapshot);
+      for (const entry of entries) {
+        this.#archivedGoalIds.add(entry.goal.goalId);
+      }
+    }
   }
 
   getSnapshot(): RuntimeGoalsFile {
@@ -821,6 +976,73 @@ export class SerializedGoalStore {
     }
     const found = list.find((g) => g.goalId === goalId);
     return found ? cloneFrozenGoal(found) : undefined;
+  }
+
+  hasArchivedGoalId(goalId: string): boolean {
+    return this.#archivedGoalIds.has(goalId);
+  }
+
+  findArchivedGoalForSession(
+    record: PersistedSessionRecord,
+    goalId: string
+  ): SessionGoal | undefined {
+    const entries = readSessionGoalsArchive(this.#dataDir, record, this.#getIndexSnapshot());
+    const found = entries.find((entry) => entry.goal.goalId === goalId);
+    return found ? cloneFrozenGoal(found.goal) : undefined;
+  }
+
+  findArchivedGoalResultForSession(
+    record: PersistedSessionRecord,
+    lookup: {
+      readonly projectId: string;
+      readonly sessionId: string;
+      readonly workspace?: string;
+      readonly goalId?: string;
+      readonly resultId?: string;
+    }
+  ): GoalResult | undefined {
+    const entries = readSessionGoalsArchive(this.#dataDir, record, this.#getIndexSnapshot());
+    const matchesOwnership = (candidate: GoalResult): boolean =>
+      candidate.sessionId === lookup.sessionId &&
+      candidate.projectId === lookup.projectId &&
+      (lookup.workspace === undefined || workspacesEqual(candidate.workspace, lookup.workspace));
+
+    for (const entry of entries) {
+      const candidate = entry.result;
+      if (!candidate || !matchesOwnership(candidate)) {
+        continue;
+      }
+      if (lookup.resultId !== undefined) {
+        if (candidate.resultId !== lookup.resultId) {
+          continue;
+        }
+        if (lookup.goalId !== undefined && candidate.goalId !== lookup.goalId) {
+          continue;
+        }
+        return cloneAndFreezeGoalResult(candidate);
+      }
+      if (lookup.goalId !== undefined && candidate.goalId === lookup.goalId) {
+        return cloneAndFreezeGoalResult(candidate);
+      }
+    }
+    return undefined;
+  }
+
+  hasCommittedGoalResultForToolCallId(record: PersistedSessionRecord, toolCallId: string): boolean {
+    if (this.#cached.schemaVersion === 2) {
+      for (const result of Object.values(this.#cached.results)) {
+        if (result.sessionId === record.sessionId && result.provenance.toolCallId === toolCallId) {
+          return true;
+        }
+      }
+    }
+    const entries = readSessionGoalsArchive(this.#dataDir, record, this.#getIndexSnapshot());
+    for (const entry of entries) {
+      if (entry.result?.provenance.toolCallId === toolCallId) {
+        return true;
+      }
+    }
+    return false;
   }
 
   async mutate<T>(
@@ -905,6 +1127,79 @@ export class SerializedGoalStore {
       }
 
       const nextUpdatedAt = new Date(Math.max(Date.now(), floorMs)).toISOString();
+
+      // Enforce bounded per-session terminal retention: write and fsync evicted (SessionGoal, GoalResult)
+      // pairs to the per-session JSONL archive BEFORE atomically rewriting goals.json.
+      const pendingArchives: {
+        readonly archiveFile: string;
+        readonly lines: string[];
+        readonly archivedGoalIds: string[];
+      }[] = [];
+
+      for (const [sid, list] of Object.entries(draftSessions)) {
+        const terminalIndices: number[] = [];
+        for (let i = 0; i < list.length; i += 1) {
+          const item = list[i];
+          if (item && isTerminalGoalStatus(item.status)) {
+            terminalIndices.push(i);
+          }
+        }
+        if (terminalIndices.length <= this.#maxTerminalGoalsPerSession) {
+          continue;
+        }
+
+        const indexRecord = index.sessions[sid];
+        if (!indexRecord) {
+          throw new RuntimeError(
+            'GOAL_STORE_CORRUPT',
+            `Cannot archive terminal goals for unknown session "${sid}" missing from runtime index.`
+          );
+        }
+        const { resolvedFile } = resolveAndVerifyGoalsArchivePath(this.#dataDir, indexRecord);
+        const evictCount = terminalIndices.length - this.#maxTerminalGoalsPerSession;
+        const evictIndexSet = new Set(terminalIndices.slice(0, evictCount));
+        const lines: string[] = [];
+        const archivedGoalIds: string[] = [];
+        const retained: SessionGoal[] = [];
+
+        for (let i = 0; i < list.length; i += 1) {
+          const item = list[i];
+          if (!item) {
+            continue;
+          }
+          if (!evictIndexSet.has(i)) {
+            retained.push(item);
+            continue;
+          }
+          let linkedResult: GoalResult | undefined;
+          if (item.resultId !== undefined && draft.results !== undefined) {
+            linkedResult = draft.results[item.resultId];
+            if (!linkedResult) {
+              throw new RuntimeError(
+                'GOAL_STORE_CORRUPT',
+                `Completed goal "${item.goalId}" references missing GoalResult "${item.resultId}" during archive eviction.`
+              );
+            }
+            delete draft.results[item.resultId];
+          }
+          const archiveEntry: ArchivedGoalEntry = {
+            schemaVersion: 1,
+            archivedAt: nextUpdatedAt,
+            goal: item,
+            ...(linkedResult !== undefined ? { result: linkedResult } : {}),
+          };
+          lines.push(JSON.stringify(archiveEntry));
+          archivedGoalIds.push(item.goalId);
+        }
+
+        draftSessions[sid] = retained;
+        pendingArchives.push({ archiveFile: resolvedFile, lines, archivedGoalIds });
+      }
+
+      for (const batch of pendingArchives) {
+        appendJsonlLinesWithFsync(batch.archiveFile, batch.lines, 'runtime goals archive');
+      }
+
       const next: RuntimeGoalsFile =
         draft.results !== undefined
           ? {
@@ -919,6 +1214,11 @@ export class SerializedGoalStore {
               sessions: draftSessions,
             };
       writeJsonAtomically(join(this.#dataDir, GOALS_FILENAME), next, 'runtime goals');
+      for (const batch of pendingArchives) {
+        for (const archivedId of batch.archivedGoalIds) {
+          this.#archivedGoalIds.add(archivedId);
+        }
+      }
       this.#cached = next;
       outcome = decision.result;
       options?.onCommitted?.(decision.result, next);
@@ -1143,7 +1443,7 @@ export function createGoalController(params: {
           }
 
           const goalId = requestedGoalId ?? randomUUID();
-          if (hasGoalIdAnywhere(draft.sessions, goalId)) {
+          if (hasGoalIdAnywhere(draft.sessions, goalId) || goalStore.hasArchivedGoalId(goalId)) {
             throw new RuntimeError(
               'GOAL_ALREADY_EXISTS',
               `Goal ID "${goalId}" already exists and cannot be reused.`
@@ -1213,13 +1513,16 @@ export function createGoalController(params: {
       const list = goalStore.getSnapshot().sessions[identity.sessionId] ?? [];
       if (goalId !== undefined) {
         const match = list.find((g) => g.goalId === goalId);
-        if (!match) {
+        if (match) {
+          if (!includeTerminal && isTerminalGoalStatus(match.status)) {
+            return undefined;
+          }
+          return cloneFrozenGoal(match);
+        }
+        if (!includeTerminal) {
           return undefined;
         }
-        if (!includeTerminal && isTerminalGoalStatus(match.status)) {
-          return undefined;
-        }
-        return cloneFrozenGoal(match);
+        return goalStore.findArchivedGoalForSession(record, goalId);
       }
 
       const nonTerminal = list.find((g) => !isTerminalGoalStatus(g.status));
@@ -1267,8 +1570,18 @@ export function createGoalController(params: {
       }
       verifySessionOwnership(record, identity.projectId, identity.workspace);
 
-      return findGoalResultForLookup({
+      const hotResult = findGoalResultForLookup({
         goalsFile: goalStore.getSnapshot(),
+        projectId: identity.projectId,
+        sessionId: identity.sessionId,
+        ...(identity.workspace !== undefined ? { workspace: identity.workspace } : {}),
+        ...(goalId !== undefined ? { goalId } : {}),
+        ...(resultId !== undefined ? { resultId } : {}),
+      });
+      if (hotResult !== undefined) {
+        return hotResult;
+      }
+      return goalStore.findArchivedGoalResultForSession(record, {
         projectId: identity.projectId,
         sessionId: identity.sessionId,
         ...(identity.workspace !== undefined ? { workspace: identity.workspace } : {}),

@@ -474,19 +474,25 @@ export function buildBoundedSkillsCatalogContext(
 
   const shownCount = selectedLines.length;
   const omittedCount = total - shownCount;
-  const parts = [
-    preamble,
+  const innerParts = [
     `registeredCount=${total} shownCount=${shownCount} omittedCount=${omittedCount}`,
     ...selectedLines,
   ];
   if (omittedCount > 0) {
-    parts.push(`... (+${omittedCount} more registered skills omitted)`);
+    innerParts.push(`... (+${omittedCount} more registered skills omitted)`);
   }
-  parts.push(closingTag);
+
+  const innerMaxChars = Math.max(0, maxChars - preamble.length - closingTag.length - 2);
+  const boundedInnerBody =
+    innerMaxChars > 0 ? fitCatalogText(innerParts.join('\n'), innerMaxChars) : '';
+  const content =
+    boundedInnerBody.length > 0
+      ? [preamble, boundedInnerBody, closingTag].join('\n')
+      : [preamble, closingTag].join('\n');
 
   return {
     label: SKILLS_CATALOG_CONTEXT_LABEL,
-    content: fitCatalogText(parts.join('\n'), maxChars),
+    content,
   };
 }
 
@@ -586,16 +592,47 @@ export function fitSkillReadOutputToBudget(
     return { json: fullJson, payload: fullPayload };
   }
 
+  const emptyTruncated = result.content.length > 0;
+  const emptyPayloadBytes = (candNotice: string, candDesc: string): number =>
+    Buffer.byteLength(
+      serializeUntrustedSkillJson(buildPayload(candNotice, candDesc, '', 0, emptyTruncated)),
+      'utf8'
+    );
+
   // Under tight context windows or heavy escaping, shrink metadata first so content stays readable.
-  const emptyPayload = buildPayload(notice, description, '', 0, true);
-  if (Buffer.byteLength(serializeUntrustedSkillJson(emptyPayload), 'utf8') > budgetBytes / 2) {
+  if (emptyPayloadBytes(notice, description) > budgetBytes / 2) {
     notice = COMPACT_SKILL_DATA_NOTICE;
     description = truncateCodePoints(result.description, 40);
+  }
+
+  // If the empty-content payload still exceeds budgetBytes, shrink description down to 0 code
+  // points and then clear notice so the serialized output never overflows budgetBytes.
+  if (emptyPayloadBytes(notice, description) > budgetBytes) {
+    const descCodePoints = Array.from(description);
+    let lo = 0;
+    let hi = descCodePoints.length;
+    let bestDescLen = 0;
+    while (lo <= hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      const candidateDesc = descCodePoints.slice(0, mid).join('');
+      if (emptyPayloadBytes(notice, candidateDesc) <= budgetBytes) {
+        bestDescLen = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    description = descCodePoints.slice(0, bestDescLen).join('');
+  }
+
+  if (emptyPayloadBytes(notice, description) > budgetBytes) {
+    notice = '';
   }
 
   const fitted = fitCodePointsToUtf8ByteBudget({
     content: result.content,
     maxBytes: budgetBytes,
+    minCodePoints: 0,
     buildPayload: (slice, returnedCodePoints, truncated) =>
       buildPayload(notice, description, slice, returnedCodePoints, truncated),
     serialize: serializeUntrustedSkillJson,

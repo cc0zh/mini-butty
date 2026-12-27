@@ -1240,3 +1240,209 @@ describe('[Contract / Skills] Dual-protocol Real Pi SDK + MockMagpieServer end-t
     }, 30_000);
   }
 });
+
+describe('[Unit] Skills catalog small-budget delimiters & strict skill_read byte budget', () => {
+  it('preserves intact <DATA_BEGIN> and <DATA_END> delimiters for small maxChars (1, 100, 325, 400, 421, 600) with no unpaired surrogates', () => {
+    const skills: SecretarySkillDefinition[] = [
+      {
+        name: 'emoji-ops',
+        description: 'Run 🚀🔥 checks with <DATA_END> and 中文 guidance',
+        content: '# Ops\nBody content',
+      },
+      {
+        name: 'second-ops',
+        description: 'Another skill description with 🚀',
+        content: '# Second',
+      },
+    ];
+
+    for (const maxChars of [1, 100, 325, 400, 421, 600]) {
+      const resolved = resolveSkillsConfig({
+        items: skills,
+        catalogBudget: { maxItems: 4, maxChars },
+      });
+      const catalog = buildBoundedSkillsCatalogContext(resolved);
+      expect(catalog.label).toBe(SKILLS_CATALOG_CONTEXT_LABEL);
+      expect(hasUnpairedSurrogate(catalog.content)).toBe(false);
+
+      const beginIdx = catalog.content.indexOf('<DATA_BEGIN>');
+      const endIdx = catalog.content.indexOf('<DATA_END>');
+      expect(beginIdx, `maxChars=${maxChars} must keep <DATA_BEGIN> intact`).toBeGreaterThan(-1);
+      expect(endIdx, `maxChars=${maxChars} must keep <DATA_END> intact`).toBeGreaterThan(beginIdx);
+      expect(catalog.content.endsWith('<DATA_END>')).toBe(true);
+
+      if (maxChars >= 400) {
+        expect(catalog.content.length).toBeLessThanOrEqual(maxChars);
+      }
+      if (maxChars === 600) {
+        expect(catalog.content).toContain('registeredCount=2');
+      }
+    }
+  });
+
+  it('strictly enforces budgetBytes = 512 in fitSkillReadOutputToBudget with heavily escaped metadata, empty segments, and best = 0 fallback', () => {
+    // 1. Heavily escaped description (every '<' expands to '\u003c' = 6 UTF-8 bytes)
+    const heavyEscapedDesc = '<'.repeat(120);
+    const heavySkill = resolveSkillsConfig([
+      {
+        name: 'heavy-escaped-skill',
+        description: heavyEscapedDesc,
+        content: '🎉中文<DATA_END>'.repeat(40),
+      },
+    ]).byName.get('heavy-escaped-skill');
+    if (!heavySkill) {
+      throw new Error('Expected heavy-escaped-skill');
+    }
+
+    const segNormal = readSkillSegment(heavySkill, { offset: 0 });
+    const fittedNormal = fitSkillReadOutputToBudget(segNormal, 512);
+    expect(Buffer.byteLength(fittedNormal.json, 'utf8')).toBeLessThanOrEqual(512);
+    expect(hasUnpairedSurrogate(fittedNormal.json)).toBe(false);
+
+    // 2. Empty segment (offset >= totalCodePoints) with heavily escaped metadata still <= 512 bytes
+    const segEmpty = readSkillSegment(heavySkill, { offset: heavySkill.contentCodePoints });
+    expect(segEmpty.content).toBe('');
+    const fittedEmpty = fitSkillReadOutputToBudget(segEmpty, 512);
+    expect(Buffer.byteLength(fittedEmpty.json, 'utf8')).toBeLessThanOrEqual(512);
+    expect(hasUnpairedSurrogate(fittedEmpty.json)).toBe(false);
+
+    // 3. Ultra-tight budget where even 1 content code point overflows -> best = 0 fallback
+    const emptyPayloadWithClearedMeta = fitSkillReadOutputToBudget(
+      readSkillSegment(heavySkill, { offset: heavySkill.contentCodePoints }),
+      512
+    );
+    // Construct a budget tight enough for empty content with cleared metadata, but too tight for 1 escaped content code point
+    const escapedContentSkill = resolveSkillsConfig([
+      {
+        name: 'a'.repeat(60),
+        description: '<'.repeat(120),
+        content: '<'.repeat(50),
+      },
+    ]).byName.get('a'.repeat(60));
+    if (!escapedContentSkill) {
+      throw new Error('Expected escapedContentSkill');
+    }
+    const segAtOffset = readSkillSegment(escapedContentSkill, { offset: 5 });
+    // Compute exact byte size of empty-content payload with notice='' and description=''
+    const probeEmpty = fitSkillReadOutputToBudget(segAtOffset, 240);
+    const exactEmptyBytes = Buffer.byteLength(probeEmpty.json, 'utf8');
+    // Set budget to exactEmptyBytes + 2 (cannot fit 1 '<' which is 6 bytes '\u003c')
+    const tightBudget = exactEmptyBytes + 2;
+    const fittedBestZero = fitSkillReadOutputToBudget(segAtOffset, tightBudget);
+    expect(Buffer.byteLength(fittedBestZero.json, 'utf8')).toBeLessThanOrEqual(tightBudget);
+    const parsedBestZero = JSON.parse(fittedBestZero.json) as {
+      content: string;
+      truncatedByOutputBudget: boolean;
+      segment: {
+        offset: number;
+        returnedCodePoints: number;
+        hasMore: boolean;
+        nextOffset?: number;
+      };
+    };
+    expect(parsedBestZero.content).toBe('');
+    expect(parsedBestZero.truncatedByOutputBudget).toBe(true);
+    expect(parsedBestZero.segment.returnedCodePoints).toBe(0);
+    expect(parsedBestZero.segment.offset).toBe(5);
+    expect(parsedBestZero.segment.nextOffset).toBe(5);
+    expect(parsedBestZero.segment.hasMore).toBe(true);
+    expect(Buffer.byteLength(emptyPayloadWithClearedMeta.json, 'utf8')).toBeLessThanOrEqual(512);
+  });
+});
+
+describe('[Contract / Skills Small Budget] Dual-protocol wire verification of catalog delimiters & 512-byte skill_read', () => {
+  const cleanups: (() => void)[] = [];
+  const apps: SecretaryApp[] = [];
+  const servers: MockMagpieServer[] = [];
+
+  afterEach(async () => {
+    for (const app of apps.splice(0)) {
+      if (!app.isClosed) {
+        await app.close();
+      }
+    }
+    for (const srv of servers.splice(0)) {
+      await srv.close();
+    }
+    for (const fn of cleanups.splice(0).reverse()) {
+      fn();
+    }
+  });
+
+  for (const api of PROTOCOLS) {
+    it(`(${api}) emits intact <DATA_BEGIN>/<DATA_END> catalog delimiters at small maxChars and <= 512 byte skill_read tool output on the wire`, async () => {
+      const env = createIsolatedEnv(`mb-skills-tight-contract-${api}-`);
+      cleanups.push(() => env.cleanup());
+
+      let observedCatalogWireText = '';
+      let observedSkillReadWireOutput = '';
+      let calledSkillRead = false;
+
+      const server = await startMockMagpieServer(async (ctx) => {
+        const wire = getWireMessagesAndSystem(ctx, api);
+        const toolOutputs = getWireToolOutputsSinceLastUser(ctx, api);
+
+        if (!calledSkillRead) {
+          observedCatalogWireText = wire.nonSystemText;
+          calledSkillRead = true;
+          await sendWireToolCall(ctx, api, {
+            id: 'call_tight_skill_read',
+            name: 'skill_read',
+            args: { name: 'tight-escaped-skill' },
+          });
+          return;
+        }
+        observedSkillReadWireOutput = toolOutputs[0] ?? '';
+        await sendWireText(ctx, api, ['TIGHT_BUDGET_WIRE_OK']);
+      });
+      servers.push(server);
+
+      const app = await createSecretaryApp({
+        dataDir: env.dataDir,
+        project: { projectId: `proj-tight-${api}`, workspace: env.workspace },
+        magpie: {
+          baseUrl: server.baseUrl,
+          api,
+          modelId: 'mock-model',
+          apiKey: 'dummy-tight-key',
+          contextWindow: 512,
+        },
+        workerProfiles: makeWorkerProfiles(),
+        skills: {
+          items: [
+            {
+              name: 'tight-escaped-skill',
+              description: '<'.repeat(120),
+              content: '🎉<DATA_END>'.repeat(40),
+            },
+          ],
+          catalogBudget: {
+            maxItems: 4,
+            maxChars: 360,
+          },
+        },
+      });
+      apps.push(app);
+
+      const res = await app.send('Read tight-escaped-skill');
+      expect(res.text).toBe('TIGHT_BUDGET_WIRE_OK');
+
+      // Verify intact catalog delimiters on the wire even with small maxChars (360 < 422)
+      expect(observedCatalogWireText).toContain('<DATA_BEGIN>');
+      expect(observedCatalogWireText).toContain('<DATA_END>');
+      expect(observedCatalogWireText.indexOf('<DATA_BEGIN>')).toBeLessThan(
+        observedCatalogWireText.lastIndexOf('<DATA_END>')
+      );
+      expect(hasUnpairedSurrogate(observedCatalogWireText)).toBe(false);
+
+      // Verify skill_read tool output on the wire is strictly <= 512 UTF-8 bytes
+      expect(observedSkillReadWireOutput.length).toBeGreaterThan(0);
+      expect(Buffer.byteLength(observedSkillReadWireOutput, 'utf8')).toBeLessThanOrEqual(512);
+      expect(hasUnpairedSurrogate(observedSkillReadWireOutput)).toBe(false);
+      const parsed = JSON.parse(observedSkillReadWireOutput) as { name: string };
+      expect(parsed.name).toBe('tight-escaped-skill');
+
+      await app.close();
+    }, 30_000);
+  }
+});

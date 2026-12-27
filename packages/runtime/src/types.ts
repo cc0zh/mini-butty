@@ -88,7 +88,8 @@ export type RuntimeSessionPhase =
   | 'unloading'
   | 'unknown';
 
-export type InterruptionReason = 'unpaired_tool_call' | 'unsettled_run' | 'unknown_state';
+export type InterruptionReason =
+  'unpaired_tool_call' | 'unsettled_run' | 'unsettled_goal' | 'unknown_state';
 
 export type SessionBusyPolicy = 'queue' | 'reject';
 
@@ -238,6 +239,8 @@ export interface PersistedSessionRecord {
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly lastSettledAt?: string;
+  /** Transcript leaf ID acknowledged during `resolveInterruption()` so reopen does not re-interrupt the same turn. */
+  readonly acknowledgedTranscriptLeafId?: string;
   readonly activeRun?: PersistedActiveRunInfo;
   readonly interruption?: PersistedInterruptionInfo;
 }
@@ -762,6 +765,12 @@ export interface CreateSessionRuntimeOptions {
   readonly dataDir: string;
   /** Default queue behavior for sessions managed by this runtime. */
   readonly defaultQueue?: SessionQueueConfig;
+  /**
+   * Maximum number of terminal goals retained per session in hot `goals.json` before older
+   * terminal goals and their linked `GoalResult` records are archived to per-session JSONL files.
+   * Defaults to `64`.
+   */
+  readonly maxTerminalGoalsPerSession?: number;
 }
 
 export interface RuntimeCloseResult {

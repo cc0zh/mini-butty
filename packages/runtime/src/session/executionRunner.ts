@@ -1169,6 +1169,88 @@ export class SessionExecutionRunner {
         try {
           await this.#mutateRecord((current) => buildIdleSessionRecord(current, transcriptCreated));
           const goalSettlement = await params.settleGoalAfterIndex?.(result);
+          if (goalSettlement?.status === 'rejected' && goalSettlement.reason === 'write_failed') {
+            const info = this.#enterInterruptedInMemory(
+              active.executionId,
+              active.runId,
+              'unsettled_goal',
+              active.baseline
+            );
+            this.#setRecord(
+              buildInterruptedSessionRecord(this.#getRecord(), transcriptCreated, info)
+            );
+            await this.#mutateRecord((current) =>
+              buildInterruptedSessionRecord(current, transcriptCreated, info)
+            ).catch(() => undefined);
+            const autoContinuation = params.buildStoppedAutoContinuation?.('session_interrupted');
+            const finalResult = { ...result, goalSettlement } as TResult;
+            onDeliverySettled?.({ kind: 'resolved', status: result.outcome, result: finalResult });
+            const traceInfo = await persistRunTrace({
+              executed: true,
+              outcome: result.outcome,
+              settled: false,
+              interrupted: true,
+              stage: 'post_host_settlement',
+              reasonCode: 'WRITE_FAILED',
+              durationMs: finishedDurationMs,
+              ...compactedField,
+              errorCode: 'WRITE_FAILED',
+              rawResult: finalResult,
+              goalSettlement,
+              ...(autoContinuation !== undefined ? { autoContinuation } : {}),
+            });
+            this.emitRunSettled(active, {
+              outcome: result.outcome,
+              settled: false,
+              sessionStatus: 'interrupted',
+              interrupted: true,
+              stage: 'post_host_settlement',
+              reasonCode: 'WRITE_FAILED',
+              ...(traceInfo.stopReason !== undefined ? { stopReason: traceInfo.stopReason } : {}),
+              durationMs: finishedDurationMs,
+              ...(traceInfo.usage !== undefined ? { usage: traceInfo.usage } : {}),
+              ...(traceInfo.compactionUsage !== undefined
+                ? { compactionUsage: traceInfo.compactionUsage }
+                : {}),
+              ...(traceInfo.inputCache !== undefined ? { inputCache: traceInfo.inputCache } : {}),
+              assistantEntryIds: traceInfo.assistantEntryIds,
+              entryAssociation: traceInfo.entryAssociation,
+              ...(traceInfo.traceRecorded === false ? { traceRecorded: false } : {}),
+              ...compactedField,
+              errorCode: 'WRITE_FAILED',
+              goalSettlement,
+              ...(autoContinuation !== undefined ? { autoContinuation } : {}),
+              ...(active.externalWaitRequested === true ? { externalWaitRequested: true } : {}),
+            });
+            this.emitSessionInterrupted(
+              'unsettled_goal',
+              active.executionId,
+              active.runId,
+              deliveryId
+            );
+            return finalResult;
+          }
+          if (goalSettlement?.status === 'rejected' && existsSync(resolvedFile)) {
+            let rejectedLeafId: string | undefined;
+            try {
+              const baselineAfterReject = readPersistedBranchBaseline({
+                sessionDir: resolvedDir,
+                sessionFile: resolvedFile,
+                expectedSessionId: this.#sessionId,
+                expectedCwd: this.#workspace,
+              });
+              if (baselineAfterReject.kind === 'entry') {
+                rejectedLeafId = baselineAfterReject.leafId;
+              }
+            } catch {
+              // Best-effort leaf capture for cleanly rejected goal declarations.
+            }
+            if (rejectedLeafId !== undefined) {
+              await this.#mutateRecord((current) =>
+                buildIdleSessionRecord(current, transcriptCreated, undefined, rejectedLeafId)
+              ).catch(() => undefined);
+            }
+          }
           const preparedMaybe = params.prepareAutoContinuationOnSettled?.({
             result,
             goalSettlement,

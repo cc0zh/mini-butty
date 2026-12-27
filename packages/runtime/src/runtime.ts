@@ -105,7 +105,13 @@ export async function createSessionRuntime(
   let traceStore: SerializedTraceStore;
   try {
     indexStore = new SerializedIndexStore(dataDir);
-    goalStore = new SerializedGoalStore(dataDir, () => indexStore.getSnapshot());
+    goalStore = new SerializedGoalStore(
+      dataDir,
+      () => indexStore.getSnapshot(),
+      options.maxTerminalGoalsPerSession !== undefined
+        ? { maxTerminalGoalsPerSession: options.maxTerminalGoalsPerSession }
+        : undefined
+    );
     approvalStore = new SerializedApprovalRuleStore(dataDir, () => indexStore.getSnapshot());
     traceStore = new SerializedTraceStore(dataDir, () => indexStore.getSnapshot());
   } catch (error) {
@@ -237,6 +243,7 @@ export async function createSessionRuntime(
     const reconciled = await reconcileSessionRecord({
       dataDir,
       indexStore,
+      goalStore,
       sessionId,
       isLoaded: false,
       onInterrupted: emitReconciledInterruption,
@@ -587,6 +594,7 @@ export async function createSessionRuntime(
         const reconciled = await reconcileSessionRecord({
           dataDir,
           indexStore,
+          goalStore,
           sessionId,
           isLoaded: false,
           onInterrupted: emitReconciledInterruption,
@@ -852,6 +860,7 @@ export async function createSessionRuntime(
       const reconciled = await reconcileSessionRecord({
         dataDir,
         indexStore,
+        goalStore,
         sessionId,
         isLoaded: false,
         onInterrupted: emitReconciledInterruption,
