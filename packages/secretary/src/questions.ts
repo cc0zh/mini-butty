@@ -742,25 +742,26 @@ function truncateLine(text: string, maxChars: number): string {
   return truncateCodePoints(text, maxChars, { collapseWhitespace: true });
 }
 
-export function buildBoundedPendingQuestionsContext(
-  store: SecretaryStoreFile
-): TransientContextItem | undefined {
+export function buildBoundedPendingQuestionsContextWithIncluded(store: SecretaryStoreFile): {
+  readonly item?: TransientContextItem;
+  readonly includedQuestions: readonly SecretaryQuestionSummary[];
+} {
   const openQuestions = (store.questions ?? [])
     .map((q) => evaluateQuestionActionability(q, store))
     .filter((q) => q.isActionable);
 
   if (openQuestions.length === 0) {
-    return undefined;
+    return { includedQuestions: [] };
   }
 
   const lines: string[] = [
     `Pending business questions (open=${openQuestions.length}; use session_answer(questionId, answer) once unambiguous, or ask user to clarify if multiple works have similar questions):`,
   ];
   let totalChars = lines[0]?.length ?? 0;
-  let included = 0;
+  const includedQuestions: SecretaryQuestionSummary[] = [];
 
   for (const q of openQuestions) {
-    if (included >= MAX_PENDING_QUESTIONS_INDEX_ITEMS) {
+    if (includedQuestions.length >= MAX_PENDING_QUESTIONS_INDEX_ITEMS) {
       break;
     }
     const workPart =
@@ -776,11 +777,20 @@ export function buildBoundedPendingQuestionsContext(
     }
     lines.push(line);
     totalChars += line.length + 1;
-    included += 1;
+    includedQuestions.push(q);
   }
 
   return {
-    label: PENDING_QUESTIONS_CONTEXT_LABEL,
-    content: lines.join('\n'),
+    item: {
+      label: PENDING_QUESTIONS_CONTEXT_LABEL,
+      content: lines.join('\n'),
+    },
+    includedQuestions,
   };
+}
+
+export function buildBoundedPendingQuestionsContext(
+  store: SecretaryStoreFile
+): TransientContextItem | undefined {
+  return buildBoundedPendingQuestionsContextWithIncluded(store).item;
 }

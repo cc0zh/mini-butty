@@ -1760,6 +1760,8 @@ describe('[Contract / M5.3] Dual-protocol Real Pi SDK + MockMagpie foreground me
       let deprecatedUeId = '';
       let workerSessionId = '';
       let capturedToolOutputs: string[] = [];
+      let capturedInjectedSystemPrompt = '';
+      let capturedInjectedNonSystemText = '';
       const observedToolOrder: string[] = [];
 
       const server = await startMockMagpieServer(async (ctx) => {
@@ -1955,6 +1957,33 @@ describe('[Contract / M5.3] Dual-protocol Real Pi SDK + MockMagpie foreground me
             return;
           }
 
+          if (userText.includes('INJECTED_PENDING_Q_NO_LISTQ')) {
+            if (toolOutputs.length === 0) {
+              const wire = getWireMessagesAndSystem(ctx, api);
+              capturedInjectedSystemPrompt = wire.systemText;
+              capturedInjectedNonSystemText = wire.nonSystemText;
+              // Model reads injected [secretary-pending-questions] directly WITHOUT calling list_questions
+              await sendWireToolCall(ctx, api, {
+                id: 'inj-mw-ue-1',
+                name: 'memory_write',
+                args: {
+                  action: 'create',
+                  title: 'Injected Worker Question Rule',
+                  summary: 'Attempted user_explicit from injected pending question',
+                  content:
+                    'Must be blocked because [secretary-pending-questions] injected untrusted worker question.',
+                  category: 'rule',
+                  scope: { kind: 'general' },
+                  source: 'user_explicit',
+                },
+              });
+              return;
+            }
+            capturedToolOutputs = [...toolOutputs];
+            await sendWireText(ctx, api, ['INJECTED_Q_TAINT_DONE']);
+            return;
+          }
+
           if (userText.includes('RESTATE_CLEAN_RULE')) {
             if (toolOutputs.length === 0) {
               await sendWireToolCall(ctx, api, {
@@ -2028,6 +2057,13 @@ describe('[Contract / M5.3] Dual-protocol Real Pi SDK + MockMagpie foreground me
       });
       deprecatedUeId = depDone.memoryId;
 
+      // 1. Positive control (before any worker question is pending): empty list_questions + list_works metadata does NOT taint user_explicit
+      await app.send('EMPTY_LISTQ_AND_LISTWORKS_OK');
+      expect(approvalRequests.length).toBe(1);
+      expect(approvalRequests[0]?.sawUntrustedWorkerContentInTurn).toBe(false);
+      expect(capturedToolOutputs[2]).toContain('"source": "user_explicit"');
+      const storeVersionBeforeTaint = (await app.memory.status()).storeVersion;
+
       // Delegate worker and wait for its ask_user question to settle as pending_secretary
       await app.send('DELEGATE_Q_WORKER');
       for (let i = 0; i < 60; i += 1) {
@@ -2039,15 +2075,18 @@ describe('[Contract / M5.3] Dual-protocol Real Pi SDK + MockMagpie foreground me
       expect(pendingQs.length).toBe(1);
       expect(pendingQs[0]?.askerRole).toBe('worker');
 
-      // 1. Positive control: empty list_questions + list_works metadata does NOT taint user_explicit
-      await app.send('EMPTY_LISTQ_AND_LISTWORKS_OK');
-      expect(approvalRequests.length).toBe(1);
-      expect(approvalRequests[0]?.sawUntrustedWorkerContentInTurn).toBe(false);
-      expect(capturedToolOutputs[2]).toContain('"source": "user_explicit"');
-      const storeVersionBeforeTaint = (await app.memory.status()).storeVersion;
+      // 1b. [secretary-pending-questions] taint guard: even WITHOUT calling list_questions,
+      // injected worker question text/options taints the foreground turn and blocks user_explicit!
+      const approvalsBeforeTaint = approvalRequests.length;
+      await app.send('INJECTED_PENDING_Q_NO_LISTQ');
+      expect(capturedInjectedSystemPrompt).toContain('[secretary-pending-questions]');
+      expect(capturedInjectedSystemPrompt).toContain('user_explicit');
+      expect(capturedInjectedNonSystemText).toContain('[secretary-pending-questions]');
+      expect(capturedInjectedNonSystemText).toContain('SYNTHETIC_WORKER_QUESTION');
+      expect(capturedToolOutputs[0]).toContain('MEMORY_AUTHORITY_FORBIDDEN');
+      expect(approvalRequests.length).toBe(approvalsBeforeTaint);
 
       // 2. Same-turn list_questions({}) returning worker payload blocks ALL 5 high-authority writes, allows observed
-      const approvalsBeforeTaint = approvalRequests.length;
       await app.send('LIST_QUESTIONS_TAINT_CHECK');
       expect(observedToolOrder).toEqual([
         'list_questions',
@@ -2079,7 +2118,14 @@ describe('[Contract / M5.3] Dual-protocol Real Pi SDK + MockMagpie foreground me
       expect(capturedToolOutputs[1]).toContain('MEMORY_AUTHORITY_FORBIDDEN');
       expect(approvalRequests.length).toBe(approvalsBeforeTaint);
 
-      // 3. Different foreground execution without worker payload succeeds cleanly (no cross-turn taint)
+      // 3. Once the pending worker question is answered (no longer injected in [secretary-pending-questions]),
+      // a clean foreground execution succeeds without cross-turn taint.
+      const pendingQuestionId = pendingQs[0]?.questionId;
+      expect(pendingQuestionId).toBeTruthy();
+      await app.answerQuestion({
+        questionId: pendingQuestionId ?? '',
+        answer: 'Use pnpm',
+      });
       await app.send('RESTATE_CLEAN_RULE');
       expect(approvalRequests.length).toBe(approvalsBeforeTaint + 1);
       expect(approvalRequests.at(-1)?.sawUntrustedWorkerContentInTurn).toBe(false);

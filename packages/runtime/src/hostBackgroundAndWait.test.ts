@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { HostToolDefinition, MagpieApi } from '@mini-butty/engine';
@@ -10,6 +10,7 @@ import {
   type MockGatewayContext,
   type MockMagpieServer,
   sendWireText,
+  sendWireToolCall,
   startMockMagpieServer,
   Type,
   withTimeout,
@@ -472,6 +473,153 @@ describe('[Runtime Contract] M4.4 deliverBackground, user preemption, turn tool 
       });
       expect(after3?.status).toBe('active');
       expect(session.isBusy).toBe(false);
+    });
+
+    it(`(${api}) [Contract / External Wait Boundaries] scrubs secrets and enforces 4000-char raw/post-scrub limit before hiding goal tools`, async () => {
+      const env = createIsolatedEnv(`mb-rt-wait-sec-${api}-`);
+      cleanups.push(() => env.cleanup());
+
+      const runtime = await createSessionRuntime({ dataDir: env.dataDir });
+      runtimes.push(runtime);
+
+      const secretVal = 'TOP_SECRET_WAIT_TOKEN_987654';
+      const shortSecret = 'k12';
+      let mode: 'oversized_raw_then_complete' | 'oversized_post_scrub_then_valid_wait' =
+        'oversized_raw_then_complete';
+
+      const server = await startMockMagpieServer(async (ctx) => {
+        const toolOutputs = getWireToolOutputsSinceLastUser(ctx, api);
+        if (mode === 'oversized_raw_then_complete') {
+          if (toolOutputs.length === 0) {
+            // Raw reason > 4000 chars: must be rejected WITHOUT hiding goal_complete!
+            await sendWireToolCall(ctx, api, {
+              id: `c_over_raw_${ctx.request.id}`,
+              name: 'ask_wait',
+              args: { reason: 'x'.repeat(4001) },
+            });
+            return;
+          }
+          if (toolOutputs.length === 1) {
+            await sendWireToolCall(ctx, api, {
+              id: `c_complete_after_reject_${ctx.request.id}`,
+              name: 'goal_complete',
+              args: { summary: 'Completed cleanly after oversized wait rejection.' },
+            });
+            return;
+          }
+          await sendWireText(ctx, api, ['COMPLETED_AFTER_OVERSIZED_WAIT']);
+          return;
+        }
+
+        // mode === 'oversized_post_scrub_then_valid_wait'
+        if (toolOutputs.length === 0) {
+          // 4000 raw chars, but replacing k12 -> [REDACTED] (+7 chars) expands to 4007 > 4000!
+          await sendWireToolCall(ctx, api, {
+            id: `c_over_scrub_${ctx.request.id}`,
+            name: 'ask_wait',
+            args: { reason: `${shortSecret}${'a'.repeat(3997)}` },
+          });
+          return;
+        }
+        if (toolOutputs.length === 1) {
+          // Valid wait containing secret: must be scrubbed before persisting in goals.json!
+          await sendWireToolCall(ctx, api, {
+            id: `c_valid_scrub_wait_${ctx.request.id}`,
+            name: 'ask_wait',
+            args: { reason: `Need approval for key ${secretVal} before proceeding` },
+          });
+          return;
+        }
+        await sendWireText(ctx, api, ['WAITING_SCRUBBED']);
+      });
+      servers.push(server);
+
+      const session = await runtime.createSession({
+        sessionId: 'sess-wait-sec',
+        project: { projectId: 'proj-wait-sec', workspace: env.workspace },
+        magpie: { baseUrl: server.baseUrl, api, modelId: 'mock-model', apiKey: 'test-key' },
+        goalDeclarationTools: true,
+        redaction: { secretValues: [secretVal, shortSecret] },
+        tools: (ctx) => [
+          {
+            name: 'ask_wait',
+            label: 'Ask Wait',
+            description: 'Yield turn to wait for external input.',
+            parameters: Type.Object({ reason: Type.String() }),
+            async execute(toolCallId, rawParams) {
+              const reason = (rawParams as { reason: string }).reason;
+              const res = ctx.requestExternalWait({ toolCallId, reason, singlePerRun: true });
+              if (!res.accepted) {
+                throw new Error(`Wait rejected: ${res.reason}`);
+              }
+              return { content: [{ type: 'text', text: 'Wait recorded' }], details: {} };
+            },
+          },
+        ],
+        policy: { allowedTools: ['ask_wait'] },
+      });
+
+      const goal1 = await runtime.createGoal({
+        projectId: 'proj-wait-sec',
+        sessionId: 'sess-wait-sec',
+        workspace: env.workspace,
+        text: 'Goal 1 oversized raw check',
+      });
+
+      mode = 'oversized_raw_then_complete';
+      const r1 = await session.send('Run oversized raw then complete');
+      expect(r1.executed).toBe(true);
+      if (r1.executed) {
+        expect(r1.externalWaitRequested).toBeUndefined();
+        const waitCall = r1.toolCalls.find((t) => t.toolName === 'ask_wait');
+        expect(waitCall?.isError).toBe(true);
+        const completeCall = r1.toolCalls.find((t) => t.toolName === 'goal_complete');
+        expect(completeCall).toBeDefined();
+        expect(completeCall?.isError).toBe(false);
+        expect(r1.goalSettlement?.status).toBe('committed');
+        expect(r1.goalSettlement?.targetStatus).toBe('completed');
+      }
+      const g1After = await runtime.getGoal({
+        projectId: 'proj-wait-sec',
+        sessionId: 'sess-wait-sec',
+        workspace: env.workspace,
+        goalId: goal1.goalId,
+        includeTerminal: true,
+      });
+      expect(g1After?.status).toBe('completed');
+
+      const goal2 = await runtime.createGoal({
+        projectId: 'proj-wait-sec',
+        sessionId: 'sess-wait-sec',
+        workspace: env.workspace,
+        text: 'Goal 2 post-scrub length & secret redaction',
+      });
+
+      mode = 'oversized_post_scrub_then_valid_wait';
+      const r2 = await session.send('Run post-scrub oversized then scrubbed wait');
+      expect(r2.executed).toBe(true);
+      if (r2.executed) {
+        expect(r2.externalWaitRequested).toBe(true);
+        expect(r2.goalSettlement?.status).toBe('committed');
+        expect(r2.goalSettlement?.targetStatus).toBe('waiting');
+        const firstWait = r2.toolCalls.find((t) => t.toolCallId.includes('c_over_scrub_'));
+        expect(firstWait?.isError).toBe(true);
+        const secondWait = r2.toolCalls.find((t) => t.toolCallId.includes('c_valid_scrub_wait_'));
+        expect(secondWait?.isError).toBe(false);
+      }
+      const g2After = await runtime.getGoal({
+        projectId: 'proj-wait-sec',
+        sessionId: 'sess-wait-sec',
+        workspace: env.workspace,
+        goalId: goal2.goalId,
+        includeTerminal: true,
+      });
+      expect(g2After?.status).toBe('waiting');
+      expect(g2After?.waitingReason).toContain('[REDACTED]');
+      expect(g2After?.waitingReason).not.toContain(secretVal);
+      const goalsFileRaw = readFileSync(join(env.dataDir, 'goals.json'), 'utf8');
+      expect(goalsFileRaw).not.toContain(secretVal);
+      expect(goalsFileRaw).toContain('[REDACTED]');
     });
   }
 });

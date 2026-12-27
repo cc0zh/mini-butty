@@ -845,6 +845,8 @@ export async function reconcilePendingStagesOnOpen(params: {
           ? finalTrace.deliveryId
           : undefined;
       const targetOriginExecutionId = currentStage.originExecutionId ?? anchor.executionId;
+      const targetExternalWaitRequested =
+        finalTrace.externalWaitRequested === true ? true : currentStage.externalWaitRequested;
 
       const needsPatch =
         currentStage.settlement !== nextSettlement ||
@@ -852,6 +854,7 @@ export async function reconcilePendingStagesOnOpen(params: {
         currentStage.latestDeliveryId !== targetLatestDeliveryId ||
         currentStage.originExecutionId !== targetOriginExecutionId ||
         currentStage.resultId !== targetResultId ||
+        currentStage.externalWaitRequested !== targetExternalWaitRequested ||
         currentStage.assistantEntryIds.join('\0') !== targetEntries.join('\0') ||
         currentStage.toolFailures.length !== aggFailures.length;
 
@@ -892,6 +895,7 @@ export async function reconcilePendingStagesOnOpen(params: {
             ...(finalTrace.goalSettlement?.reason !== undefined
               ? { goalSettlementReason: finalTrace.goalSettlement.reason }
               : {}),
+            ...(targetExternalWaitRequested === true ? { externalWaitRequested: true } : {}),
             toolFailures: aggFailures,
             settledAt: finalTrace.settledAt,
           },
@@ -1033,6 +1037,22 @@ export async function reconcilePendingStagesOnOpen(params: {
           ...(upd.patch.goalSettlementReason !== undefined
             ? { goalSettlementReason: upd.patch.goalSettlementReason }
             : {}),
+          ...((upd.patch.externalWaitRequested ?? cur.externalWaitRequested) === true
+            ? { externalWaitRequested: true }
+            : {}),
+          ...(cur.invalidatedReasonCode !== undefined
+            ? { invalidatedReasonCode: cur.invalidatedReasonCode }
+            : {}),
+          ...(cur.invalidatedReason !== undefined
+            ? { invalidatedReason: cur.invalidatedReason }
+            : {}),
+          ...(cur.invalidatedByFollowUpId !== undefined
+            ? { invalidatedByFollowUpId: cur.invalidatedByFollowUpId }
+            : {}),
+          ...(cur.invalidatedByFollowUpVersion !== undefined
+            ? { invalidatedByFollowUpVersion: cur.invalidatedByFollowUpVersion }
+            : {}),
+          ...(cur.invalidatedAt !== undefined ? { invalidatedAt: cur.invalidatedAt } : {}),
           ...((upd.patch.settledAt ?? cur.settledAt) !== undefined
             ? { settledAt: upd.patch.settledAt ?? cur.settledAt }
             : {}),

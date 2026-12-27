@@ -70,7 +70,7 @@ import {
   SECRETARY_TOOL_NAMES,
 } from './prompts.js';
 import {
-  buildBoundedPendingQuestionsContext,
+  buildBoundedPendingQuestionsContextWithIncluded,
   createListQuestionsTool,
   createSessionAnswerTool,
   createSharedAskUserTool,
@@ -4932,9 +4932,15 @@ class SecretaryAppImpl implements SecretaryApp {
 
     const items: TransientContextItem[] = [indexItem];
     if (this.#questionConfig.enabled) {
-      const qCtx = buildBoundedPendingQuestionsContext(snap);
+      const { item: qCtx, includedQuestions } =
+        buildBoundedPendingQuestionsContextWithIncluded(snap);
       if (qCtx) {
         items.push(qCtx);
+        if (ctx.origin === 'user') {
+          this.#markUntrustedExternalContentIfForeground(
+            hasUntrustedQuestionPayload(includedQuestions)
+          );
+        }
       }
     }
     const fuCtx = this.#followUpManager.buildTransientContext();

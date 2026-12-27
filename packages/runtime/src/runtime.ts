@@ -124,16 +124,22 @@ export async function createSessionRuntime(
     }
   };
 
+  const verifySessionSlotOwnership = (
+    sessionId: string,
+    projectId: string,
+    workspace?: string
+  ): { readonly isOpening: boolean } => {
+    const slot = registry.getSlot(sessionId);
+    if (slot) {
+      registry.verifySlotOwnership(slot, sessionId, projectId, workspace);
+    }
+    return { isOpening: slot?.kind === 'opening' };
+  };
+
   const goalController = createGoalController({
     goalStore,
     getIndexSnapshot: () => indexStore.getSnapshot(),
-    verifySessionSlotOwnership: (sessionId, projectId, workspace) => {
-      const slot = registry.getSlot(sessionId);
-      if (slot) {
-        registry.verifySlotOwnership(slot, sessionId, projectId, workspace);
-      }
-      return { isOpening: slot?.kind === 'opening' };
-    },
+    verifySessionSlotOwnership,
     assertOpen,
     onSessionGoalCommitted: (sessionId, activeGoal) => {
       registry.getLoadedInstance(sessionId)?.onGoalCommitted(activeGoal);
@@ -1082,7 +1088,7 @@ export async function createSessionRuntime(
 
     async listApprovalRules(filter) {
       assertOpen();
-      return approvalStore.listRules(filter);
+      return approvalStore.listRules(filter, { verifySessionSlotOwnership });
     },
 
     async revokeApprovalRule(revokeOptions) {

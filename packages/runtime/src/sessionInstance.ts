@@ -24,7 +24,7 @@ import {
   type TransientContextInput,
   type TransientContextItem,
 } from '@mini-butty/engine';
-import { createSecretValuesSupplier } from '@mini-butty/shared';
+import { createSecretValuesSupplier, scrubSecretsFromText } from '@mini-butty/shared';
 import {
   type NormalizedRuntimeApprovalConfig,
   type SerializedApprovalRuleStore,
@@ -76,6 +76,7 @@ import {
   GOAL_DECLARATION_TOOL_NAMES,
   type GoalDeclarationSink,
   GoalRunDeclarationTracker,
+  isValidGoalDeclarationFinalText,
 } from './goalTools.js';
 import {
   type ActiveRunHandle,
@@ -1330,17 +1331,27 @@ export class RuntimeSessionImpl implements RuntimeSession {
     ) {
       return { accepted: false, reason: 'invalid_reason' };
     }
+    const trimmedReason = request.reason.trim();
+    if (!isValidGoalDeclarationFinalText(trimmedReason)) {
+      return { accepted: false, reason: 'invalid_reason' };
+    }
+    const scrubbedReason = scrubSecretsFromText(
+      trimmedReason,
+      buildCombinedSecretValues(this.#hostOptions)
+    ).trim();
+    if (!isValidGoalDeclarationFinalText(scrubbedReason)) {
+      return { accepted: false, reason: 'invalid_reason' };
+    }
     const active = state.active;
     if (request.singlePerRun !== false && active.externalWaitRequested === true) {
       return { accepted: false, reason: 'already_waiting_in_run' };
     }
-    const trimmedReason = request.reason.trim();
     active.externalWaitRequested = true;
-    active.externalWaitReason = trimmedReason;
+    active.externalWaitReason = scrubbedReason;
     active.externalWaitToolCallId = request.toolCallId;
     active.goalTracker?.recordExternalWait({
       toolCallId: request.toolCallId,
-      reason: trimmedReason,
+      reason: scrubbedReason,
     });
     if (request.singlePerRun !== false) {
       for (const declTool of this.#enabledDeclarationTools) {

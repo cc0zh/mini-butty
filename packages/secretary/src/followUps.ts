@@ -19,7 +19,7 @@ import {
 } from '@mini-butty/shared';
 import { SecretaryError } from './errors.js';
 import { scrubTextWithSecrets } from './questions.js';
-import { getCurrentStage } from './reconcile.js';
+import { getCurrentStage, mergeToolFailures } from './reconcile.js';
 import {
   doesFollowUpOwnWorkerStage,
   getStageRequirementVersion,
@@ -51,6 +51,7 @@ import type {
   PersistedFollowUpSourceSnapshot,
   PersistedManagedWorkerRecord,
   PersistedQuestionRecord,
+  PersistedWorkerStageRecord,
   ReadWorkResultOptions,
   SecretaryFollowUpAction,
   SecretaryFollowUpConfig,
@@ -58,7 +59,9 @@ import type {
   SecretaryFollowUpReviewVerdict,
   SecretaryFollowUpStatus,
   SecretaryFollowUpSummary,
+  SecretaryStageSettlementStatus,
   SecretaryStoreFile,
+  SecretaryToolFailureSummary,
   SecretaryWorkResultView,
   WorkerProfileRegistry,
 } from './types.js';
@@ -1829,6 +1832,7 @@ function appendBoundedAttempt(
 export class FollowUpManager {
   readonly #host: FollowUpHostAdapter;
   readonly #config: ResolvedFollowUpConfig;
+  readonly #preOpenReconcile: boolean;
   readonly #openReviewers = new Map<string, RuntimeSession>();
   readonly #reviewerExecutionToFollowUp = new Map<string, string>();
   readonly #reviewerDeliveryToFollowUp = new Map<string, string>();
@@ -1837,9 +1841,14 @@ export class FollowUpManager {
   #evalTail: Promise<void> = Promise.resolve();
   #evalQueued = false;
 
-  constructor(host: FollowUpHostAdapter, config: ResolvedFollowUpConfig) {
+  constructor(
+    host: FollowUpHostAdapter,
+    config: ResolvedFollowUpConfig,
+    options?: { readonly preOpenReconcile?: boolean }
+  ) {
     this.#host = host;
     this.#config = config;
+    this.#preOpenReconcile = options?.preOpenReconcile === true;
   }
 
   get enabled(): boolean {
@@ -2127,9 +2136,24 @@ export class FollowUpManager {
     // 1. Propagate any cancellations / requirement revisions / stale dependencies first.
     let wakeNeeded = await this.#host.store.mutate((draft) => this.runSyncPropagation(draft, now));
 
-    // 2. Evaluate 'waiting' follow-ups in seq order.
+    // 2. Evaluate 'waiting' and 'ready' follow-ups in seq order, plus any settled dispatched follow-ups
+    // awaiting post-open review dispatch.
     const snap0 = this.#host.store.getSnapshot();
-    const candidates = [...(snap0.followUps ?? [])]
+    const settledDispatched = [...(snap0.followUps ?? [])]
+      .filter((f) => (f.status === 'dispatched' || f.status === 'rework_dispatched') && !f.stale)
+      .sort((a, b) => a.seq - b.seq);
+    for (const fu of settledDispatched) {
+      if (this.#host.isClosed()) return;
+      if (!fu.targetSessionId) continue;
+      const worker = this.#host.store.getSnapshot().workers[fu.targetSessionId];
+      const stage = worker ? getCurrentStage(worker) : undefined;
+      if (stage && stage.settlement !== 'pending') {
+        await this.#handleTargetWorkerSettled(fu.followUpId);
+      }
+    }
+
+    const snapAfterSettled = this.#host.store.getSnapshot();
+    const candidates = [...(snapAfterSettled.followUps ?? [])]
       .filter((f) => f.status === 'waiting' || f.status === 'ready')
       .sort((a, b) => a.seq - b.seq);
 
@@ -3007,6 +3031,11 @@ export class FollowUpManager {
         }
       });
       this.#host.scheduleBackgroundWakeup();
+      return;
+    }
+
+    if (this.#preOpenReconcile) {
+      // Defer launching brand-new reviewer sessions until after openSecretaryApp completes.
       return;
     }
 
@@ -4929,18 +4958,13 @@ export class FollowUpManager {
 
     for (const fu of followUps) {
       const pd = fu.pendingDispatch;
-      if (pd && pd.kind === 'review') {
-        await this.#host.runtime
-          .reconcileSession({
-            projectId: this.#host.projectId,
-            sessionId: pd.sessionId,
-            workspace: this.#host.workspace,
-          })
-          .catch(() => undefined);
-      }
-      const revSessionId = fu.reviewState?.activeReviewerSessionId;
-      const revDeliveryId = fu.reviewState?.activeReviewerDeliveryId;
-      if (fu.status === 'reviewing' && revSessionId && revDeliveryId) {
+      const revSessionId =
+        fu.reviewState?.activeReviewerSessionId ??
+        (pd?.kind === 'review' ? pd.sessionId : undefined);
+      const revDeliveryId =
+        fu.reviewState?.activeReviewerDeliveryId ??
+        (pd?.kind === 'review' ? pd.deliveryId : undefined);
+      if ((fu.status === 'reviewing' || pd?.kind === 'review') && revSessionId && revDeliveryId) {
         const revSummary = await this.#host.runtime
           .reconcileSession({
             projectId: this.#host.projectId,
@@ -4974,20 +4998,45 @@ export class FollowUpManager {
             executed: true,
           });
         }
+      } else if (pd && pd.kind === 'review') {
+        await this.#host.runtime
+          .reconcileSession({
+            projectId: this.#host.projectId,
+            sessionId: pd.sessionId,
+            workspace: this.#host.workspace,
+          })
+          .catch(() => undefined);
       }
     }
 
     // 2. Check pendingDispatch for worker / rework / review without blindly replaying.
-    const workerPendingResults = new Map<
-      string,
-      {
-        readonly foundInRuntime: boolean;
-        readonly interrupted: boolean;
-        readonly executionId?: string;
-        readonly runId?: string;
-        readonly acceptedAt?: string;
-      }
-    >();
+    interface PendingDispatchReconcileInfo {
+      readonly foundInRuntime: boolean;
+      readonly interrupted: boolean;
+      readonly originExecutionId?: string;
+      readonly executionId?: string;
+      readonly latestDeliveryId?: string;
+      readonly runId?: string;
+      readonly acceptedAt?: string;
+      readonly settlement?: SecretaryStageSettlementStatus;
+      readonly executed?: boolean;
+      readonly outcome?: PersistedWorkerStageRecord['outcome'];
+      readonly stopReason?: string;
+      readonly errorCode?: string;
+      readonly reasonCode?: string;
+      readonly assistantEntryIds?: readonly string[];
+      readonly entryAssociation?: PersistedWorkerStageRecord['entryAssociation'];
+      readonly resultId?: string;
+      readonly goalId?: string;
+      readonly goalRevision?: number;
+      readonly goalSettlementStatus?: PersistedWorkerStageRecord['goalSettlementStatus'];
+      readonly goalSettlementReason?: PersistedWorkerStageRecord['goalSettlementReason'];
+      readonly externalWaitRequested?: boolean;
+      readonly toolFailures?: readonly SecretaryToolFailureSummary[];
+      readonly settledAt?: string;
+    }
+
+    const workerPendingResults = new Map<string, PendingDispatchReconcileInfo>();
 
     for (const fu of followUps) {
       const pd = fu.pendingDispatch;
@@ -4999,6 +5048,108 @@ export class FollowUpManager {
           workspace: this.#host.workspace,
         })
         .catch(() => undefined);
+
+      if (pd.kind === 'worker' || pd.kind === 'rework') {
+        const workerRec = snap.workers[pd.sessionId];
+        const knownDeliveryIds: string[] = [pd.deliveryId];
+        const knownExecutionIds: string[] = [];
+        if (workerRec) {
+          for (const s of workerRec.stages) {
+            knownDeliveryIds.push(s.deliveryId);
+            if (s.latestDeliveryId !== undefined) {
+              knownDeliveryIds.push(s.latestDeliveryId);
+            }
+            if (s.originExecutionId !== undefined) {
+              knownExecutionIds.push(s.originExecutionId);
+            }
+            if (s.executionId !== undefined) {
+              knownExecutionIds.push(s.executionId);
+            }
+          }
+        }
+        const expectedGoalId = workerRec?.goalMode === 'goal' ? workerRec.goalId : undefined;
+        const chainResult = await this.#host.runtime
+          .resolveExecutionChain({
+            projectId: this.#host.projectId,
+            sessionId: pd.sessionId,
+            workspace: this.#host.workspace,
+            deliveryId: pd.deliveryId,
+            ...(expectedGoalId !== undefined ? { expectedGoalId } : {}),
+            acceptedAt: pd.createdAt,
+            knownDeliveryIds,
+            knownExecutionIds,
+          })
+          .catch(() => undefined);
+
+        if (chainResult?.status === 'resolved') {
+          const { anchor, finalTrace, chain: chainTraces } = chainResult;
+          const nextSettlement: SecretaryStageSettlementStatus =
+            summary?.status === 'interrupted' || finalTrace.interrupted
+              ? 'interrupted'
+              : !finalTrace.settled
+                ? 'unsettled_unknown'
+                : !finalTrace.executed
+                  ? 'cancelled_pre_exec'
+                  : 'settled';
+          const targetResultId =
+            nextSettlement === 'settled' ? finalTrace.goalSettlement?.resultId : undefined;
+          const targetEntries =
+            nextSettlement === 'settled' ? [...finalTrace.assistantEntryIds] : [];
+          const targetLatestDeliveryId =
+            finalTrace.deliveryId !== undefined && finalTrace.deliveryId !== pd.deliveryId
+              ? finalTrace.deliveryId
+              : undefined;
+          const aggFailures = mergeToolFailures(
+            [],
+            chainTraces.flatMap((trace) =>
+              (trace.tools ?? [])
+                .filter((t) => t.isError)
+                .map((t) => ({
+                  toolName: t.toolName,
+                  stage: t.stage,
+                  ...(t.reasonCode !== undefined ? { reasonCode: t.reasonCode } : {}),
+                }))
+            )
+          );
+          workerPendingResults.set(fu.followUpId, {
+            foundInRuntime: true,
+            interrupted: summary?.status === 'interrupted' || finalTrace.interrupted,
+            originExecutionId: anchor.executionId,
+            executionId: finalTrace.executionId,
+            ...(targetLatestDeliveryId !== undefined
+              ? { latestDeliveryId: targetLatestDeliveryId }
+              : {}),
+            runId: finalTrace.runId,
+            acceptedAt: anchor.startedAt ?? pd.createdAt,
+            settlement: nextSettlement,
+            executed: finalTrace.executed,
+            outcome: finalTrace.outcome,
+            ...(finalTrace.stopReason !== undefined ? { stopReason: finalTrace.stopReason } : {}),
+            ...(finalTrace.errorCode !== undefined ? { errorCode: finalTrace.errorCode } : {}),
+            ...(finalTrace.reasonCode !== undefined ? { reasonCode: finalTrace.reasonCode } : {}),
+            assistantEntryIds: targetEntries,
+            entryAssociation: finalTrace.entryAssociation,
+            ...(targetResultId !== undefined ? { resultId: targetResultId } : {}),
+            ...(finalTrace.goalSettlement?.goalId !== undefined
+              ? { goalId: finalTrace.goalSettlement.goalId }
+              : {}),
+            ...(finalTrace.goalSettlement?.revision !== undefined
+              ? { goalRevision: finalTrace.goalSettlement.revision }
+              : {}),
+            ...(finalTrace.goalSettlement?.status !== undefined
+              ? { goalSettlementStatus: finalTrace.goalSettlement.status }
+              : {}),
+            ...(finalTrace.goalSettlement?.reason !== undefined
+              ? { goalSettlementReason: finalTrace.goalSettlement.reason }
+              : {}),
+            ...(finalTrace.externalWaitRequested === true ? { externalWaitRequested: true } : {}),
+            toolFailures: aggFailures,
+            settledAt: finalTrace.settledAt,
+          });
+          continue;
+        }
+      }
+
       const tracesRes = await this.#host.runtime
         .listExecutionTraces({
           projectId: this.#host.projectId,
@@ -5008,14 +5159,63 @@ export class FollowUpManager {
         })
         .catch(() => undefined);
       const matchedTrace = tracesRes?.traces.find((t) => t.deliveryId === pd.deliveryId);
+      const traceSettlement: SecretaryStageSettlementStatus | undefined = matchedTrace
+        ? summary?.status === 'interrupted' || matchedTrace.interrupted
+          ? 'interrupted'
+          : !matchedTrace.settled
+            ? 'unsettled_unknown'
+            : !matchedTrace.executed
+              ? 'cancelled_pre_exec'
+              : 'settled'
+        : undefined;
       workerPendingResults.set(fu.followUpId, {
         foundInRuntime: matchedTrace !== undefined,
-        interrupted: summary?.status === 'interrupted',
+        interrupted: summary?.status === 'interrupted' || matchedTrace?.interrupted === true,
         ...(matchedTrace?.executionId !== undefined
-          ? { executionId: matchedTrace.executionId }
+          ? { originExecutionId: matchedTrace.executionId, executionId: matchedTrace.executionId }
           : {}),
         ...(matchedTrace?.runId !== undefined ? { runId: matchedTrace.runId } : {}),
         ...(matchedTrace?.startedAt !== undefined ? { acceptedAt: matchedTrace.startedAt } : {}),
+        ...(traceSettlement !== undefined ? { settlement: traceSettlement } : {}),
+        ...(matchedTrace !== undefined ? { executed: matchedTrace.executed } : {}),
+        ...(matchedTrace?.outcome !== undefined ? { outcome: matchedTrace.outcome } : {}),
+        ...(matchedTrace?.stopReason !== undefined ? { stopReason: matchedTrace.stopReason } : {}),
+        ...(matchedTrace?.errorCode !== undefined ? { errorCode: matchedTrace.errorCode } : {}),
+        ...(matchedTrace?.reasonCode !== undefined ? { reasonCode: matchedTrace.reasonCode } : {}),
+        ...(matchedTrace !== undefined
+          ? {
+              assistantEntryIds:
+                traceSettlement === 'settled' ? [...matchedTrace.assistantEntryIds] : [],
+              entryAssociation: matchedTrace.entryAssociation,
+              ...(traceSettlement === 'settled' &&
+              matchedTrace.goalSettlement?.resultId !== undefined
+                ? { resultId: matchedTrace.goalSettlement.resultId }
+                : {}),
+              ...(matchedTrace.goalSettlement?.goalId !== undefined
+                ? { goalId: matchedTrace.goalSettlement.goalId }
+                : {}),
+              ...(matchedTrace.goalSettlement?.revision !== undefined
+                ? { goalRevision: matchedTrace.goalSettlement.revision }
+                : {}),
+              ...(matchedTrace.goalSettlement?.status !== undefined
+                ? { goalSettlementStatus: matchedTrace.goalSettlement.status }
+                : {}),
+              ...(matchedTrace.goalSettlement?.reason !== undefined
+                ? { goalSettlementReason: matchedTrace.goalSettlement.reason }
+                : {}),
+              ...(matchedTrace.externalWaitRequested === true
+                ? { externalWaitRequested: true }
+                : {}),
+              toolFailures: (matchedTrace.tools ?? [])
+                .filter((t) => t.isError)
+                .map((t) => ({
+                  toolName: t.toolName,
+                  stage: t.stage,
+                  ...(t.reasonCode !== undefined ? { reasonCode: t.reasonCode } : {}),
+                })),
+              settledAt: matchedTrace.settledAt,
+            }
+          : {}),
       });
     }
 
@@ -5042,47 +5242,145 @@ export class FollowUpManager {
 
         if (info?.foundInRuntime) {
           if (pd.kind === 'review') {
+            const nextReviewState = copy.reviewState
+              ? {
+                  ...copy.reviewState,
+                  status: 'reviewing' as const,
+                  activeReviewerSessionId: copy.reviewState.activeReviewerSessionId ?? pd.sessionId,
+                  activeReviewerDeliveryId:
+                    copy.reviewState.activeReviewerDeliveryId ?? pd.deliveryId,
+                  ...(info.executionId !== undefined
+                    ? { activeReviewerExecutionId: info.executionId }
+                    : {}),
+                }
+              : undefined;
             return {
               ...copy,
               status: 'reviewing',
+              ...(nextReviewState !== undefined ? { reviewState: nextReviewState } : {}),
               updatedAt: now,
             };
           }
-          // Promote worker / rework dispatch without re-delivering!
+          // Promote worker / rework dispatch without re-delivering, preserving resolved runtime settlement!
           const w = draft.workers[pd.sessionId];
-          if (w && !w.stages.some((s) => s.deliveryId === pd.deliveryId)) {
-            const stageVer = w.currentStageVersion + 1;
-            draft.workers[pd.sessionId] = {
-              ...w,
-              currentStageVersion: stageVer,
-              stages: [
-                ...w.stages,
-                {
-                  stageVersion: stageVer,
-                  requirementVersion: getWorkerRequirementVersion(w),
-                  stageKind: pd.kind === 'rework' ? 'rework' : 'follow_up',
-                  deliveryId: pd.deliveryId,
-                  ...(info.executionId !== undefined
-                    ? { originExecutionId: info.executionId, executionId: info.executionId }
-                    : {}),
-                  ...(info.runId !== undefined ? { runId: info.runId } : {}),
-                  originalUserRequest: fu.sourceUserRequest,
-                  taskBrief: fu.taskBrief ?? fu.title,
-                  acceptedAt: info.acceptedAt ?? pd.createdAt,
-                  settlement: 'pending',
-                  assistantEntryIds: [],
-                  toolFailures: [],
-                },
-              ],
-              updatedAt: now,
-            };
+          let resolvedStageVersion = pd.stageVersion;
+          if (w) {
+            const existingIdx = w.stages.findIndex((s) => s.deliveryId === pd.deliveryId);
+            if (existingIdx < 0) {
+              const stageVer = w.currentStageVersion + 1;
+              resolvedStageVersion = stageVer;
+              const promotedStage: PersistedWorkerStageRecord = {
+                stageVersion: stageVer,
+                requirementVersion: getWorkerRequirementVersion(w),
+                stageKind: pd.kind === 'rework' ? 'rework' : 'follow_up',
+                deliveryId: pd.deliveryId,
+                ...(info.latestDeliveryId !== undefined
+                  ? { latestDeliveryId: info.latestDeliveryId }
+                  : {}),
+                ...(info.originExecutionId !== undefined
+                  ? { originExecutionId: info.originExecutionId }
+                  : {}),
+                ...(info.executionId !== undefined ? { executionId: info.executionId } : {}),
+                ...(info.runId !== undefined ? { runId: info.runId } : {}),
+                originalUserRequest: fu.sourceUserRequest,
+                taskBrief: fu.taskBrief ?? fu.title,
+                acceptedAt: info.acceptedAt ?? pd.createdAt,
+                settlement: info.settlement ?? 'pending',
+                ...(info.executed !== undefined ? { executed: info.executed } : {}),
+                ...(info.outcome !== undefined ? { outcome: info.outcome } : {}),
+                ...(info.stopReason !== undefined ? { stopReason: info.stopReason } : {}),
+                ...(info.errorCode !== undefined ? { errorCode: info.errorCode } : {}),
+                ...(info.reasonCode !== undefined ? { reasonCode: info.reasonCode } : {}),
+                assistantEntryIds: info.assistantEntryIds ? [...info.assistantEntryIds] : [],
+                ...(info.entryAssociation !== undefined
+                  ? { entryAssociation: info.entryAssociation }
+                  : {}),
+                ...(info.resultId !== undefined ? { resultId: info.resultId } : {}),
+                ...(info.goalId !== undefined ? { goalId: info.goalId } : {}),
+                ...(info.goalRevision !== undefined ? { goalRevision: info.goalRevision } : {}),
+                ...(info.goalSettlementStatus !== undefined
+                  ? { goalSettlementStatus: info.goalSettlementStatus }
+                  : {}),
+                ...(info.goalSettlementReason !== undefined
+                  ? { goalSettlementReason: info.goalSettlementReason }
+                  : {}),
+                ...(info.externalWaitRequested === true ? { externalWaitRequested: true } : {}),
+                toolFailures: info.toolFailures ? [...info.toolFailures] : [],
+                ...(info.settledAt !== undefined ? { settledAt: info.settledAt } : {}),
+              };
+              draft.workers[pd.sessionId] = {
+                ...w,
+                currentStageVersion: stageVer,
+                stages: [...w.stages, promotedStage],
+                updatedAt: now,
+              };
+            } else {
+              const existingStage = w.stages[existingIdx];
+              if (existingStage) {
+                resolvedStageVersion = existingStage.stageVersion;
+                if (
+                  existingStage.settlement === 'pending' &&
+                  info.settlement !== undefined &&
+                  info.settlement !== 'pending'
+                ) {
+                  const nextStages = [...w.stages];
+                  nextStages[existingIdx] = {
+                    ...existingStage,
+                    ...(info.latestDeliveryId !== undefined
+                      ? { latestDeliveryId: info.latestDeliveryId }
+                      : {}),
+                    ...(info.originExecutionId !== undefined
+                      ? { originExecutionId: info.originExecutionId }
+                      : {}),
+                    ...(info.executionId !== undefined ? { executionId: info.executionId } : {}),
+                    ...(info.runId !== undefined ? { runId: info.runId } : {}),
+                    settlement: info.settlement,
+                    ...(info.executed !== undefined ? { executed: info.executed } : {}),
+                    ...(info.outcome !== undefined ? { outcome: info.outcome } : {}),
+                    ...(info.stopReason !== undefined ? { stopReason: info.stopReason } : {}),
+                    ...(info.errorCode !== undefined ? { errorCode: info.errorCode } : {}),
+                    ...(info.reasonCode !== undefined ? { reasonCode: info.reasonCode } : {}),
+                    assistantEntryIds: info.assistantEntryIds
+                      ? [...info.assistantEntryIds]
+                      : existingStage.assistantEntryIds,
+                    ...(info.entryAssociation !== undefined
+                      ? { entryAssociation: info.entryAssociation }
+                      : {}),
+                    ...(info.resultId !== undefined ? { resultId: info.resultId } : {}),
+                    ...(info.goalId !== undefined ? { goalId: info.goalId } : {}),
+                    ...(info.goalRevision !== undefined ? { goalRevision: info.goalRevision } : {}),
+                    ...(info.goalSettlementStatus !== undefined
+                      ? { goalSettlementStatus: info.goalSettlementStatus }
+                      : {}),
+                    ...(info.goalSettlementReason !== undefined
+                      ? { goalSettlementReason: info.goalSettlementReason }
+                      : {}),
+                    ...((info.externalWaitRequested ?? existingStage.externalWaitRequested) === true
+                      ? { externalWaitRequested: true }
+                      : {}),
+                    toolFailures: mergeToolFailures(
+                      existingStage.toolFailures,
+                      info.toolFailures ?? []
+                    ),
+                    ...(info.settledAt !== undefined ? { settledAt: info.settledAt } : {}),
+                  };
+                  draft.workers[pd.sessionId] = {
+                    ...w,
+                    stages: nextStages,
+                    updatedAt: now,
+                  };
+                }
+              }
+            }
           }
           return {
             ...copy,
             status: pd.kind === 'rework' ? 'rework_dispatched' : 'dispatched',
             targetSessionId: pd.sessionId,
             targetDeliveryId: pd.deliveryId,
-            ...(pd.stageVersion !== undefined ? { targetStageVersion: pd.stageVersion } : {}),
+            ...(resolvedStageVersion !== undefined
+              ? { targetStageVersion: resolvedStageVersion }
+              : {}),
             ...(info.executionId !== undefined ? { targetExecutionId: info.executionId } : {}),
             updatedAt: now,
           };
@@ -5254,7 +5552,9 @@ export async function reconcileFollowUpsOnOpen(params: {
     scheduleBackgroundWakeup: () => undefined,
   };
 
-  const manager = new FollowUpManager(adapter, params.followUpsConfig);
+  const manager = new FollowUpManager(adapter, params.followUpsConfig, {
+    preOpenReconcile: true,
+  });
   try {
     await manager.reconcileOnOpen();
   } finally {
