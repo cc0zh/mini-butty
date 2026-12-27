@@ -1,16 +1,20 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
+  closeSync,
   existsSync,
+  fsyncSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
   statSync,
   unlinkSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join, relative, resolve, sep, win32 } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep, win32 } from 'node:path';
 import { isPathWithinDirectory, validateSessionDirPath } from '@mini-butty/engine';
 import {
   isPlainObject,
@@ -27,6 +31,7 @@ const INDEX_FILENAME = 'index.json';
 const LOCK_FILENAME = 'runtime.lock';
 const PROJECTS_DIRNAME = 'projects';
 const SESSIONS_DIRNAME = 'sessions';
+const GOALS_ARCHIVE_DIRNAME = 'goals-archive';
 
 function normalizePathKey(targetPath: string): string {
   const resolved = resolve(targetPath);
@@ -177,6 +182,42 @@ export function getExpectedProjectSessionsAbsDir(dataDir: string, projectDirKey:
   return validateSessionDirPath(
     join(dataDir, getExpectedProjectSessionsRelativeDir(projectDirKey))
   );
+}
+
+export function getExpectedProjectGoalsArchiveRelativeDir(projectDirKey: string): string {
+  return join(PROJECTS_DIRNAME, projectDirKey, GOALS_ARCHIVE_DIRNAME);
+}
+
+export function getExpectedProjectGoalsArchiveAbsDir(
+  dataDir: string,
+  projectDirKey: string
+): string {
+  return validateSessionDirPath(
+    join(dataDir, getExpectedProjectGoalsArchiveRelativeDir(projectDirKey))
+  );
+}
+
+export function resolveAndVerifyGoalsArchivePath(
+  dataDir: string,
+  record: Pick<PersistedSessionRecord, 'sessionId' | 'projectId' | 'projectDirKey'>
+): { readonly resolvedDir: string; readonly resolvedFile: string } {
+  const validSessionId = validateIdentifier('sessionId', record.sessionId);
+  const expectedKey = computeProjectDirKey(record.projectId);
+  if (record.projectDirKey !== expectedKey) {
+    throw new RuntimeError(
+      'STORAGE_BOUNDARY_VIOLATION',
+      `Session "${validSessionId}" has mismatched projectDirKey "${record.projectDirKey}".`
+    );
+  }
+  const expectedAbsDir = getExpectedProjectGoalsArchiveAbsDir(dataDir, expectedKey);
+  const resolvedFile = resolve(expectedAbsDir, `${validSessionId}.jsonl`);
+  if (!isPathWithinDirectory(expectedAbsDir, resolvedFile)) {
+    throw new RuntimeError(
+      'STORAGE_BOUNDARY_VIOLATION',
+      `Session "${validSessionId}" goals archive path "${resolvedFile}" escapes project archive directory.`
+    );
+  }
+  return { resolvedDir: expectedAbsDir, resolvedFile };
 }
 
 export function resolveAndVerifySessionPaths(
@@ -555,6 +596,50 @@ export function writeJsonAtomically(
     throw new RuntimeError(
       'WRITE_FAILED',
       `Failed to atomically write ${label} "${targetPath}": ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error }
+    );
+  }
+}
+
+export function appendJsonlLinesWithFsync(
+  targetPath: string,
+  lines: readonly string[],
+  label = 'runtime archive'
+): void {
+  if (lines.length === 0) {
+    return;
+  }
+  const dir = dirname(targetPath);
+  const payload = `${lines.join('\n')}\n`;
+  let fd: number | undefined;
+  try {
+    mkdirSync(dir, { recursive: true });
+    fd = openSync(targetPath, 'a');
+    writeSync(fd, payload, null, 'utf8');
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = undefined;
+    try {
+      const dirFd = openSync(dir, 'r');
+      try {
+        fsyncSync(dirFd);
+      } finally {
+        closeSync(dirFd);
+      }
+    } catch {
+      // Directory fsync is best-effort on filesystems/platforms that do not support it.
+    }
+  } catch (error) {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close failure while propagating original write error.
+      }
+    }
+    throw new RuntimeError(
+      'WRITE_FAILED',
+      `Failed to append and fsync ${label} "${targetPath}": ${error instanceof Error ? error.message : String(error)}`,
       { cause: error }
     );
   }

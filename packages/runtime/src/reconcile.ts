@@ -1,10 +1,15 @@
 import { existsSync } from 'node:fs';
 import {
+  type AgentMessage,
   EnginePersistenceError,
   type PersistedTurnBaseline,
+  readPersistedBranchBaseline,
+  readSanitizedPersistedMessages,
   validateAndInspectTranscriptFile,
 } from '@mini-butty/engine';
 import { RuntimeError } from './errors.js';
+import type { SerializedGoalStore } from './goals.js';
+import { isGoalDeclarationToolName } from './goalTools.js';
 import { resolveAndVerifySessionPaths, type SerializedIndexStore } from './storage.js';
 import type {
   InterruptionReason,
@@ -169,7 +174,8 @@ export function toSessionSummary(
 export function buildIdleSessionRecord(
   current: PersistedSessionRecord,
   transcriptCreated: boolean,
-  nextSessionFile?: string
+  nextSessionFile?: string,
+  acknowledgedTranscriptLeafId?: string
 ): PersistedSessionRecord {
   const now = new Date().toISOString();
   return {
@@ -184,6 +190,7 @@ export function buildIdleSessionRecord(
     createdAt: current.createdAt,
     updatedAt: now,
     lastSettledAt: now,
+    ...(acknowledgedTranscriptLeafId !== undefined ? { acknowledgedTranscriptLeafId } : {}),
   };
 }
 
@@ -239,6 +246,114 @@ export function refreshInterruptionFromTranscript(params: {
   }
 }
 
+function detectUnsettledGoalDeclarationInLatestTurn(params: {
+  readonly resolvedDir: string;
+  readonly resolvedFile: string;
+  readonly record: PersistedSessionRecord;
+  readonly goalStore: SerializedGoalStore;
+}): boolean {
+  const activeGoal = params.goalStore.getActiveGoalForSession(params.record.sessionId);
+  if (!activeGoal) {
+    return false;
+  }
+  if (params.record.acknowledgedTranscriptLeafId !== undefined) {
+    try {
+      const currentBaseline = readPersistedBranchBaseline({
+        sessionDir: params.resolvedDir,
+        sessionFile: params.resolvedFile,
+        expectedSessionId: params.record.sessionId,
+        expectedCwd: params.record.workspace,
+      });
+      if (
+        currentBaseline.kind === 'entry' &&
+        currentBaseline.leafId === params.record.acknowledgedTranscriptLeafId
+      ) {
+        return false;
+      }
+    } catch {
+      // Fall through to normal inspection if baseline cannot be read.
+    }
+  }
+  if (params.record.lastSettledAt !== undefined) {
+    const lastSettledMs = Date.parse(params.record.lastSettledAt);
+    const goalUpdatedMs = Date.parse(activeGoal.updatedAt);
+    if (
+      !Number.isNaN(lastSettledMs) &&
+      !Number.isNaN(goalUpdatedMs) &&
+      goalUpdatedMs > lastSettledMs
+    ) {
+      return false;
+    }
+  }
+
+  let messages: readonly AgentMessage[];
+  try {
+    messages = readSanitizedPersistedMessages({
+      sessionDir: params.resolvedDir,
+      sessionFile: params.resolvedFile,
+      expectedSessionId: params.record.sessionId,
+      cwd: params.record.workspace,
+    });
+  } catch (error) {
+    mapEnginePersistenceError(error);
+  }
+
+  let turnStartIdx = 0;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
+    if (msg && (msg.role === 'user' || msg.role === 'custom')) {
+      turnStartIdx = i + 1;
+      break;
+    }
+  }
+  const latestTurnMessages = messages.slice(turnStartIdx);
+  if (latestTurnMessages.length === 0) {
+    return false;
+  }
+
+  const declarationCalls = new Map<string, string>();
+  const succeededDeclarationCalls: { readonly toolCallId: string; readonly toolName: string }[] =
+    [];
+  for (const msg of latestTurnMessages) {
+    if (msg.role === 'assistant' && Array.isArray(msg.content)) {
+      for (const block of msg.content) {
+        if (
+          typeof block === 'object' &&
+          block !== null &&
+          block.type === 'toolCall' &&
+          typeof block.id === 'string' &&
+          typeof block.name === 'string' &&
+          isGoalDeclarationToolName(block.name)
+        ) {
+          declarationCalls.set(block.id, block.name);
+        }
+      }
+      continue;
+    }
+    if (msg.role === 'toolResult' && typeof msg.toolCallId === 'string') {
+      const toolName = declarationCalls.get(msg.toolCallId);
+      if (toolName !== undefined && msg.isError !== true) {
+        succeededDeclarationCalls.push({ toolCallId: msg.toolCallId, toolName });
+      }
+    }
+  }
+
+  if (succeededDeclarationCalls.length === 0) {
+    return false;
+  }
+
+  for (const call of succeededDeclarationCalls) {
+    if (
+      call.toolName === 'goal_complete' &&
+      params.goalStore.hasCommittedGoalResultForToolCallId(params.record, call.toolCallId)
+    ) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 /**
  * Reconciles an unloaded session record against its persisted Pi JSONL file (if present)
  * without opening a model runtime or sending any model/tool requests.
@@ -246,6 +361,7 @@ export function refreshInterruptionFromTranscript(params: {
 export async function reconcileSessionRecord(params: {
   readonly dataDir: string;
   readonly indexStore: SerializedIndexStore;
+  readonly goalStore?: SerializedGoalStore;
   readonly sessionId: string;
   readonly isLoaded: boolean;
   readonly onInterrupted?: (record: PersistedSessionRecord) => void;
@@ -334,15 +450,30 @@ export async function reconcileSessionRecord(params: {
   }
 
   const hasUnpaired = inspection.unpairedToolCalls.length > 0;
+  const hasUnsettledGoal =
+    !hasUnpaired &&
+    current.status === 'idle' &&
+    params.goalStore !== undefined &&
+    detectUnsettledGoalDeclarationInLatestTurn({
+      resolvedDir,
+      resolvedFile,
+      record: current,
+      goalStore: params.goalStore,
+    });
   const needsInterrupt =
-    hasUnpaired || current.status === 'in_flight' || current.status === 'interrupted';
+    hasUnpaired ||
+    hasUnsettledGoal ||
+    current.status === 'in_flight' ||
+    current.status === 'interrupted';
 
   if (needsInterrupt) {
     const reason: InterruptionReason = hasUnpaired
       ? 'unpaired_tool_call'
-      : current.status === 'in_flight'
-        ? 'unsettled_run'
-        : (current.interruption?.reason ?? 'unknown_state');
+      : hasUnsettledGoal
+        ? 'unsettled_goal'
+        : current.status === 'in_flight'
+          ? 'unsettled_run'
+          : (current.interruption?.reason ?? 'unknown_state');
     const baseline = current.activeRun?.baseline ?? current.interruption?.baseline;
     const interruption = buildInterruptionInfo({
       reason,

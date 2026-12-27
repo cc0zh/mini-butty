@@ -4,6 +4,7 @@ import {
   type ExecutionHostSession,
   type HostDisposeResult,
   type PersistedTurnBaseline,
+  readPersistedBranchBaseline,
   resolveInterruptedTranscript,
 } from '@mini-butty/engine';
 import { requireDeliveryId } from '../delivery.js';
@@ -803,6 +804,22 @@ export class SessionLifecycleRecoveryController {
           ? toRelativeDataPath(this.#dataDir, candidateHost.persistenceInfo.sessionFile)
           : undefined;
       const transcriptCreated = this.#record.transcriptCreated || existsSync(resolvedFile);
+      let acknowledgedLeafId: string | undefined;
+      if (existsSync(resolvedFile)) {
+        try {
+          const baselineAfterResolve = readPersistedBranchBaseline({
+            sessionDir: resolvedDir,
+            sessionFile: resolvedFile,
+            expectedSessionId: this.#sessionId,
+            expectedCwd: this.#workspace,
+          });
+          if (baselineAfterResolve.kind === 'entry') {
+            acknowledgedLeafId = baselineAfterResolve.leafId;
+          }
+        } catch {
+          // Best-effort leaf capture for acknowledged interruption state.
+        }
+      }
 
       const { result: updated } = await this.#indexStore.mutate((draft) => {
         assertOwned();
@@ -810,7 +827,12 @@ export class SessionLifecycleRecoveryController {
         if (!existing) {
           throw new RuntimeError('SESSION_NOT_FOUND', `Session "${this.#sessionId}" not found.`);
         }
-        const nextRecord = buildIdleSessionRecord(existing, transcriptCreated, nextSessionFile);
+        const nextRecord = buildIdleSessionRecord(
+          existing,
+          transcriptCreated,
+          nextSessionFile,
+          acknowledgedLeafId
+        );
         draft.sessions[this.#sessionId] = nextRecord;
         return nextRecord;
       });

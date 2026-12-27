@@ -768,6 +768,8 @@ describe('[Runtime Contract] Stage 3.3.2-C structured GoalResult, v1/v2 atomic s
     const rWf = await session.send('WF');
     expect(rWf.executed && rWf.goalSettlement?.reason).toBe('write_failed');
     expect(rWf.executed && rWf.goalSettlement?.resultId).toBeUndefined();
+    expect(session.status).toBe('interrupted');
+    expect(session.getInterruption()?.reason).toBe('unsettled_goal');
     rmSync(goalsPath, { recursive: true });
     renameSync(goalsBak, goalsPath);
     expect(
@@ -777,6 +779,7 @@ describe('[Runtime Contract] Stage 3.3.2-C structured GoalResult, v1/v2 atomic s
         goalId: g3.goalId,
       })
     ).toBeUndefined();
+    await session.resolveInterruption({ strategy: 'acknowledge' });
 
     // 5. run_settled sees committed GoalResult immediately, BEFORE next queued item starts
     mode = 'queue_two';
