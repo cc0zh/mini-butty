@@ -43,6 +43,11 @@ import type {
   SecretaryTodosHandle,
   TodoReminderRecord,
 } from './todos/types.js';
+import type {
+  SecretaryTriggersConfig,
+  SecretaryTriggersHandle,
+  TriggerEventRecord,
+} from './triggers/types.js';
 
 export type SecretaryToolName =
   | 'session_create'
@@ -60,6 +65,8 @@ export type SecretarySkillToolName = 'skill_read';
 export type SecretaryTodoToolName = 'todo_create' | 'todo_list' | 'todo_update';
 
 export type SecretaryScheduleToolName = 'schedule_create' | 'schedule_list' | 'schedule_update';
+
+export type SecretaryTriggerToolName = 'trigger_create' | 'trigger_list' | 'trigger_update';
 
 export interface SecretarySkillDefinition {
   readonly name: string;
@@ -290,6 +297,11 @@ export type SecretaryEvent =
       readonly type: 'schedule_occurrence_recorded';
       readonly timestamp: string;
       readonly occurrence: ScheduleOccurrenceRecord;
+    }
+  | {
+      readonly type: 'trigger_event';
+      readonly timestamp: string;
+      readonly record: TriggerEventRecord;
     };
 
 export type SecretaryEventListener = (event: SecretaryEvent) => void;
@@ -461,6 +473,11 @@ export interface SecretaryAppOptionsBase {
    * execution for pure reminders and bounded pre-authorized worker runs (never forging USER_TURN).
    */
   readonly schedules?: boolean | SecretarySchedulesConfig;
+  /**
+   * Optional independent conditional follow-up triggers store (`<dataDir>/triggers.json`).
+   * Default disabled. Supports `todo_still_open_at` and `work_outcome_ready` internal conditions.
+   */
+  readonly triggers?: boolean | SecretaryTriggersConfig;
 }
 
 export interface CreateSecretaryAppOptions extends SecretaryAppOptionsBase {
@@ -670,6 +687,7 @@ export interface SecretaryApp {
   readonly memory: SecretaryMemoryHandle;
   readonly todos: SecretaryTodosHandle;
   readonly schedules: SecretarySchedulesHandle;
+  readonly triggers: SecretaryTriggersHandle;
 
   listSkills(): readonly SecretarySkillSummary[];
   subscribe(listener: SecretaryEventListener): () => void;

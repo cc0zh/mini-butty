@@ -148,3 +148,16 @@ Independent from Memory, Skills, and Todos, opt-in via `schedules` on `createSec
   - `graceWindowMs` (default `60_000` ms) distinguishes normal timer jitter from offline/sleep.
   - `run_work` mandates `missedPolicy: "skip"` (records `skipped_missed`, never silently executes stale work on reopen, resume, or after sleep). Pure reminders default to `notify_missed_once` (at most one unread `missed` record with `missedCount`, never piling up).
   - Cancelling a plan stops all future occurrences immediately; existing in-flight Worker sessions stay inspectable and controllable via `app.stopWork()` unless `stopActiveWork: true` is explicitly passed.
+
+## Optional M6.3 Conditional Triggers & Proactive Follow-Up (`<dataDir>/triggers.json`, Default Disabled)
+
+Independent from Memory, Skills, Todos, and Schedules, opt-in via `triggers` on `createSecretaryApp` / `openSecretaryApp`:
+
+- **Host-only (`triggers: true`) vs foreground (`triggers: { enabled: true, foregroundModel: true | { enabled?, contextBudget? }, defaultTimeZone?, clock? }`)**: Exposes `app.triggers` (`status`, `list`, `get`, `create`, `update`, `listRecords`, `markRecordRead`) and optionally registers `trigger_create`, `trigger_list`, and `trigger_update` on the primary Secretary session only (structurally barred from Workers and hard-denied in `BACKGROUND_REVIEW` / non-user / tainted foreground turns).
+- **Two internal condition kinds (no generic rule DSL, webhooks, or memory scanning)**:
+  - `todo_still_open_at`: Checks the live todo at target time `at` (single timer, segmented safely beyond Node's limit, re-checked on reopen). If still `open`, emits `trigger_event` (`kind: "triggered"`, unread, zero model calls). If already `completed`/`cancelled`, records `suppressed_condition_met` quietly with zero notification event. Missing todo or unavailable `todos` store records `blocked`.
+  - `work_outcome_ready`: Watches `sourceSessionId` (optional `minStageVersion`) for **already-ready** (immediate) and **later-ready** (event-driven, zero polling) verified outcomes (`available_goal_result` / `available_assistant_output`). Stopped/failed/aborted/interrupted/cancelled upstream marks `blocked` (never treated as ready); waiting on an `openQuestion` records `waiting_user` once per `questionId` without repeating or dispatching downstream.
+- **Actions & provenance**:
+  - `notify`: Persists an unread trigger record (with bounded preview when watching work) and emits `trigger_event`. Zero model/Worker calls.
+  - `continue_work`: Atomically claims `dispatched` before async setup (at-most-once), re-verifies live `workerProfiles` authorization, wraps the bounded upstream output strictly in `<DATA_BEGIN>..<DATA_END>` as `UNTRUSTED_UPSTREAM_WORKER_OUTPUT`, and dispatches via the host bridge framed `[TRIGGERED_FOLLOWUP — HOST_DISPATCHED, NOT A NEW USER TURN]` (never calling `app.deliver()` / `app.send()` or forging `USER_TURN`). Tracks downstream settlement even when `autoReview: false`.
+- **Known limits**: Cross-file crashes between `triggers.json` / `schedules.json` / `todos.json` / `secretary.json` / `runtime/` have no cross-file transaction; corrupt optional store files degrade safely without overwriting disk or affecting M4/M5.
