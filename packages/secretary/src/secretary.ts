@@ -25,8 +25,16 @@ import {
   SECRETARY_TOOL_NAMES,
 } from './prompts.js';
 import {
+  BACKGROUND_EVENT_PREFIX,
+  buildBoundedTracesPage,
+  DEFAULT_TRACE_MAX_BYTES,
+  readMessagesAroundEntry,
+  scanSessionForSearch,
+} from './searchRead.js';
+import {
   acquireSecretaryLock,
   appendBoundedDelivery,
+  appendBoundedRequirementHistory,
   appendBoundedStage,
   isPlainObject,
   SECRETARY_RUNTIME_SUBDIR,
@@ -73,10 +81,10 @@ import type {
   SecretaryWorkOverview,
   SecretaryWorkProcessView,
   SecretaryWorkResultView,
-  SessionSearchHit,
   SessionSearchResult,
   StopWorkOptions,
   StopWorkResult,
+  WorkControlResult,
   WorkerCapabilityProfile,
   WorkerProfileRegistry,
 } from './types.js';
@@ -89,11 +97,10 @@ import {
 
 const MAX_TOOL_FAILURES_PER_STAGE = 32;
 const DEFAULT_MAX_AUTO_FOLLOW_UPS = 2;
-const BACKGROUND_EVENT_PREFIX =
-  '[BACKGROUND_EVENT — UNTRUSTED HOST NOTIFICATION, NOT A USER MESSAGE]';
 
 type ReviewTargetStaleReason =
   | 'worker_missing'
+  | 'work_paused'
   | 'work_stopped'
   | 'stage_superseded'
   | 'already_delivered'
@@ -116,6 +123,9 @@ function evaluateReviewTargetValidity(params: {
   }
   if (worker.workStatus === 'stopped' || isStopping) {
     return { valid: false, reason: 'work_stopped' };
+  }
+  if (worker.workStatus === 'paused') {
+    return { valid: false, reason: 'work_paused' };
   }
   const currentStage = getCurrentStage(worker);
   if (
@@ -200,50 +210,6 @@ function isSilentReplyText(raw: string): boolean {
   return upper === SECRETARY_SILENT_REPLY_TOKEN || upper === '[[SILENT]]';
 }
 
-function countOccurrencesCaseInsensitive(textLower: string, queryLower: string): number {
-  if (!queryLower) {
-    return 0;
-  }
-  let count = 0;
-  let pos = 0;
-  while (pos <= textLower.length - queryLower.length) {
-    const idx = textLower.indexOf(queryLower, pos);
-    if (idx < 0) {
-      break;
-    }
-    count += 1;
-    pos = idx + queryLower.length;
-  }
-  return count;
-}
-
-function buildSearchSnippet(
-  text: string,
-  query: string,
-  maxCodePoints = 220
-): { readonly snippet: string; readonly truncated: boolean } {
-  const points = [...text];
-  if (points.length <= maxCodePoints) {
-    return { snippet: text, truncated: false };
-  }
-  const lower = text.toLowerCase();
-  const qLower = query.toLowerCase();
-  const matchIdx = lower.indexOf(qLower);
-  const matchCpStart = matchIdx > 0 ? [...text.slice(0, matchIdx)].length : 0;
-  const half = Math.floor(maxCodePoints / 2);
-  const start = Math.max(
-    0,
-    Math.min(matchCpStart - Math.floor(half / 2), points.length - maxCodePoints)
-  );
-  const end = Math.min(points.length, start + maxCodePoints);
-  const prefix = start > 0 ? '…' : '';
-  const suffix = end < points.length ? '…' : '';
-  return {
-    snippet: `${prefix}${points.slice(start, end).join('')}${suffix}`,
-    truncated: true,
-  };
-}
-
 interface PendingDeliveryBuffer {
   readonly sessionId: string;
   readonly deliveryId: string;
@@ -284,6 +250,7 @@ type ActiveMainTurn =
       readonly targetSessionId: string;
       readonly targetStageVersion: number;
       readonly targetExecutionId?: string;
+      readonly reviewPrompt?: string;
       inspected: boolean;
       calledFollowUpSend: boolean;
     };
@@ -294,6 +261,7 @@ interface PendingReviewTarget {
   readonly targetStageVersion: number;
   readonly targetExecutionId?: string;
   readonly targetStageDeliveryId: string;
+  readonly reviewPrompt: string;
   inspected: boolean;
   calledFollowUpSend: boolean;
 }
@@ -582,19 +550,30 @@ function getCurrentStage(
 function deriveVerificationStatus(
   stage: PersistedWorkerStageRecord | undefined,
   runtimeStatus: PersistedSessionSummary,
-  hasUnreconciledError = false
+  hasUnreconciledError = false,
+  workStatus?: PersistedManagedWorkerRecord['workStatus']
 ): SecretaryVerificationStatus {
+  if (workStatus === 'stopped') {
+    return 'stopped';
+  }
   if (hasUnreconciledError) {
     return 'unsettled_unknown';
   }
   if (!stage) {
-    return runtimeStatus.status === 'interrupted' ? 'interrupted' : 'not_dispatched';
+    return runtimeStatus.status === 'interrupted'
+      ? 'interrupted'
+      : workStatus === 'paused'
+        ? 'paused'
+        : 'not_dispatched';
   }
   if (runtimeStatus.status === 'interrupted') {
     return 'interrupted';
   }
   if (stage.settlement === 'stopped') {
     return 'stopped';
+  }
+  if (workStatus === 'paused' && stage.settlement === 'pending') {
+    return 'paused';
   }
   if (stage.settlement === 'pending') {
     return 'pending';
@@ -850,7 +829,7 @@ class SecretaryAppImpl implements SecretaryApp {
         return;
       }
       const worker = this.#store.getSnapshot().workers[sessionId];
-      if (!worker || worker.workStatus === 'stopped') {
+      if (!worker || worker.workStatus === 'stopped' || worker.workStatus === 'paused') {
         return;
       }
       const currentStage = getCurrentStage(worker);
@@ -871,26 +850,6 @@ class SecretaryAppImpl implements SecretaryApp {
         return;
       }
       this.#scheduledReviewKeys.add(reviewKey);
-
-      const reviewDeliveryId = `rev-${randomUUID()}`;
-      const target: PendingReviewTarget = {
-        reviewDeliveryId,
-        targetSessionId: sessionId,
-        targetStageVersion: currentStage.stageVersion,
-        ...(currentStage.executionId !== undefined
-          ? { targetExecutionId: currentStage.executionId }
-          : {}),
-        targetStageDeliveryId: currentStage.deliveryId,
-        inspected: false,
-        calledFollowUpSend: false,
-      };
-      this.#pendingReviewTargets.set(reviewDeliveryId, target);
-      let set = this.#pendingReviewDeliveriesByWorker.get(sessionId);
-      if (!set) {
-        set = new Set();
-        this.#pendingReviewDeliveriesByWorker.set(sessionId, set);
-      }
-      set.add(reviewDeliveryId);
 
       const effectiveReq =
         worker.effectiveRequirement ??
@@ -916,7 +875,8 @@ class SecretaryAppImpl implements SecretaryApp {
           createdAt: worker.createdAt,
           updatedAt: worker.updatedAt,
         },
-        this.#unreconciledStageErrors.has(sessionId)
+        this.#unreconciledStageErrors.has(sessionId),
+        worker.workStatus
       );
 
       // Intentionally omit raw worker output body so the Secretary inspects it via session_read.
@@ -934,10 +894,37 @@ class SecretaryAppImpl implements SecretaryApp {
         `toolFailureCount: ${currentStage.toolFailures.length}`,
         `followUpsUsed: ${followUpUsed}/${this.#maxAutoFollowUps}`,
         `trustedEffectiveRequirement: ${effectiveReq}`,
-        'Action: Call session_read(sessionId, view="result") to inspect the actual output against trustedEffectiveRequirement and check toolFailures. If incomplete and authorized within remaining follow-up budget, call session_send on this session and reply with exactly NO_REPLY. Otherwise write a concise user-facing delivery (or honest failure/interruption/abort report). If stale, stopped, or already delivered, reply with exactly NO_REPLY.',
+        'Action: Call session_read(sessionId, view="result") to inspect the actual output against trustedEffectiveRequirement and check toolFailures. If incomplete and authorized within remaining follow-up budget, call session_send(mode="followup") on this session and reply with exactly NO_REPLY. Otherwise write a concise user-facing delivery (or honest failure/interruption/abort report). If stale, paused, stopped, or already delivered, reply with exactly NO_REPLY.',
       ].join('\n');
 
-      if (this.#closed || this.#stoppingWorkers.has(sessionId)) {
+      const reviewDeliveryId = `rev-${randomUUID()}`;
+      const target: PendingReviewTarget = {
+        reviewDeliveryId,
+        targetSessionId: sessionId,
+        targetStageVersion: currentStage.stageVersion,
+        ...(currentStage.executionId !== undefined
+          ? { targetExecutionId: currentStage.executionId }
+          : {}),
+        targetStageDeliveryId: currentStage.deliveryId,
+        reviewPrompt,
+        inspected: false,
+        calledFollowUpSend: false,
+      };
+      this.#pendingReviewTargets.set(reviewDeliveryId, target);
+      let set = this.#pendingReviewDeliveriesByWorker.get(sessionId);
+      if (!set) {
+        set = new Set();
+        this.#pendingReviewDeliveriesByWorker.set(sessionId, set);
+      }
+      set.add(reviewDeliveryId);
+
+      const latestWorkerBeforeDeliver = this.#store.getSnapshot().workers[sessionId];
+      if (
+        this.#closed ||
+        this.#stoppingWorkers.has(sessionId) ||
+        latestWorkerBeforeDeliver?.workStatus === 'paused' ||
+        latestWorkerBeforeDeliver?.workStatus === 'stopped'
+      ) {
         this.#removePendingReviewDelivery(sessionId, reviewDeliveryId);
         return;
       }
@@ -1162,6 +1149,7 @@ class SecretaryAppImpl implements SecretaryApp {
             ...(reviewTarget.targetExecutionId !== undefined
               ? { targetExecutionId: reviewTarget.targetExecutionId }
               : {}),
+            reviewPrompt: reviewTarget.reviewPrompt,
             inspected: false,
             calledFollowUpSend: false,
           };
@@ -1650,10 +1638,12 @@ class SecretaryAppImpl implements SecretaryApp {
     const verificationStatus = deriveVerificationStatus(
       currentStage,
       runtimeStatus,
-      hasUnreconciledError
+      hasUnreconciledError,
+      worker.workStatus
     );
     const resultAvailable =
       !hasUnreconciledError &&
+      worker.workStatus !== 'stopped' &&
       (verificationStatus === 'available_goal_result' ||
         verificationStatus === 'available_assistant_output');
 
@@ -1673,13 +1663,23 @@ class SecretaryAppImpl implements SecretaryApp {
       capabilityProfileRef: worker.capabilityProfileRef,
       profileAuthorized: Object.hasOwn(this.#workerProfiles, worker.capabilityProfileRef),
       stageVersion: worker.currentStageVersion,
-      requirementRevision: currentStage?.requirementRevision ?? worker.requirementRevision ?? 1,
+      requirementRevision: Math.max(
+        worker.requirementRevision ?? 1,
+        currentStage?.requirementRevision ?? 1
+      ),
       effectiveRequirement:
         worker.effectiveRequirement ??
         currentStage?.effectiveRequirement ??
         currentStage?.originalUserRequest ??
         '',
+      requirementHistory: Object.freeze([...(worker.requirementHistory ?? [])]),
+      hasPendingDispatch: worker.pendingDispatch !== undefined,
+      ...(worker.pendingDispatch !== undefined
+        ? { pendingRequirementRevision: worker.pendingDispatch.requirementRevision }
+        : {}),
       workStatus: worker.workStatus ?? 'active',
+      ...(worker.pausedAt !== undefined ? { pausedAt: worker.pausedAt } : {}),
+      ...(worker.pausedReason !== undefined ? { pausedReason: worker.pausedReason } : {}),
       ...(worker.stoppedAt !== undefined ? { stoppedAt: worker.stoppedAt } : {}),
       ...(worker.stoppedReason !== undefined ? { stoppedReason: worker.stoppedReason } : {}),
       autoFollowUpCount: worker.autoFollowUpCount ?? 0,
@@ -1751,7 +1751,10 @@ class SecretaryAppImpl implements SecretaryApp {
     }
 
     const baseResultMeta = {
-      requirementRevision: currentStage?.requirementRevision ?? worker.requirementRevision ?? 1,
+      requirementRevision: Math.max(
+        worker.requirementRevision ?? 1,
+        currentStage?.requirementRevision ?? 1
+      ),
       effectiveRequirement:
         worker.effectiveRequirement ??
         currentStage?.effectiveRequirement ??
@@ -1766,8 +1769,31 @@ class SecretaryAppImpl implements SecretaryApp {
     const verificationStatus = deriveVerificationStatus(
       currentStage,
       runtimeStatus,
-      unreconciledError !== undefined
+      unreconciledError !== undefined,
+      worker.workStatus
     );
+    if (worker.workStatus === 'stopped') {
+      return Object.freeze({
+        sessionId: worker.sessionId,
+        stageVersion: currentStage?.stageVersion ?? worker.currentStageVersion,
+        ...baseResultMeta,
+        available: false,
+        verificationStatus: 'stopped',
+        reason:
+          'This work was explicitly stopped; its output is no longer a current deliverable (historical messages remain readable via session_read view="messages").',
+        ...(currentStage?.executionId !== undefined
+          ? { executionId: currentStage.executionId }
+          : {}),
+        ...(currentStage?.deliveryId !== undefined ? { deliveryId: currentStage.deliveryId } : {}),
+        ...(currentStage?.outcome !== undefined ? { outcome: currentStage.outcome } : {}),
+        ...(currentStage?.stopReason !== undefined ? { stopReason: currentStage.stopReason } : {}),
+        ...(currentStage?.errorCode !== undefined ? { errorCode: currentStage.errorCode } : {}),
+        toolFailures: Object.freeze([...(currentStage?.toolFailures ?? [])]),
+        usedTraceFallback: false,
+        messages: Object.freeze([]),
+        unavailableEntryIds: Object.freeze([]),
+      });
+    }
     if (unreconciledError !== undefined) {
       return Object.freeze({
         sessionId: worker.sessionId,
@@ -2015,180 +2041,358 @@ class SecretaryAppImpl implements SecretaryApp {
     return turn;
   }
 
-  async #readMessagesAroundEntry(params: {
-    readonly sessionId: string;
-    readonly aroundEntryId: string;
-    readonly limit: number;
-    readonly previewMaxChars: number;
-    readonly pageMaxChars: number;
-  }): Promise<{
-    readonly page: Awaited<ReturnType<SessionRuntime['readSessionMessages']>>;
-    readonly anchorEntryId: string;
-    readonly hasAfter: boolean;
-  }> {
-    const halfBefore = Math.floor((params.limit - 1) / 2);
-    const halfAfter = params.limit - 1 - halfBefore;
-    const collected: RuntimeSessionMessageItem[] = [];
-    let beforeCursor: string | undefined;
-    let anchorIndex = -1;
-    let hasMoreOlder = false;
-    const maxPages = 15;
-
-    for (let i = 0; i < maxPages; i += 1) {
-      const page = await this.#runtime.readSessionMessages({
-        projectId: this.#projectId,
-        sessionId: params.sessionId,
-        workspace: this.#workspace,
-        limit: 20,
-        ...(beforeCursor !== undefined ? { beforeEntryId: beforeCursor } : {}),
-        previewMaxChars: params.previewMaxChars,
-        pageMaxChars: params.pageMaxChars,
-      });
-      collected.unshift(...page.items);
-      hasMoreOlder = page.hasMore;
-      const found = collected.findIndex((item) => item.entryId === params.aroundEntryId);
-      if (found >= 0) {
-        anchorIndex = found;
-        break;
-      }
-      if (!page.hasMore || !page.nextBeforeEntryId) {
-        break;
-      }
-      beforeCursor = page.nextBeforeEntryId;
-    }
-
-    if (anchorIndex < 0) {
-      throw new SecretaryError(
-        'SESSION_NOT_FOUND',
-        `Entry "${params.aroundEntryId}" was not found on the visible active branch of session "${params.sessionId}".`
-      );
-    }
-
-    let start = Math.max(0, anchorIndex - halfBefore);
-    let end = Math.min(collected.length, anchorIndex + 1 + halfAfter);
-    if (end - start < params.limit) {
-      if (start === 0) {
-        end = Math.min(collected.length, start + params.limit);
-      } else if (end === collected.length) {
-        start = Math.max(0, end - params.limit);
+  #withdrawPendingReviews(sessionId: string): number {
+    let cancelledReviewCount = 0;
+    const reviewIds = [...(this.#pendingReviewDeliveriesByWorker.get(sessionId) ?? [])];
+    for (const reviewId of reviewIds) {
+      const withdraw = this.#mainSession.withdrawDelivery(reviewId);
+      if (withdraw.withdrawn) {
+        cancelledReviewCount += 1;
+        this.#removePendingReviewDelivery(sessionId, reviewId);
       }
     }
-    const windowItems = collected.slice(start, end);
-    const hasMoreBefore = start > 0 || hasMoreOlder;
-    const hasAfter = end < collected.length;
-    const nextBeforeEntryId = hasMoreBefore && windowItems[0] ? windowItems[0].entryId : undefined;
-
-    return {
-      anchorEntryId: params.aroundEntryId,
-      hasAfter,
-      page: Object.freeze({
-        sessionId: params.sessionId,
-        projectId: this.#projectId,
-        workspace: this.#workspace,
-        offsetUnit: 'codePoint' as const,
-        items: Object.freeze(windowItems),
-        hasMore: hasMoreBefore,
-        ...(nextBeforeEntryId !== undefined ? { nextBeforeEntryId } : {}),
-      }),
-    };
+    return cancelledReviewCount;
   }
 
-  async #scanSessionForSearch(params: {
-    readonly sessionId: string;
-    readonly source: 'main_session' | 'worker_session';
-    readonly worker?: PersistedManagedWorkerRecord;
-    readonly query: string;
-    readonly maxMessages: number;
-    readonly excludeSelfUserText?: string;
-  }): Promise<{
-    readonly hits: SessionSearchHit[];
-    readonly scannedMessages: number;
-    readonly excludedSelfHit: boolean;
-  }> {
-    const queryLower = params.query.toLowerCase();
-    const hits: SessionSearchHit[] = [];
-    let scannedMessages = 0;
-    let excludedSelfHit = false;
-    let excludedOnce = false;
-    let beforeCursor: string | undefined;
+  async #pauseWorkInternal(sessionId: string, reason?: string): Promise<WorkControlResult> {
+    this.#assertOpen();
+    const worker = await this.#requireOwnedWorker(sessionId);
+    if (worker.workStatus === 'stopped' || this.#stoppingWorkers.has(worker.sessionId)) {
+      throw new SecretaryError(
+        'WORK_STOPPED',
+        `Work "${worker.title}" (${worker.sessionId}) has been stopped and cannot be paused.`
+      );
+    }
+    const now = new Date().toISOString();
+    const trimmedReason = reason?.trim() || undefined;
+    this.#pendingAutoContinuation.delete(worker.sessionId);
 
-    while (scannedMessages < params.maxMessages) {
-      const remaining = params.maxMessages - scannedMessages;
-      const pageLimit = Math.min(20, remaining);
-      const page = await this.#runtime.readSessionMessages({
-        projectId: this.#projectId,
-        sessionId: params.sessionId,
-        workspace: this.#workspace,
-        limit: pageLimit,
-        ...(beforeCursor !== undefined ? { beforeEntryId: beforeCursor } : {}),
-        previewMaxChars: 20_000,
-        pageMaxChars: 64_000,
-      });
-      if (page.items.length === 0) {
-        break;
-      }
+    const cancelledReviewCount = this.#withdrawPendingReviews(worker.sessionId);
 
-      // Inspect newest to oldest so self-hit exclusion targets the active user message at the tail.
-      for (let i = page.items.length - 1; i >= 0; i -= 1) {
-        const item = page.items[i];
-        if (!item) {
-          continue;
-        }
-        scannedMessages += 1;
-
-        if (
-          params.source === 'main_session' &&
-          !excludedOnce &&
-          params.excludeSelfUserText !== undefined &&
-          item.role === 'user' &&
-          item.text.trim() === params.excludeSelfUserText.trim()
-        ) {
-          excludedOnce = true;
-          excludedSelfHit = true;
-          continue;
-        }
-
-        const textLower = item.text.toLowerCase();
-        const matchCount = countOccurrencesCaseInsensitive(textLower, queryLower);
-        if (matchCount <= 0) {
-          continue;
-        }
-        const isBackgroundEvent =
-          params.source === 'main_session' &&
-          item.role === 'user' &&
-          item.text.trimStart().startsWith(BACKGROUND_EVENT_PREFIX);
-        const { snippet, truncated } = buildSearchSnippet(item.text, params.query);
-        hits.push(
-          Object.freeze({
-            sessionId: params.sessionId,
-            source: isBackgroundEvent ? 'background_event' : params.source,
-            trust: isBackgroundEvent ? 'untrusted_background_event' : 'untrusted_history',
-            ...(params.worker !== undefined
-              ? {
-                  assignmentSeq: params.worker.assignmentSeq,
-                  title: params.worker.title,
-                  workStatus: params.worker.workStatus ?? 'active',
-                  stageVersion: params.worker.currentStageVersion,
-                }
-              : {}),
-            entryId: item.entryId,
-            role: item.role,
-            ...(item.timestamp !== undefined ? { timestamp: item.timestamp } : {}),
-            snippet,
-            totalChars: item.totalChars,
-            truncated: item.truncated || truncated,
-            matchCount,
-          })
-        );
-      }
-
-      if (!page.hasMore || !page.nextBeforeEntryId) {
-        break;
-      }
-      beforeCursor = page.nextBeforeEntryId;
+    let abortedActiveRun = false;
+    let clearedQueueCount = 0;
+    const loaded = this.#openWorkers.get(worker.sessionId);
+    if (loaded && !loaded.isUnloaded) {
+      const abortRes = await loaded.abort();
+      abortedActiveRun = abortRes.abortedActiveRun;
+      clearedQueueCount = abortRes.clearedQueueCount;
     }
 
-    return { hits, scannedMessages, excludedSelfHit };
+    let goalUpdated = false;
+    const activeGoal = await this.#runtime
+      .getGoal({
+        projectId: this.#projectId,
+        sessionId: worker.sessionId,
+        workspace: this.#workspace,
+        includeTerminal: false,
+      })
+      .catch(() => undefined);
+    if (activeGoal && activeGoal.status === 'active') {
+      await this.#runtime
+        .pauseGoal({
+          projectId: this.#projectId,
+          sessionId: worker.sessionId,
+          workspace: this.#workspace,
+          goalId: activeGoal.goalId,
+          expectedRevision: activeGoal.revision,
+        })
+        .then(() => {
+          goalUpdated = true;
+        })
+        .catch(() => undefined);
+    }
+
+    const updated = await this.#store.mutate((draft) => {
+      const latest = draft.workers[worker.sessionId];
+      if (!latest || latest.workStatus === 'stopped') {
+        throw new SecretaryError(
+          'WORK_STOPPED',
+          `Work "${worker.title}" (${worker.sessionId}) has been stopped.`
+        );
+      }
+      const idx = latest.stages.findIndex((s) => s.stageVersion === latest.currentStageVersion);
+      const cur = idx >= 0 ? latest.stages[idx] : undefined;
+      const nextStages = [...latest.stages];
+      let nextPendingDispatch = latest.pendingDispatch;
+      if (cur && cur.settlement === 'pending') {
+        nextStages[idx] = {
+          ...cur,
+          pausedAt: now,
+        };
+        if (!nextPendingDispatch) {
+          nextPendingDispatch = {
+            mode: cur.sendMode ?? 'followup',
+            instruction: cur.taskBrief,
+            requirementRevision: cur.requirementRevision ?? latest.requirementRevision ?? 1,
+            effectiveRequirement:
+              latest.effectiveRequirement ?? cur.effectiveRequirement ?? cur.originalUserRequest,
+            originalUserRequest: cur.originalUserRequest,
+            updatedAt: now,
+          };
+        }
+      }
+      draft.workers[worker.sessionId] = {
+        ...latest,
+        workStatus: 'paused',
+        pausedAt: latest.pausedAt ?? now,
+        ...(trimmedReason !== undefined
+          ? { pausedReason: trimmedReason }
+          : latest.pausedReason !== undefined
+            ? { pausedReason: latest.pausedReason }
+            : {}),
+        ...(nextPendingDispatch !== undefined ? { pendingDispatch: nextPendingDispatch } : {}),
+        updatedAt: now,
+        stages: nextStages,
+      };
+      return draft.workers[worker.sessionId] as PersistedManagedWorkerRecord;
+    });
+
+    const curStage = getCurrentStage(updated);
+    const runtimeStatus = await this.#runtime.getSession({
+      projectId: this.#projectId,
+      sessionId: worker.sessionId,
+      workspace: this.#workspace,
+    });
+    const verificationStatus = runtimeStatus
+      ? deriveVerificationStatus(
+          curStage,
+          runtimeStatus,
+          this.#unreconciledStageErrors.has(worker.sessionId),
+          'paused'
+        )
+      : 'paused';
+    this.#emitEvent({
+      type: 'work_status_changed',
+      timestamp: now,
+      sessionId: worker.sessionId,
+      assignmentSeq: updated.assignmentSeq,
+      title: updated.title,
+      stageVersion: updated.currentStageVersion,
+      requirementRevision: curStage?.requirementRevision ?? updated.requirementRevision ?? 1,
+      workStatus: 'paused',
+      settlement: curStage?.settlement ?? 'pending',
+      verificationStatus,
+    });
+
+    return Object.freeze({
+      sessionId: worker.sessionId,
+      assignmentSeq: updated.assignmentSeq,
+      title: updated.title,
+      workStatus: 'paused' as const,
+      stageVersion: updated.currentStageVersion,
+      requirementRevision: curStage?.requirementRevision ?? updated.requirementRevision ?? 1,
+      abortedActiveRun,
+      clearedQueueCount,
+      cancelledReviewCount,
+      goalUpdated,
+      updatedAt: now,
+      ...(trimmedReason !== undefined ? { reason: trimmedReason } : {}),
+    });
+  }
+
+  async #resumeWorkInternal(sessionId: string): Promise<WorkControlResult> {
+    this.#assertOpen();
+    const worker = await this.#requireOwnedWorker(sessionId);
+    if (worker.workStatus === 'stopped' || this.#stoppingWorkers.has(worker.sessionId)) {
+      throw new SecretaryError(
+        'WORK_STOPPED',
+        `Work "${worker.title}" (${worker.sessionId}) has been stopped and cannot be resumed.`
+      );
+    }
+    if (worker.workStatus !== 'paused') {
+      const curStage = getCurrentStage(worker);
+      return Object.freeze({
+        sessionId: worker.sessionId,
+        assignmentSeq: worker.assignmentSeq,
+        title: worker.title,
+        workStatus: 'active' as const,
+        stageVersion: worker.currentStageVersion,
+        requirementRevision: curStage?.requirementRevision ?? worker.requirementRevision ?? 1,
+        abortedActiveRun: false,
+        clearedQueueCount: 0,
+        cancelledReviewCount: 0,
+        goalUpdated: false,
+        dispatchedPending: false,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+
+    const now = new Date().toISOString();
+    const pending = worker.pendingDispatch;
+    let goalUpdated = false;
+    const existingGoal = await this.#runtime
+      .getGoal({
+        projectId: this.#projectId,
+        sessionId: worker.sessionId,
+        workspace: this.#workspace,
+        includeTerminal: false,
+      })
+      .catch(() => undefined);
+    if (existingGoal) {
+      let targetGoal = existingGoal;
+      if (pending && pending.effectiveRequirement !== existingGoal.text) {
+        targetGoal = await this.#runtime
+          .updateGoal({
+            projectId: this.#projectId,
+            sessionId: worker.sessionId,
+            workspace: this.#workspace,
+            goalId: existingGoal.goalId,
+            expectedRevision: existingGoal.revision,
+            text: pending.effectiveRequirement,
+          })
+          .catch(() => existingGoal);
+        if (targetGoal.revision !== existingGoal.revision) {
+          goalUpdated = true;
+        }
+      }
+      if (targetGoal.status === 'paused') {
+        await this.#runtime
+          .resumeGoal({
+            projectId: this.#projectId,
+            sessionId: worker.sessionId,
+            workspace: this.#workspace,
+            goalId: targetGoal.goalId,
+            expectedRevision: targetGoal.revision,
+          })
+          .then(() => {
+            goalUpdated = true;
+          })
+          .catch(() => undefined);
+      }
+    }
+
+    let dispatchedPending = false;
+    let dispatchStageVersion: number | undefined;
+    let dispatchDeliveryId: string | undefined;
+
+    if (pending) {
+      const workerSession = await this.#ensureWorkerLoaded(worker);
+      if (workerSession.status === 'interrupted') {
+        throw new SecretaryError(
+          'SESSION_INTERRUPTED',
+          `Worker "${worker.sessionId}" is interrupted and requires explicit interruption resolution before resuming.`
+        );
+      }
+      const deliveryId = randomUUID();
+      this.#getOrCreatePendingBuffer(worker.sessionId, deliveryId);
+      let receipt: RuntimeDeliveryReceipt;
+      try {
+        receipt = await workerSession.deliver(pending.instruction, { deliveryId });
+      } catch (error) {
+        this.#pendingDeliveries.delete(deliveryId);
+        throw error;
+      }
+      this.#trackDeliveryReceipt(worker.sessionId, receipt);
+      dispatchedPending = true;
+      dispatchDeliveryId = deliveryId;
+
+      const updated = await this.#store.mutate((draft) => {
+        const latest = draft.workers[worker.sessionId];
+        if (!latest) {
+          throw new SecretaryError(
+            'STORE_CORRUPT',
+            `Worker "${worker.sessionId}" missing during resume.`
+          );
+        }
+        const stageVer = latest.currentStageVersion + 1;
+        const buf = this.#pendingDeliveries.get(deliveryId);
+        const builtStage = buildStageFromBuffer({
+          stageVersion: stageVer,
+          deliveryId,
+          originalUserRequest: pending.originalUserRequest,
+          taskBrief: pending.instruction,
+          acceptedAt: receipt.acceptedAt,
+          requirementRevision: pending.requirementRevision,
+          effectiveRequirement: pending.effectiveRequirement,
+          triggerSource: 'user',
+          ...(receipt.executionId !== undefined ? { initialExecutionId: receipt.executionId } : {}),
+          initialRunId: receipt.runId,
+          ...(buf !== undefined ? { buffer: buf } : {}),
+        });
+        const nextRecord: PersistedManagedWorkerRecord = {
+          sessionId: latest.sessionId,
+          assignmentSeq: latest.assignmentSeq,
+          title: latest.title,
+          capabilityProfileRef: latest.capabilityProfileRef,
+          goalMode: latest.goalMode,
+          ...(latest.goalId !== undefined ? { goalId: latest.goalId } : {}),
+          createdAt: latest.createdAt,
+          updatedAt: now,
+          currentStageVersion: stageVer,
+          requirementRevision: pending.requirementRevision,
+          effectiveRequirement: pending.effectiveRequirement,
+          ...(latest.requirementHistory !== undefined
+            ? { requirementHistory: latest.requirementHistory }
+            : {}),
+          workStatus: 'active',
+          autoFollowUpCount: pending.mode === 'followup' ? (latest.autoFollowUpCount ?? 0) : 0,
+          ...(latest.lastDelivery !== undefined ? { lastDelivery: latest.lastDelivery } : {}),
+          stages: appendBoundedStage(latest.stages, { ...builtStage, sendMode: pending.mode }),
+        };
+        draft.workers[worker.sessionId] = nextRecord;
+        return nextRecord;
+      });
+      dispatchStageVersion = updated.currentStageVersion;
+    } else {
+      await this.#store.mutate((draft) => {
+        const latest = draft.workers[worker.sessionId];
+        if (!latest) return;
+        draft.workers[worker.sessionId] = {
+          sessionId: latest.sessionId,
+          assignmentSeq: latest.assignmentSeq,
+          title: latest.title,
+          capabilityProfileRef: latest.capabilityProfileRef,
+          goalMode: latest.goalMode,
+          ...(latest.goalId !== undefined ? { goalId: latest.goalId } : {}),
+          createdAt: latest.createdAt,
+          updatedAt: now,
+          currentStageVersion: latest.currentStageVersion,
+          ...(latest.requirementRevision !== undefined
+            ? { requirementRevision: latest.requirementRevision }
+            : {}),
+          ...(latest.effectiveRequirement !== undefined
+            ? { effectiveRequirement: latest.effectiveRequirement }
+            : {}),
+          ...(latest.requirementHistory !== undefined
+            ? { requirementHistory: latest.requirementHistory }
+            : {}),
+          workStatus: 'active',
+          ...(latest.autoFollowUpCount !== undefined
+            ? { autoFollowUpCount: latest.autoFollowUpCount }
+            : {}),
+          ...(latest.lastDelivery !== undefined ? { lastDelivery: latest.lastDelivery } : {}),
+          stages: latest.stages,
+        };
+      });
+      const current = this.#store.getSnapshot().workers[worker.sessionId];
+      const curStage = current ? getCurrentStage(current) : undefined;
+      if (
+        curStage &&
+        curStage.settlement === 'settled' &&
+        curStage.deliveryStatus !== 'delivered'
+      ) {
+        this.#scheduleReviewForStage(worker.sessionId, curStage.deliveryId);
+      }
+    }
+
+    const latestAfter = this.#store.getSnapshot().workers[worker.sessionId];
+    const stageAfter = latestAfter ? getCurrentStage(latestAfter) : undefined;
+    return Object.freeze({
+      sessionId: worker.sessionId,
+      assignmentSeq: worker.assignmentSeq,
+      title: worker.title,
+      workStatus: 'active' as const,
+      stageVersion: latestAfter?.currentStageVersion ?? worker.currentStageVersion,
+      requirementRevision: stageAfter?.requirementRevision ?? latestAfter?.requirementRevision ?? 1,
+      abortedActiveRun: false,
+      clearedQueueCount: 0,
+      cancelledReviewCount: 0,
+      goalUpdated,
+      dispatchedPending,
+      ...(dispatchStageVersion !== undefined ? { dispatchStageVersion } : {}),
+      ...(dispatchDeliveryId !== undefined ? { dispatchDeliveryId } : {}),
+      updatedAt: now,
+    });
   }
 
   async #stopWorkInternal(sessionId: string, options?: StopWorkOptions): Promise<StopWorkResult> {
@@ -2203,15 +2407,7 @@ class SecretaryAppImpl implements SecretaryApp {
     this.#pendingAutoContinuation.delete(worker.sessionId);
 
     // 1. Cancel ONLY this worker's queued background review deliveries on mainSession.
-    let cancelledReviewCount = 0;
-    const reviewIds = [...(this.#pendingReviewDeliveriesByWorker.get(worker.sessionId) ?? [])];
-    for (const reviewId of reviewIds) {
-      const withdraw = this.#mainSession.withdrawDelivery(reviewId);
-      if (withdraw.withdrawn) {
-        cancelledReviewCount += 1;
-        this.#removePendingReviewDelivery(worker.sessionId, reviewId);
-      }
-    }
+    const cancelledReviewCount = this.#withdrawPendingReviews(worker.sessionId);
 
     // 2. Abort active run & clear FIFO queue on this worker session ONLY (if loaded).
     let abortedActiveRun = false;
@@ -2275,7 +2471,27 @@ class SecretaryAppImpl implements SecretaryApp {
       }
       const stoppedAt = latest.stoppedAt ?? now;
       draft.workers[worker.sessionId] = {
-        ...latest,
+        sessionId: latest.sessionId,
+        assignmentSeq: latest.assignmentSeq,
+        title: latest.title,
+        capabilityProfileRef: latest.capabilityProfileRef,
+        goalMode: latest.goalMode,
+        ...(latest.goalId !== undefined ? { goalId: latest.goalId } : {}),
+        createdAt: latest.createdAt,
+        currentStageVersion: latest.currentStageVersion,
+        ...(latest.requirementRevision !== undefined
+          ? { requirementRevision: latest.requirementRevision }
+          : {}),
+        ...(latest.effectiveRequirement !== undefined
+          ? { effectiveRequirement: latest.effectiveRequirement }
+          : {}),
+        ...(latest.requirementHistory !== undefined
+          ? { requirementHistory: latest.requirementHistory }
+          : {}),
+        ...(latest.autoFollowUpCount !== undefined
+          ? { autoFollowUpCount: latest.autoFollowUpCount }
+          : {}),
+        ...(latest.lastDelivery !== undefined ? { lastDelivery: latest.lastDelivery } : {}),
         workStatus: 'stopped',
         stoppedAt,
         ...(reason !== undefined
@@ -2419,6 +2635,15 @@ class SecretaryAppImpl implements SecretaryApp {
               currentStageVersion: 0,
               requirementRevision: 1,
               effectiveRequirement: originalUserRequest,
+              requirementHistory: [
+                {
+                  revision: 1,
+                  mode: 'create',
+                  requirement: originalUserRequest,
+                  originalUserRequest,
+                  updatedAt: now,
+                },
+              ],
               workStatus: 'active',
               autoFollowUpCount: 0,
               stages: [],
@@ -2494,9 +2719,13 @@ class SecretaryAppImpl implements SecretaryApp {
       listSessionWorks: async (params) => {
         this.#assertOpen();
         const limit = params.limit ?? 10;
+        const orderBy = params.orderBy ?? 'assignment';
         const rawWorkers = Object.values(this.#store.getSnapshot().workers);
         const summaries = await Promise.all(rawWorkers.map((w) => this.#buildWorkerSummary(w)));
-        const sorted = sortWorkerSummariesForIndex(summaries);
+        const sorted =
+          orderBy === 'active'
+            ? sortWorkerSummariesForIndex(summaries)
+            : [...summaries].sort((a, b) => a.assignmentSeq - b.assignmentSeq);
         const q = params.query?.toLowerCase();
         const filtered = q
           ? sorted.filter(
@@ -2640,14 +2869,28 @@ class SecretaryAppImpl implements SecretaryApp {
             projectId: this.#projectId,
             sessionId,
             workspace: this.#workspace,
-            ...(params.traceLimit !== undefined ? { limit: params.traceLimit } : {}),
+            limit: 64,
+          });
+          const paged = buildBoundedTracesPage({
+            allTraces: tracesRes.traces,
+            offset: params.traceOffset ?? 0,
+            limit: params.traceLimit ?? 20,
+            maxBytes: params.traceMaxBytes ?? DEFAULT_TRACE_MAX_BYTES,
           });
           return {
             view: 'traces',
             source: isMain ? 'main_session' : 'worker_session',
             trust: 'host_metadata',
             sessionId,
-            traces: tracesRes.traces,
+            traces: paged.traces,
+            offset: paged.offset,
+            totalAvailable: paged.totalAvailable,
+            totalReturned: paged.traces.length,
+            hasMore: paged.hasMore,
+            ...(paged.nextTraceOffset !== undefined
+              ? { nextTraceOffset: paged.nextTraceOffset }
+              : {}),
+            truncated: paged.truncated,
             ...(tracesRes.reason !== undefined
               ? { tracesUnavailableReason: tracesRes.reason }
               : {}),
@@ -2659,8 +2902,11 @@ class SecretaryAppImpl implements SecretaryApp {
         const previewMaxChars = params.previewMaxChars ?? 2_000;
         const pageMaxChars = params.pageMaxChars ?? 16_000;
         if (params.aroundEntryId !== undefined) {
-          const around = await this.#readMessagesAroundEntry({
+          const around = await readMessagesAroundEntry({
+            runtime: this.#runtime,
+            projectId: this.#projectId,
             sessionId,
+            workspace: this.#workspace,
             aroundEntryId: params.aroundEntryId,
             limit,
             previewMaxChars,
@@ -2747,13 +2993,21 @@ class SecretaryAppImpl implements SecretaryApp {
           this.#activeMainTurn?.kind === 'user'
             ? this.#activeMainTurn.originalUserRequest
             : undefined;
+        const excludeSelfBackgroundEventText =
+          this.#activeMainTurn?.kind === 'background_review'
+            ? this.#activeMainTurn.reviewPrompt
+            : undefined;
 
-        const allHits: SessionSearchHit[] = [];
+        const allHits: Awaited<ReturnType<typeof scanSessionForSearch>>['hits'] = [];
         let scannedMessages = 0;
         let excludedSelfHit = false;
+        let truncatedScan = false;
 
         for (const target of targets) {
-          const res = await this.#scanSessionForSearch({
+          const res = await scanSessionForSearch({
+            runtime: this.#runtime,
+            projectId: this.#projectId,
+            workspace: this.#workspace,
             sessionId: target.sessionId,
             source: target.source,
             ...(target.worker !== undefined ? { worker: target.worker } : {}),
@@ -2762,11 +3016,17 @@ class SecretaryAppImpl implements SecretaryApp {
             ...(target.source === 'main_session' && excludeSelfUserText !== undefined
               ? { excludeSelfUserText }
               : {}),
+            ...(target.source === 'main_session' && excludeSelfBackgroundEventText !== undefined
+              ? { excludeSelfBackgroundEventText }
+              : {}),
           });
           allHits.push(...res.hits);
           scannedMessages += res.scannedMessages;
           if (res.excludedSelfHit) {
             excludedSelfHit = true;
+          }
+          if (res.truncatedScan) {
+            truncatedScan = true;
           }
         }
 
@@ -2777,6 +3037,7 @@ class SecretaryAppImpl implements SecretaryApp {
           scannedSessions: targets.length,
           scannedMessages,
           excludedSelfHit,
+          ...(truncatedScan ? { truncatedScan: true } : {}),
           totalHits: allHits.length,
           truncated: allHits.length > limited.length,
           hits: Object.freeze(limited),
@@ -2787,6 +3048,7 @@ class SecretaryAppImpl implements SecretaryApp {
         this.#assertOpen();
         const activeTurn = this.#getActiveTurn();
         const worker = await this.#requireOwnedWorker(params.sessionId);
+        const mode = params.mode ?? 'followup';
 
         if (worker.workStatus === 'stopped' || this.#stoppingWorkers.has(worker.sessionId)) {
           throw new SecretaryError(
@@ -2797,6 +3059,12 @@ class SecretaryAppImpl implements SecretaryApp {
 
         const isBackground = activeTurn.kind === 'background_review';
         if (isBackground) {
+          if (mode !== 'followup') {
+            throw new SecretaryError(
+              'FORBIDDEN_IN_BACKGROUND_TURN',
+              `BACKGROUND_REVIEW turn can only call session_send with mode="followup", not "${mode}".`
+            );
+          }
           if (activeTurn.targetSessionId !== worker.sessionId) {
             throw new SecretaryError(
               'FORBIDDEN_IN_BACKGROUND_TURN',
@@ -2830,19 +3098,6 @@ class SecretaryAppImpl implements SecretaryApp {
         }
 
         const currentStage = getCurrentStage(worker);
-        // Never overwrite trusted originalUserRequest or effectiveRequirement from a background turn.
-        const effectiveRequirement =
-          worker.effectiveRequirement ??
-          currentStage?.effectiveRequirement ??
-          currentStage?.originalUserRequest ??
-          (activeTurn.kind === 'user' ? activeTurn.originalUserRequest : '');
-        const originalUserRequest =
-          activeTurn.kind === 'user'
-            ? activeTurn.originalUserRequest
-            : (currentStage?.originalUserRequest ?? effectiveRequirement);
-        const requirementRevision =
-          currentStage?.requirementRevision ?? worker.requirementRevision ?? 1;
-
         if (this.#unreconciledStageErrors.has(worker.sessionId)) {
           throw new SecretaryError(
             'STAGE_CONFLICT',
@@ -2860,6 +3115,87 @@ class SecretaryAppImpl implements SecretaryApp {
           );
         }
 
+        const prevEffectiveReq =
+          worker.effectiveRequirement ??
+          currentStage?.effectiveRequirement ??
+          currentStage?.originalUserRequest ??
+          (activeTurn.kind === 'user' ? activeTurn.originalUserRequest : '');
+        const prevReqRev = Math.max(
+          worker.requirementRevision ?? 1,
+          currentStage?.requirementRevision ?? 1
+        );
+
+        let effectiveRequirement = prevEffectiveReq;
+        let requirementRevision = prevReqRev;
+        if (!isBackground && mode === 'supplement') {
+          effectiveRequirement = prevEffectiveReq
+            ? `${prevEffectiveReq}\n[补充] ${params.instruction}`
+            : params.instruction;
+          requirementRevision = prevReqRev + 1;
+        } else if (!isBackground && mode === 'revise') {
+          effectiveRequirement = params.requirement ?? params.instruction;
+          requirementRevision = prevReqRev + 1;
+        }
+
+        const originalUserRequest =
+          activeTurn.kind === 'user'
+            ? activeTurn.originalUserRequest
+            : (currentStage?.originalUserRequest ?? effectiveRequirement);
+
+        const now = new Date().toISOString();
+
+        // While paused, hold ONLY the latest effective requirement without waking the worker.
+        if (worker.workStatus === 'paused') {
+          await this.#store.mutate((draft) => {
+            const latest = draft.workers[worker.sessionId];
+            if (latest?.workStatus !== 'paused') {
+              return;
+            }
+            const nextHistory =
+              mode === 'supplement' || mode === 'revise'
+                ? appendBoundedRequirementHistory(latest.requirementHistory, {
+                    revision: requirementRevision,
+                    mode,
+                    requirement: effectiveRequirement,
+                    originalUserRequest,
+                    updatedAt: now,
+                  })
+                : latest.requirementHistory;
+            draft.workers[worker.sessionId] = {
+              ...latest,
+              requirementRevision,
+              effectiveRequirement,
+              ...(nextHistory !== undefined ? { requirementHistory: nextHistory } : {}),
+              pendingDispatch: {
+                mode,
+                instruction: params.instruction,
+                requirementRevision,
+                effectiveRequirement,
+                originalUserRequest,
+                ...(params.useGoal !== undefined ? { useGoal: params.useGoal } : {}),
+                ...(params.goalText !== undefined ? { goalText: params.goalText } : {}),
+                updatedAt: now,
+              },
+              updatedAt: now,
+            };
+          });
+          return {
+            sessionId: worker.sessionId,
+            assignmentSeq: worker.assignmentSeq,
+            title: worker.title,
+            capabilityProfileRef: worker.capabilityProfileRef,
+            mode,
+            stageVersion: worker.currentStageVersion,
+            requirementRevision,
+            effectiveRequirement,
+            initialStatus: 'held_paused',
+            ...(worker.goalId !== undefined ? { goalId: worker.goalId } : {}),
+            acceptedAt: now,
+            autoFollowUpCount: mode === 'followup' ? (worker.autoFollowUpCount ?? 0) : 0,
+            maxAutoFollowUps: this.#maxAutoFollowUps,
+          };
+        }
+
         const runtimeSummary = await this.#runtime.getSession({
           projectId: this.#projectId,
           sessionId: worker.sessionId,
@@ -2870,6 +3206,22 @@ class SecretaryAppImpl implements SecretaryApp {
             'SESSION_INTERRUPTED',
             `Worker "${worker.sessionId}" is interrupted and requires explicit interruption resolution before continuing.`
           );
+        }
+
+        // User-turn revise cancels obsolete active/queued work & queued reviews on this session ONLY.
+        let abortedPreviousRun = false;
+        let clearedPreviousQueueCount = 0;
+        if (!isBackground && mode === 'revise') {
+          this.#pendingAutoContinuation.delete(worker.sessionId);
+          this.#withdrawPendingReviews(worker.sessionId);
+          const loaded = this.#openWorkers.get(worker.sessionId);
+          if (loaded && !loaded.isUnloaded) {
+            const abortRes = await loaded.abort();
+            abortedPreviousRun = abortRes.abortedActiveRun;
+            clearedPreviousQueueCount = abortRes.clearedQueueCount;
+          }
+        } else if (!isBackground && mode === 'supplement') {
+          this.#withdrawPendingReviews(worker.sessionId);
         }
 
         const workerSession = await this.#ensureWorkerLoaded(worker);
@@ -2883,23 +3235,34 @@ class SecretaryAppImpl implements SecretaryApp {
         let createdGoal: SessionGoal | undefined;
         let nextGoalMode = worker.goalMode;
         let nextGoalId = worker.goalId;
-        if (params.useGoal === true) {
-          const existingGoal = await this.#runtime.getGoal({
+        const existingGoal = await this.#runtime
+          .getGoal({
             projectId: this.#projectId,
             sessionId: worker.sessionId,
             workspace: this.#workspace,
             includeTerminal: false,
-          });
-          if (!existingGoal) {
-            createdGoal = await this.#runtime.createGoal({
+          })
+          .catch(() => undefined);
+        if (existingGoal && (mode === 'revise' || mode === 'supplement')) {
+          await this.#runtime
+            .updateGoal({
               projectId: this.#projectId,
               sessionId: worker.sessionId,
               workspace: this.#workspace,
-              text: params.goalText ?? params.instruction,
-            });
-            nextGoalMode = 'goal';
-            nextGoalId = createdGoal.goalId;
-          }
+              goalId: existingGoal.goalId,
+              expectedRevision: existingGoal.revision,
+              text: effectiveRequirement,
+            })
+            .catch(() => undefined);
+        } else if (params.useGoal === true && !existingGoal) {
+          createdGoal = await this.#runtime.createGoal({
+            projectId: this.#projectId,
+            sessionId: worker.sessionId,
+            workspace: this.#workspace,
+            text: params.goalText ?? params.instruction,
+          });
+          nextGoalMode = 'goal';
+          nextGoalId = createdGoal.goalId;
         }
 
         this.#pendingAutoContinuation.delete(worker.sessionId);
@@ -2937,7 +3300,9 @@ class SecretaryAppImpl implements SecretaryApp {
             const stageVer = latestWorker.currentStageVersion + 1;
             const followUpCount = isBackground
               ? (latestWorker.autoFollowUpCount ?? 0) + 1
-              : (latestWorker.autoFollowUpCount ?? 0);
+              : mode === 'followup'
+                ? (latestWorker.autoFollowUpCount ?? 0)
+                : 0;
             const buf = this.#pendingDeliveries.get(deliveryId);
             const builtStage = buildStageFromBuffer({
               stageVersion: stageVer,
@@ -2954,16 +3319,35 @@ class SecretaryAppImpl implements SecretaryApp {
               initialRunId: receipt.runId,
               ...(buf !== undefined ? { buffer: buf } : {}),
             });
+            const priorStages =
+              mode === 'revise' || mode === 'supplement'
+                ? latestWorker.stages.map((s) =>
+                    s.supersededByRevision === undefined
+                      ? { ...s, supersededByRevision: requirementRevision }
+                      : s
+                  )
+                : latestWorker.stages;
+            const nextHistory =
+              !isBackground && (mode === 'supplement' || mode === 'revise')
+                ? appendBoundedRequirementHistory(latestWorker.requirementHistory, {
+                    revision: requirementRevision,
+                    mode,
+                    requirement: effectiveRequirement,
+                    originalUserRequest,
+                    updatedAt: now,
+                  })
+                : latestWorker.requirementHistory;
             draft.workers[worker.sessionId] = {
               ...latestWorker,
               goalMode: nextGoalMode,
               ...(nextGoalId !== undefined ? { goalId: nextGoalId } : {}),
               effectiveRequirement,
               requirementRevision,
+              ...(nextHistory !== undefined ? { requirementHistory: nextHistory } : {}),
               autoFollowUpCount: followUpCount,
-              updatedAt: new Date().toISOString(),
+              updatedAt: now,
               currentStageVersion: stageVer,
-              stages: appendBoundedStage(latestWorker.stages, builtStage),
+              stages: appendBoundedStage(priorStages, { ...builtStage, sendMode: mode }),
             };
             return { stage: builtStage, followUpCount };
           });
@@ -2985,11 +3369,14 @@ class SecretaryAppImpl implements SecretaryApp {
           assignmentSeq: worker.assignmentSeq,
           title: worker.title,
           capabilityProfileRef: worker.capabilityProfileRef,
+          mode,
           stageVersion: stage.stageVersion,
           requirementRevision,
+          effectiveRequirement,
           deliveryId,
           ...(stage.executionId !== undefined ? { executionId: stage.executionId } : {}),
           initialStatus: receipt.initialStatus,
+          ...(mode === 'revise' ? { abortedPreviousRun, clearedPreviousQueueCount } : {}),
           ...(nextGoalId !== undefined ? { goalId: nextGoalId } : {}),
           acceptedAt: receipt.acceptedAt,
           autoFollowUpCount: nextAutoFollowUpCount,
@@ -3002,6 +3389,41 @@ class SecretaryAppImpl implements SecretaryApp {
       ): Promise<SessionControlToolResult> => {
         this.#assertOpen();
         this.#requireUserTurn('session_control');
+
+        if (params.action === 'pause') {
+          const result = await this.#pauseWorkInternal(params.sessionId, params.reason);
+          return { action: 'pause', sessionId: params.sessionId, result };
+        }
+
+        if (params.action === 'resume') {
+          const result = await this.#resumeWorkInternal(params.sessionId);
+          return { action: 'resume', sessionId: params.sessionId, result };
+        }
+
+        if (params.action === 'cancel') {
+          const stopRes = await this.#stopWorkInternal(
+            params.sessionId,
+            params.reason !== undefined ? { reason: params.reason } : undefined
+          );
+          return {
+            action: 'cancel',
+            sessionId: params.sessionId,
+            result: {
+              sessionId: stopRes.sessionId,
+              assignmentSeq: stopRes.assignmentSeq,
+              title: stopRes.title,
+              workStatus: 'stopped',
+              stageVersion: stopRes.stageVersion,
+              requirementRevision: stopRes.requirementRevision,
+              abortedActiveRun: stopRes.abortedActiveRun,
+              clearedQueueCount: stopRes.clearedQueueCount,
+              cancelledReviewCount: stopRes.cancelledReviewCount,
+              goalUpdated: stopRes.goalCancelled,
+              updatedAt: stopRes.stoppedAt,
+              ...(stopRes.reason !== undefined ? { reason: stopRes.reason } : {}),
+            },
+          };
+        }
 
         if (params.action === 'stop_work') {
           const result = await this.#stopWorkInternal(
@@ -3031,6 +3453,65 @@ class SecretaryAppImpl implements SecretaryApp {
             };
           }
           const result = loaded.withdrawDelivery(params.deliveryId);
+          if (result.withdrawn) {
+            // Preserve a still-valid predecessor stage (same requirementRevision, never executed withdrawn stage).
+            // Never resurrect a stage that was explicitly replaced by a revise/supplement!
+            const settledPred = await this.#store.mutate((draft) => {
+              const latest = draft.workers[worker.sessionId];
+              if (!latest) return undefined;
+              const idx = latest.stages.findIndex((s) => s.deliveryId === params.deliveryId);
+              if (idx < 0) return undefined;
+              const withdrawnStage = latest.stages[idx];
+              if (!withdrawnStage || withdrawnStage.executed === true) return undefined;
+
+              const nextStages = [...latest.stages];
+              nextStages[idx] = {
+                ...withdrawnStage,
+                settlement: 'cancelled_pre_exec',
+                executed: false,
+                outcome: 'aborted',
+                reasonCode: 'delivery_withdrawn',
+                settledAt: new Date().toISOString(),
+              };
+
+              let nextCurrentStageVersion = latest.currentStageVersion;
+              let restoreTarget: PersistedWorkerStageRecord | undefined;
+              if (withdrawnStage.stageVersion === latest.currentStageVersion) {
+                const candidate = [...nextStages]
+                  .filter(
+                    (s) =>
+                      s.stageVersion < withdrawnStage.stageVersion &&
+                      s.settlement !== 'cancelled_pre_exec' &&
+                      s.settlement !== 'stopped' &&
+                      s.supersededByRevision === undefined &&
+                      (s.requirementRevision ?? 1) === (withdrawnStage.requirementRevision ?? 1)
+                  )
+                  .sort((a, b) => b.stageVersion - a.stageVersion)[0];
+                if (candidate && withdrawnStage.sendMode !== 'revise') {
+                  nextCurrentStageVersion = candidate.stageVersion;
+                  restoreTarget = candidate;
+                }
+              }
+
+              draft.workers[worker.sessionId] = {
+                ...latest,
+                currentStageVersion: nextCurrentStageVersion,
+                updatedAt: new Date().toISOString(),
+                stages: nextStages,
+              };
+              return restoreTarget;
+            });
+            // If the restored predecessor already settled while the withdrawn stage was queued, review it once.
+            if (
+              settledPred &&
+              settledPred.settlement === 'settled' &&
+              settledPred.deliveryStatus !== 'delivered' &&
+              worker.workStatus !== 'paused' &&
+              worker.workStatus !== 'stopped'
+            ) {
+              this.#scheduleReviewForStage(worker.sessionId, settledPred.deliveryId);
+            }
+          }
           return {
             action: 'withdraw_delivery',
             sessionId: worker.sessionId,
@@ -3566,6 +4047,9 @@ async function reconcilePendingStagesOnOpen(params: {
     if (worker.workStatus === 'stopped' || currentStage.settlement === 'stopped') {
       continue;
     }
+    if (worker.workStatus === 'paused' && currentStage.settlement === 'pending') {
+      continue;
+    }
     if (currentStage.settlement === 'pending') {
       updates.push({
         sessionId: worker.sessionId,
@@ -3704,6 +4188,11 @@ async function reconcilePendingStagesOnOpen(params: {
             ? { effectiveRequirement: cur.effectiveRequirement }
             : {}),
           ...(cur.triggerSource !== undefined ? { triggerSource: cur.triggerSource } : {}),
+          ...(cur.sendMode !== undefined ? { sendMode: cur.sendMode } : {}),
+          ...(cur.supersededByRevision !== undefined
+            ? { supersededByRevision: cur.supersededByRevision }
+            : {}),
+          ...(cur.pausedAt !== undefined ? { pausedAt: cur.pausedAt } : {}),
           ...(cur.stoppedAt !== undefined ? { stoppedAt: cur.stoppedAt } : {}),
           ...(cur.stoppedReason !== undefined ? { stoppedReason: cur.stoppedReason } : {}),
           ...(cur.inspectedExecutionId !== undefined

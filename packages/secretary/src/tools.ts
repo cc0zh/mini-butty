@@ -5,12 +5,15 @@ import type {
   RuntimeStopExecutionResult,
   RuntimeWithdrawResult,
 } from '@mini-butty/runtime';
+import { DEFAULT_TRACE_MAX_BYTES, MAX_TRACE_MAX_BYTES, MIN_TRACE_MAX_BYTES } from './searchRead.js';
 import type {
+  SecretarySendMode,
   SecretaryWorkerSummary,
   SecretaryWorkProcessView,
   SecretaryWorkResultView,
   SessionSearchResult,
   StopWorkResult,
+  WorkControlResult,
 } from './types.js';
 
 export interface SessionCreateToolParams {
@@ -39,6 +42,8 @@ export interface SessionCreateToolResult {
 export interface SessionSendToolParams {
   readonly sessionId: string;
   readonly instruction: string;
+  readonly mode?: SecretarySendMode;
+  readonly requirement?: string;
   readonly expectedStageVersion?: number;
   readonly useGoal?: boolean;
   readonly goalText?: string;
@@ -49,11 +54,15 @@ export interface SessionSendToolResult {
   readonly assignmentSeq: number;
   readonly title: string;
   readonly capabilityProfileRef: string;
+  readonly mode: SecretarySendMode;
   readonly stageVersion: number;
   readonly requirementRevision: number;
-  readonly deliveryId: string;
+  readonly effectiveRequirement: string;
+  readonly deliveryId?: string;
   readonly executionId?: string;
   readonly initialStatus: string;
+  readonly abortedPreviousRun?: boolean;
+  readonly clearedPreviousQueueCount?: number;
   readonly goalId?: string;
   readonly acceptedAt: string;
   readonly autoFollowUpCount: number;
@@ -75,6 +84,8 @@ export interface SessionReadToolParams {
   readonly previewMaxChars?: number;
   readonly pageMaxChars?: number;
   readonly traceLimit?: number;
+  readonly traceOffset?: number;
+  readonly traceMaxBytes?: number;
 }
 
 export type SessionReadToolResult =
@@ -122,6 +133,12 @@ export type SessionReadToolResult =
       readonly trust: 'host_metadata';
       readonly sessionId: string;
       readonly traces: SecretaryWorkProcessView['traces'];
+      readonly offset: number;
+      readonly totalAvailable: number;
+      readonly totalReturned: number;
+      readonly hasMore: boolean;
+      readonly nextTraceOffset?: number;
+      readonly truncated: boolean;
       readonly tracesUnavailableReason?: string;
     };
 
@@ -148,6 +165,20 @@ export type SessionControlToolParams =
       readonly sessionId: string;
       readonly action: 'stop_work';
       readonly reason?: string;
+    }
+  | {
+      readonly sessionId: string;
+      readonly action: 'pause';
+      readonly reason?: string;
+    }
+  | {
+      readonly sessionId: string;
+      readonly action: 'resume';
+    }
+  | {
+      readonly sessionId: string;
+      readonly action: 'cancel';
+      readonly reason?: string;
     };
 
 export type SessionControlToolResult =
@@ -165,12 +196,21 @@ export type SessionControlToolResult =
       readonly action: 'stop_work';
       readonly sessionId: string;
       readonly result: StopWorkResult;
+    }
+  | {
+      readonly action: 'pause' | 'resume' | 'cancel';
+      readonly sessionId: string;
+      readonly result: WorkControlResult;
     };
 
 export interface SecretaryToolCoordinator {
   createSessionWork(params: SessionCreateToolParams): Promise<SessionCreateToolResult>;
   sendToSessionWork(params: SessionSendToolParams): Promise<SessionSendToolResult>;
-  listSessionWorks(params: { readonly query?: string; readonly limit?: number }): Promise<{
+  listSessionWorks(params: {
+    readonly query?: string;
+    readonly limit?: number;
+    readonly orderBy?: 'assignment' | 'active';
+  }): Promise<{
     readonly totalManaged: number;
     readonly availableProfileRefs: readonly string[];
     readonly items: readonly SecretaryWorkerSummary[];
@@ -303,11 +343,13 @@ export function createSecretaryTools(
   const sendAllowed = new Set([
     'sessionId',
     'instruction',
+    'mode',
+    'requirement',
     'expectedStageVersion',
     'useGoal',
     'goalText',
   ]);
-  const listAllowed = new Set(['query', 'limit']);
+  const listAllowed = new Set(['query', 'limit', 'orderBy']);
   const readAllowed = new Set([
     'sessionId',
     'view',
@@ -321,9 +363,12 @@ export function createSecretaryTools(
     'previewMaxChars',
     'pageMaxChars',
     'traceLimit',
+    'traceOffset',
+    'traceMaxBytes',
   ]);
   const searchAllowed = new Set(['query', 'scope', 'sessionId', 'limit', 'maxMessagesPerSession']);
   const controlAllowed = new Set(['sessionId', 'action', 'executionId', 'deliveryId', 'reason']);
+  const validSendModes = new Set<SecretarySendMode>(['followup', 'supplement', 'revise']);
 
   const validReadViews = new Set<SessionReadView>([
     'result',
@@ -367,6 +412,16 @@ export function createSecretaryTools(
     const obj = assertAllowedKeys(raw, sendAllowed, 'session_send');
     const sessionId = readRequiredString(obj, 'sessionId', 'session_send', 128);
     const instruction = readRequiredString(obj, 'instruction', 'session_send', 16_000);
+    const modeRaw = readOptionalString(obj, 'mode', 'session_send', 32);
+    if (modeRaw !== undefined && !validSendModes.has(modeRaw as SecretarySendMode)) {
+      throw new Error(
+        'Invalid session_send arguments: "mode" must be one of followup, supplement, revise.'
+      );
+    }
+    const requirement = readOptionalString(obj, 'requirement', 'session_send', 16_000);
+    if (requirement !== undefined && modeRaw !== 'revise') {
+      throw new Error('Invalid session_send arguments: "requirement" requires mode="revise".');
+    }
     const expectedStageVersion = readOptionalBoundedInt(
       obj,
       'expectedStageVersion',
@@ -382,22 +437,31 @@ export function createSecretaryTools(
     return {
       sessionId,
       instruction,
+      ...(modeRaw !== undefined ? { mode: modeRaw as SecretarySendMode } : {}),
+      ...(requirement !== undefined ? { requirement } : {}),
       ...(expectedStageVersion !== undefined ? { expectedStageVersion } : {}),
       ...(useGoal !== undefined ? { useGoal } : {}),
       ...(goalText !== undefined ? { goalText } : {}),
     };
   };
 
-  const validateListArgs = (raw: unknown): { query?: string; limit?: number } => {
+  const validateListArgs = (
+    raw: unknown
+  ): { query?: string; limit?: number; orderBy?: 'assignment' | 'active' } => {
     if (raw === undefined) {
       return {};
     }
     const obj = assertAllowedKeys(raw, listAllowed, 'session_list');
     const query = readOptionalString(obj, 'query', 'session_list', 200);
     const limit = readOptionalBoundedInt(obj, 'limit', 'session_list', 1, 20);
+    const orderByRaw = readOptionalString(obj, 'orderBy', 'session_list', 32);
+    if (orderByRaw !== undefined && orderByRaw !== 'assignment' && orderByRaw !== 'active') {
+      throw new Error('Invalid session_list arguments: "orderBy" must be assignment or active.');
+    }
     return {
       ...(query !== undefined ? { query } : {}),
       ...(limit !== undefined ? { limit } : {}),
+      ...(orderByRaw !== undefined ? { orderBy: orderByRaw } : {}),
     };
   };
 
@@ -432,6 +496,14 @@ export function createSecretaryTools(
     );
     const pageMaxChars = readOptionalBoundedInt(obj, 'pageMaxChars', 'session_read', 1, 64_000);
     const traceLimit = readOptionalBoundedInt(obj, 'traceLimit', 'session_read', 1, 64);
+    const traceOffset = readOptionalBoundedInt(obj, 'traceOffset', 'session_read', 0, 10_000);
+    const traceMaxBytes = readOptionalBoundedInt(
+      obj,
+      'traceMaxBytes',
+      'session_read',
+      MIN_TRACE_MAX_BYTES,
+      MAX_TRACE_MAX_BYTES
+    );
 
     if (beforeEntryId !== undefined && aroundEntryId !== undefined) {
       throw new Error(
@@ -462,6 +534,8 @@ export function createSecretaryTools(
       ...(previewMaxChars !== undefined ? { previewMaxChars } : {}),
       ...(pageMaxChars !== undefined ? { pageMaxChars } : {}),
       ...(traceLimit !== undefined ? { traceLimit } : {}),
+      ...(traceOffset !== undefined ? { traceOffset } : {}),
+      ...(traceMaxBytes !== undefined ? { traceMaxBytes } : {}),
     };
   };
 
@@ -529,17 +603,29 @@ export function createSecretaryTools(
       }
       return { sessionId, action: 'withdraw_delivery', deliveryId };
     }
-    if (action === 'stop_work') {
+    if (action === 'stop_work' || action === 'cancel' || action === 'pause') {
       const reason = readOptionalString(obj, 'reason', 'session_control', 500);
       if (obj.executionId !== undefined || obj.deliveryId !== undefined) {
         throw new Error(
-          'Invalid session_control arguments: action="stop_work" accepts only sessionId, action, reason.'
+          `Invalid session_control arguments: action="${action}" accepts only sessionId, action, reason.`
         );
       }
-      return { sessionId, action: 'stop_work', ...(reason !== undefined ? { reason } : {}) };
+      return { sessionId, action, ...(reason !== undefined ? { reason } : {}) };
+    }
+    if (action === 'resume') {
+      if (
+        obj.executionId !== undefined ||
+        obj.deliveryId !== undefined ||
+        obj.reason !== undefined
+      ) {
+        throw new Error(
+          'Invalid session_control arguments: action="resume" accepts only sessionId and action.'
+        );
+      }
+      return { sessionId, action: 'resume' };
     }
     throw new Error(
-      'Invalid session_control arguments: "action" must be one of stop_execution, withdraw_delivery, stop_work.'
+      'Invalid session_control arguments: "action" must be one of pause, resume, cancel, stop_work, withdraw_delivery, stop_execution.'
     );
   };
 
@@ -604,12 +690,12 @@ export function createSecretaryTools(
   };
 
   const sendTool: HostToolRegistration = {
-    observableArgs: ['sessionId', 'expectedStageVersion', 'useGoal'],
+    observableArgs: ['sessionId', 'mode', 'expectedStageVersion', 'useGoal'],
     tool: {
       name: 'session_send',
       label: 'Send To Worker Session',
       description:
-        'Send a follow-up instruction asynchronously to an existing managed worker session, advancing its stageVersion once accepted. In a BACKGROUND_REVIEW turn, allowed only for the target work within remaining follow-up budget to satisfy the existing authorized requirement.',
+        'Send an instruction asynchronously to an existing managed worker session. mode="followup" (default) continues/reworks under the existing requirement; mode="supplement" (user-turn only) adds material/constraints advancing requirementRevision; mode="revise" (user-turn only) replaces the effective requirement, cancels obsolete running/queued executions on that work only, and advances requirementRevision. When paused, user-turn calls hold only the latest pending requirement until resumed. In BACKGROUND_REVIEW, only mode="followup" is allowed on the target work.',
       parameters: {
         type: 'object',
         properties: {
@@ -623,7 +709,20 @@ export function createSecretaryTools(
             type: 'string',
             minLength: 1,
             maxLength: 16000,
-            description: 'Follow-up instruction for the worker session.',
+            description: 'Follow-up, supplemental material, or revised instruction for the worker.',
+          },
+          mode: {
+            type: 'string',
+            enum: ['followup', 'supplement', 'revise'],
+            description:
+              'Optional send mode (default "followup"). "supplement" and "revise" are user-turn only.',
+          },
+          requirement: {
+            type: 'string',
+            minLength: 1,
+            maxLength: 16000,
+            description:
+              'Optional complete updated requirement text when mode="revise" (defaults to instruction).',
           },
           expectedStageVersion: {
             type: 'integer',
@@ -657,20 +756,22 @@ export function createSecretaryTools(
         const result = await coordinator.sendToSessionWork(validated);
         return formatJsonResult(result, {
           sessionId: result.sessionId,
+          mode: result.mode,
           stageVersion: result.stageVersion,
-          deliveryId: result.deliveryId,
+          requirementRevision: result.requirementRevision,
+          ...(result.deliveryId !== undefined ? { deliveryId: result.deliveryId } : {}),
         });
       },
     },
   };
 
   const listTool: HostToolRegistration = {
-    observableArgs: ['query', 'limit'],
+    observableArgs: ['query', 'limit', 'orderBy'],
     tool: {
       name: 'session_list',
       label: 'List Worker Sessions',
       description:
-        'Read-only lookup of delegated worker sessions managed by this secretary. Never wakes unloaded workers or modifies goals.',
+        'Read-only lookup of delegated worker sessions managed by this secretary. Preserves original assignmentSeq order (#1, #2, ...). Never wakes unloaded workers or modifies goals.',
       parameters: {
         type: 'object',
         properties: {
@@ -685,6 +786,12 @@ export function createSecretaryTools(
             minimum: 1,
             maximum: 20,
             description: 'Maximum items to return (default 10, max 20).',
+          },
+          orderBy: {
+            type: 'string',
+            enum: ['assignment', 'active'],
+            description:
+              'Ordering: "assignment" (default, original #1/#2 dispatch order) or "active" (active/paused first).',
           },
         },
         additionalProperties: false,
@@ -800,6 +907,18 @@ export function createSecretaryTools(
             maximum: 64,
             description: 'Optional max execution traces for view="traces".',
           },
+          traceOffset: {
+            type: 'integer',
+            minimum: 0,
+            maximum: 10000,
+            description: 'Optional 0-based newest-first pagination offset for view="traces".',
+          },
+          traceMaxBytes: {
+            type: 'integer',
+            minimum: MIN_TRACE_MAX_BYTES,
+            maximum: MAX_TRACE_MAX_BYTES,
+            description: `Optional UTF-8 byte budget for view="traces" valid JSON output (default ${DEFAULT_TRACE_MAX_BYTES}).`,
+          },
         },
         required: ['sessionId'],
         additionalProperties: false,
@@ -813,17 +932,28 @@ export function createSecretaryTools(
         }
         const validated = validateReadArgs(rawParams);
         const result = await coordinator.readSession(validated);
-        return formatJsonResult(result, {
-          sessionId: validated.sessionId,
-          view: result.view,
-          ...(result.view === 'result'
-            ? {
-                stageVersion: result.result.stageVersion,
-                available: result.result.available,
-                verificationStatus: result.result.verificationStatus,
-              }
-            : {}),
-        });
+        const text =
+          result.view === 'traces' ? JSON.stringify(result) : JSON.stringify(result, null, 2);
+        return {
+          content: [{ type: 'text' as const, text }],
+          details: {
+            sessionId: validated.sessionId,
+            view: result.view,
+            ...(result.view === 'result'
+              ? {
+                  stageVersion: result.result.stageVersion,
+                  available: result.result.available,
+                  verificationStatus: result.result.verificationStatus,
+                }
+              : result.view === 'traces'
+                ? {
+                    totalReturned: result.totalReturned,
+                    hasMore: result.hasMore,
+                    truncated: result.truncated,
+                  }
+                : {}),
+          },
+        };
       },
     },
   };
@@ -897,7 +1027,7 @@ export function createSecretaryTools(
       name: 'session_control',
       label: 'Control Worker Session',
       description:
-        'User-turn only. Targeted control for one managed worker session (other works and foreground chat are unaffected): action="stop_execution" (requires exact active executionId, preserves queued deliveries), action="withdraw_delivery" (cancels one queued deliveryId), or action="stop_work" (stops active run, queued items, pending background reviews, and active Goal for this work only).',
+        'User-turn only. Scoped control for one managed worker session (other works and foreground chat are unaffected): action="pause" (pauses active run/queue/reviews/Goal; new user-turn session_send holds only the latest pending requirement), action="resume" (resumes paused work & executes latest pending requirement once), action="cancel" / "stop_work" (cancels work & suppresses late results), action="withdraw_delivery" (cancels one queued deliveryId while preserving still-valid predecessor), or action="stop_execution" (requires exact active executionId).',
       parameters: {
         type: 'object',
         properties: {
@@ -909,7 +1039,7 @@ export function createSecretaryTools(
           },
           action: {
             type: 'string',
-            enum: ['stop_execution', 'withdraw_delivery', 'stop_work'],
+            enum: ['pause', 'resume', 'cancel', 'stop_work', 'withdraw_delivery', 'stop_execution'],
             description: 'Control action to perform on the target worker session.',
           },
           executionId: {
@@ -929,7 +1059,7 @@ export function createSecretaryTools(
             type: 'string',
             minLength: 1,
             maxLength: 500,
-            description: 'Optional brief reason for action="stop_work".',
+            description: 'Optional brief reason for pause / cancel / stop_work.',
           },
         },
         required: ['sessionId', 'action'],

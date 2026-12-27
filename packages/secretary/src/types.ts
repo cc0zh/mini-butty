@@ -47,6 +47,7 @@ export type SecretaryVerificationStatus =
   | 'available_goal_result'
   | 'available_assistant_output'
   | 'pending'
+  | 'paused'
   | 'aborted'
   | 'failed'
   | 'interrupted'
@@ -56,7 +57,28 @@ export type SecretaryVerificationStatus =
   | 'unverified_no_result'
   | 'not_dispatched';
 
-export type SecretaryWorkStatus = 'active' | 'stopped';
+export type SecretaryWorkStatus = 'active' | 'paused' | 'stopped';
+
+export type SecretarySendMode = 'followup' | 'supplement' | 'revise';
+
+export interface PersistedRequirementHistoryEntry {
+  readonly revision: number;
+  readonly mode: 'create' | 'supplement' | 'revise';
+  readonly requirement: string;
+  readonly originalUserRequest: string;
+  readonly updatedAt: string;
+}
+
+export interface PersistedPendingDispatch {
+  readonly mode: SecretarySendMode;
+  readonly instruction: string;
+  readonly requirementRevision: number;
+  readonly effectiveRequirement: string;
+  readonly originalUserRequest: string;
+  readonly useGoal?: boolean;
+  readonly goalText?: string;
+  readonly updatedAt: string;
+}
 
 export type SecretaryDeliveryKind =
   'completed' | 'partial' | 'failed' | 'blocked' | 'interrupted' | 'aborted';
@@ -143,6 +165,9 @@ export interface PersistedWorkerStageRecord {
   readonly requirementRevision?: number;
   readonly effectiveRequirement?: string;
   readonly triggerSource?: 'user' | 'background_review';
+  readonly sendMode?: SecretarySendMode;
+  readonly supersededByRevision?: number;
+  readonly pausedAt?: string;
   readonly stoppedAt?: string;
   readonly stoppedReason?: string;
   readonly inspectedExecutionId?: string;
@@ -165,7 +190,11 @@ export interface PersistedManagedWorkerRecord {
   readonly currentStageVersion: number;
   readonly requirementRevision?: number;
   readonly effectiveRequirement?: string;
+  readonly requirementHistory?: readonly PersistedRequirementHistoryEntry[];
+  readonly pendingDispatch?: PersistedPendingDispatch;
   readonly workStatus?: SecretaryWorkStatus;
+  readonly pausedAt?: string;
+  readonly pausedReason?: string;
   readonly stoppedAt?: string;
   readonly stoppedReason?: string;
   readonly autoFollowUpCount?: number;
@@ -253,7 +282,12 @@ export interface SecretaryWorkerSummary {
   readonly stageVersion: number;
   readonly requirementRevision: number;
   readonly effectiveRequirement: string;
+  readonly requirementHistory: readonly PersistedRequirementHistoryEntry[];
+  readonly hasPendingDispatch: boolean;
+  readonly pendingRequirementRevision?: number;
   readonly workStatus: SecretaryWorkStatus;
+  readonly pausedAt?: string;
+  readonly pausedReason?: string;
   readonly stoppedAt?: string;
   readonly stoppedReason?: string;
   readonly autoFollowUpCount: number;
@@ -398,9 +432,28 @@ export interface SessionSearchResult {
   readonly scannedSessions: number;
   readonly scannedMessages: number;
   readonly excludedSelfHit: boolean;
+  readonly truncatedScan?: boolean;
   readonly totalHits: number;
   readonly truncated: boolean;
   readonly hits: readonly SessionSearchHit[];
+}
+
+export interface WorkControlResult {
+  readonly sessionId: string;
+  readonly assignmentSeq: number;
+  readonly title: string;
+  readonly workStatus: SecretaryWorkStatus;
+  readonly stageVersion: number;
+  readonly requirementRevision: number;
+  readonly abortedActiveRun: boolean;
+  readonly clearedQueueCount: number;
+  readonly cancelledReviewCount: number;
+  readonly goalUpdated: boolean;
+  readonly dispatchedPending?: boolean;
+  readonly dispatchStageVersion?: number;
+  readonly dispatchDeliveryId?: string;
+  readonly updatedAt: string;
+  readonly reason?: string;
 }
 
 export interface GetDeliveriesOptions {

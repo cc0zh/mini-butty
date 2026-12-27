@@ -264,6 +264,8 @@ describe('[Module Unit] Secretary dataDir, lock, corrupt store, forbidden worker
       stageVersion: 1,
       requirementRevision: 1,
       effectiveRequirement: `请处理第${i + 1}份数据文件📊${'详细描述'.repeat(30)}`,
+      requirementHistory: [],
+      hasPendingDispatch: false,
       workStatus: 'active',
       autoFollowUpCount: 0,
       maxAutoFollowUps: 2,

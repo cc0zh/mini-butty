@@ -1,4 +1,4 @@
-# @mini-butty/secretary (Stage M4.2 + Increment 1)
+# @mini-butty/secretary (Stage M4.2 + Increment 1 & 2)
 
 `@mini-butty/secretary` sits above `@mini-butty/runtime` and `@mini-butty/engine` public entrypoints to provide a minimal, recoverable Secretary-to-Worker coordination layer without duplicating Runtime's agent loop, memory FIFO queue, context projection, or introducing an independent Work state machine.
 
@@ -22,14 +22,14 @@
    - `stageVersion` tracks accepted work stages and is strictly independent of `Goal.revision`.
    - Supports ordinary no-Goal work (`useGoal: false` default) as well as optional Runtime `SessionGoal` (`useGoal: true`). Read-only status queries never mutate Goals or wake unloaded Workers.
 
-## Secretary Model Tools (Increment 1)
+## Secretary Model Tools (Increment 1 & 2)
 
 1. `session_create` _(user-turn only)_: Create and asynchronously dispatch a new managed Worker session (returns immediately upon queue/start acceptance; never waits for Worker completion inside the tool).
-2. `session_send`: Send a follow-up instruction asynchronously to an existing managed Worker session. In a `BACKGROUND_REVIEW` turn, allowed only for the target work within `maxAutoFollowUps` while preserving the trusted `effectiveRequirement` and `originalUserRequest`.
-3. `session_list`: Bounded read-only lookup/filtering of managed works by title, request, sequence, or `sessionId`.
-4. `session_read`: Unified read-only inspection of authorized sessions (`view="result"` default for host-verified current-stage outcome, `toolFailures`, and requirement; `view="status"` without waking; `view="messages"` with `beforeEntryId` or `aroundEntryId` for adjacent context; `view="message"` with `entryId` + `offset` for truncation continuation; `view="traces"` for execution traces).
-5. `session_search`: On-demand read-only keyword search across authorized visible history, including pre-compaction main session entries and managed worker sessions, excluding current prompt self-hits and tagging source/trust (`main_session`, `worker_session`, `background_event`).
-6. `session_control` _(user-turn only)_: Scoped control for one managed work: `action="stop_execution"` (exact active `executionId`, preserves queued items), `action="withdraw_delivery"` (cancels one queued `deliveryId`), or `action="stop_work"` (stops active run, queued deliveries, queued background reviews, and active Goal for that work only).
+2. `session_send`: Send an instruction asynchronously to an existing managed Worker session with `mode`: `"followup"` (default, continues/reworks under existing requirement), `"supplement"` _(user-turn only, appends constraint and advances `requirementRevision`)_, or `"revise"` _(user-turn only, replaces effective requirement, cancels obsolete running/queued work on that session only, and advances `requirementRevision`)_. When paused, user-turn calls hold only the latest pending requirement until resumed. In a `BACKGROUND_REVIEW` turn, only `mode="followup"` is allowed for the target work within `maxAutoFollowUps`.
+3. `session_list`: Bounded read-only lookup/filtering of managed works with `orderBy: "assignment"` (default, preserving original `#1`, `#2` dispatch order regardless of async completion order) or `"active"`. Never wakes unloaded workers or modifies goals.
+4. `session_read`: Unified read-only inspection of authorized sessions (`view="result"` default for host-verified current-stage outcome, `requirementHistory`, `toolFailures`, and `freshness`; `view="status"` without waking; `view="messages"` with `beforeEntryId` or `aroundEntryId` for adjacent context; `view="message"` with `entryId` + `offset` for truncation continuation; `view="traces"` with byte-bounded valid-JSON pagination via `traceOffset`/`traceMaxBytes`).
+5. `session_search`: On-demand read-only keyword search across authorized visible history, including pre-compaction main session entries, >20,000-code-point messages (via `readSessionMessage` continuation), and managed worker sessions, excluding both active user-prompt and active background-event self-hits, and tagging source/trust (`main_session`, `worker_session`, `background_event`).
+6. `session_control` _(user-turn only)_: Scoped control for one managed work: `action="pause"` (pauses active run/queue/reviews/Goal and holds pending requirements), `action="resume"` (resumes paused work and executes the latest pending requirement once), `action="cancel"` / `"stop_work"` (cancels work and suppresses late results consistently before and after reopen), `action="withdraw_delivery"` (cancels one queued `deliveryId` while preserving still-valid predecessor stage of the same `requirementRevision`), or `action="stop_execution"` (exact active `executionId`).
 
 ## Event-Driven Background Review & Silent Delivery
 

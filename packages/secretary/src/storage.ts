@@ -18,10 +18,13 @@ import { isAbsolute, join, resolve, sep, win32 } from 'node:path';
 import { SecretaryError } from './errors.js';
 import type {
   PersistedManagedWorkerRecord,
+  PersistedPendingDispatch,
+  PersistedRequirementHistoryEntry,
   PersistedWorkerStageRecord,
   SecretaryDeliveryKind,
   SecretaryDeliveryRecord,
   SecretaryDeliveryStatus,
+  SecretarySendMode,
   SecretaryStageSettlementStatus,
   SecretaryStoreFile,
   SecretaryToolFailureSummary,
@@ -33,6 +36,7 @@ export const SECRETARY_LOCK_FILENAME = 'secretary.lock';
 export const SECRETARY_RUNTIME_SUBDIR = 'runtime';
 export const MAX_RETAINED_STAGES_PER_WORKER = 16;
 export const MAX_RETAINED_DELIVERIES = 64;
+export const MAX_RETAINED_REQUIREMENT_HISTORY = 12;
 
 const SAFE_ID_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9])?$/u;
 const ACTIVE_SECRETARY_DIRS = new Set<string>();
@@ -46,7 +50,8 @@ const VALID_SETTLEMENTS = new Set<SecretaryStageSettlementStatus>([
   'stopped',
 ]);
 
-const VALID_WORK_STATUSES = new Set<SecretaryWorkStatus>(['active', 'stopped']);
+const VALID_WORK_STATUSES = new Set<SecretaryWorkStatus>(['active', 'paused', 'stopped']);
+const VALID_SEND_MODES = new Set<SecretarySendMode>(['followup', 'supplement', 'revise']);
 
 const VALID_DELIVERY_KINDS = new Set<SecretaryDeliveryKind>([
   'completed',
@@ -513,6 +518,15 @@ function validateStageRecord(
     ...(raw.triggerSource === 'user' || raw.triggerSource === 'background_review'
       ? { triggerSource: raw.triggerSource }
       : {}),
+    ...(typeof raw.sendMode === 'string' && VALID_SEND_MODES.has(raw.sendMode as SecretarySendMode)
+      ? { sendMode: raw.sendMode as SecretarySendMode }
+      : {}),
+    ...(typeof raw.supersededByRevision === 'number' &&
+    Number.isSafeInteger(raw.supersededByRevision) &&
+    raw.supersededByRevision >= 1
+      ? { supersededByRevision: raw.supersededByRevision }
+      : {}),
+    ...(typeof raw.pausedAt === 'string' ? { pausedAt: raw.pausedAt } : {}),
     ...(typeof raw.stoppedAt === 'string' ? { stoppedAt: raw.stoppedAt } : {}),
     ...(typeof raw.stoppedReason === 'string' ? { stoppedReason: raw.stoppedReason } : {}),
     ...(typeof raw.inspectedExecutionId === 'string' &&
@@ -533,6 +547,82 @@ function validateStageRecord(
       ? { deliveryEventId: raw.deliveryEventId }
       : {}),
   };
+}
+
+function validateRequirementHistoryEntry(
+  raw: unknown,
+  context: string
+): PersistedRequirementHistoryEntry {
+  if (!isPlainObject(raw)) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid requirementHistory entry in ${context}.`);
+  }
+  if (
+    typeof raw.revision !== 'number' ||
+    !Number.isSafeInteger(raw.revision) ||
+    raw.revision < 1 ||
+    (raw.mode !== 'create' && raw.mode !== 'supplement' && raw.mode !== 'revise') ||
+    typeof raw.requirement !== 'string' ||
+    raw.requirement.includes('\0') ||
+    typeof raw.originalUserRequest !== 'string' ||
+    raw.originalUserRequest.includes('\0') ||
+    !isNonEmptySafeString(raw.updatedAt)
+  ) {
+    throw new SecretaryError('STORE_CORRUPT', `Malformed requirementHistory entry in ${context}.`);
+  }
+  return {
+    revision: raw.revision,
+    mode: raw.mode,
+    requirement: raw.requirement,
+    originalUserRequest: raw.originalUserRequest,
+    updatedAt: raw.updatedAt,
+  };
+}
+
+function validatePendingDispatch(raw: unknown, context: string): PersistedPendingDispatch {
+  if (!isPlainObject(raw)) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid pendingDispatch in ${context}.`);
+  }
+  if (
+    typeof raw.mode !== 'string' ||
+    !VALID_SEND_MODES.has(raw.mode as SecretarySendMode) ||
+    !isNonEmptySafeString(raw.instruction) ||
+    typeof raw.requirementRevision !== 'number' ||
+    !Number.isSafeInteger(raw.requirementRevision) ||
+    raw.requirementRevision < 1 ||
+    typeof raw.effectiveRequirement !== 'string' ||
+    raw.effectiveRequirement.includes('\0') ||
+    typeof raw.originalUserRequest !== 'string' ||
+    raw.originalUserRequest.includes('\0') ||
+    !isNonEmptySafeString(raw.updatedAt)
+  ) {
+    throw new SecretaryError('STORE_CORRUPT', `Malformed pendingDispatch in ${context}.`);
+  }
+  return {
+    mode: raw.mode as SecretarySendMode,
+    instruction: raw.instruction,
+    requirementRevision: raw.requirementRevision,
+    effectiveRequirement: raw.effectiveRequirement,
+    originalUserRequest: raw.originalUserRequest,
+    ...(typeof raw.useGoal === 'boolean' ? { useGoal: raw.useGoal } : {}),
+    ...(typeof raw.goalText === 'string' && !raw.goalText.includes('\0')
+      ? { goalText: raw.goalText }
+      : {}),
+    updatedAt: raw.updatedAt,
+  };
+}
+
+export function appendBoundedRequirementHistory(
+  existing: readonly PersistedRequirementHistoryEntry[] | undefined,
+  nextEntry: PersistedRequirementHistoryEntry
+): PersistedRequirementHistoryEntry[] {
+  const list = [...(existing ?? []), nextEntry];
+  if (list.length <= MAX_RETAINED_REQUIREMENT_HISTORY) {
+    return list;
+  }
+  // Always keep entry[0] (original creation request) plus the newest revisions.
+  const head = list[0];
+  const tail = list.slice(list.length - (MAX_RETAINED_REQUIREMENT_HISTORY - 1));
+  return head ? [head, ...tail] : tail;
 }
 
 function validateWorkerRecord(
@@ -606,10 +696,30 @@ function validateWorkerRecord(
     ...(typeof raw.effectiveRequirement === 'string' && !raw.effectiveRequirement.includes('\0')
       ? { effectiveRequirement: raw.effectiveRequirement }
       : {}),
+    ...(Array.isArray(raw.requirementHistory)
+      ? {
+          requirementHistory: raw.requirementHistory.map((item, idx) =>
+            validateRequirementHistoryEntry(
+              item,
+              `worker "${sessionId}".requirementHistory[${idx}]`
+            )
+          ),
+        }
+      : {}),
+    ...(raw.pendingDispatch !== undefined
+      ? {
+          pendingDispatch: validatePendingDispatch(
+            raw.pendingDispatch,
+            `worker "${sessionId}".pendingDispatch`
+          ),
+        }
+      : {}),
     ...(typeof raw.workStatus === 'string' &&
     VALID_WORK_STATUSES.has(raw.workStatus as SecretaryWorkStatus)
       ? { workStatus: raw.workStatus as SecretaryWorkStatus }
       : {}),
+    ...(typeof raw.pausedAt === 'string' ? { pausedAt: raw.pausedAt } : {}),
+    ...(typeof raw.pausedReason === 'string' ? { pausedReason: raw.pausedReason } : {}),
     ...(typeof raw.stoppedAt === 'string' ? { stoppedAt: raw.stoppedAt } : {}),
     ...(typeof raw.stoppedReason === 'string' ? { stoppedReason: raw.stoppedReason } : {}),
     ...(typeof raw.autoFollowUpCount === 'number' &&
