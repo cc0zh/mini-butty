@@ -94,7 +94,12 @@ export function buildBoundedWorkIndexContext(params: {
       : '';
     const waitBundlePart = worker.waitBundleId ? ` waitBundle=${worker.waitBundleId}` : '';
     const questionPart = worker.openQuestion
-      ? ` openQuestion=${worker.openQuestion.questionId}:"${truncateCodePoints(worker.openQuestion.question, 60)}"`
+      ? (() => {
+          const fullQ = worker.openQuestion.question.replace(/\s+/gu, ' ').trim();
+          const preview = truncateCodePoints(fullQ, 60);
+          const truncNote = preview !== fullQ ? ' (truncated; check full question)' : '';
+          return ` openQuestion=${worker.openQuestion.questionId}:"${preview}"${truncNote}`;
+        })()
       : '';
     const line = `- [#${worker.assignmentSeq}] "${titlePreview}" sessionId=${worker.sessionId} reqRev=r${worker.requirementRevision} stage=v${worker.stageVersion} work=${worker.workStatus} settlement=${worker.settlement} phase=${worker.runtimeStatus.phase} verify=${worker.verificationStatus} delivery=${worker.deliveryStatus} result=${worker.resultAvailable ? 'yes' : 'no'} profile=${worker.capabilityProfileRef}${goalPart}${pendingReqPart}${waitBundlePart}${questionPart}${followUpPart}${execPart} | req="${reqPreview}"`;
 

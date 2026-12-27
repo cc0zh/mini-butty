@@ -695,6 +695,7 @@ class SecretaryAppImpl implements SecretaryApp {
 
   readonly #stoppingWorkers = new Set<string>();
   readonly #pausingWorkers = new Set<string>();
+  readonly #answeringQuestions = new Set<string>();
   readonly #scheduledReviewKeys = new Set<string>();
   readonly #pendingReviewTargets = new Map<string, PendingReviewTarget>();
   readonly #pendingReviewDeliveriesByWorker = new Map<string, Set<string>>();
@@ -1284,7 +1285,7 @@ class SecretaryAppImpl implements SecretaryApp {
             : []),
           ...(openQuestion.reason ? [`reason: ${openQuestion.reason}`] : []),
           `trustedEffectiveRequirement: ${effectiveReq}`,
-          'Action: First check whether you can answer from trustedEffectiveRequirement, authorized routine judgment, session_read, or session_search. If YES, call session_answer(sessionId, questionId, answer, source="secretary") and reply with exactly NO_REPLY. If genuine user preference, key choice, or missing business info is needed, do NOT call session_answer; write a concise natural user-facing question naming which work it belongs to (no IDs needed). Never treat this question as an approval or permission request.',
+          'Action: First check whether trustedEffectiveRequirement, authorized routine judgment, session_read, or session_search already answers this question. If YES, call session_answer(sessionId, questionId, answer, source="secretary") and reply with exactly NO_REPLY. If the user explicitly asked to decide or be asked before proceeding on an unresolved choice, do NOT close this question by selecting a "defer / neutral comparison first" option via source="secretary"—write a concise natural user-facing question naming which work it belongs to (no IDs needed) and leave it open. Never treat this question as an approval or permission request.',
         ].join('\n');
 
         const reviewDeliveryId = `rev-${randomUUID()}`;
@@ -4155,6 +4156,12 @@ class SecretaryAppImpl implements SecretaryApp {
               effectiveRequirement,
               ...(scopedRequirement !== undefined ? { scopedRequirement } : {}),
               ...(nextHistory !== undefined ? { requirementHistory: nextHistory } : {}),
+              ...(mode === 'revise'
+                ? (() => {
+                    const eq = expireOpenQuestions(latest.questions, 'requirement_revised', now);
+                    return eq !== undefined ? { questions: eq } : {};
+                  })()
+                : {}),
               pendingDispatch: {
                 mode: nextPendingMode,
                 instruction: nextPendingInstruction,
@@ -4762,50 +4769,43 @@ class SecretaryAppImpl implements SecretaryApp {
           };
         }
 
-        // Claim the answer atomically before dispatch so concurrent/duplicate calls never double-run.
-        await this.#store.mutate((draft) => {
-          const latest = draft.workers[worker.sessionId];
-          if (!latest) {
-            throw new SecretaryError('STORE_CORRUPT', `Worker "${worker.sessionId}" missing.`);
-          }
-          const latestQ = latest.questions?.find((q) => q.questionId === params.questionId);
-          if (latestQ?.status !== 'open') {
-            throw new SecretaryError(
-              'QUESTION_ALREADY_ANSWERED',
-              `Question "${params.questionId}" is no longer open.`
-            );
-          }
-          draft.workers[worker.sessionId] = {
-            ...latest,
-            questions: appendBoundedQuestions(latest.questions, {
-              ...latestQ,
-              status: 'answered',
-              answerText: params.answer,
-              answerSource: source,
-              answeredAt: now,
-            }),
-            updatedAt: now,
-          };
-        });
-
-        const workerSession = await this.#ensureWorkerLoaded(worker);
-        if (workerSession.status === 'interrupted') {
+        // Claim in-memory BEFORE loading/delivering so concurrent duplicates reject immediately
+        // while deterministic pre-acceptance errors (e.g. PROFILE_NOT_AUTHORIZED, interrupted,
+        // deliver rejection) leave the persisted question open with zero lost answer or budget deduction.
+        const claimKey = `${worker.sessionId}:${params.questionId}`;
+        if (this.#answeringQuestions.has(claimKey)) {
           throw new SecretaryError(
-            'SESSION_INTERRUPTED',
-            `Worker "${worker.sessionId}" is interrupted and requires explicit interruption resolution before continuing.`
+            'QUESTION_ALREADY_ANSWERED',
+            `Question "${params.questionId}" is already being answered.`
           );
         }
+        this.#answeringQuestions.add(claimKey);
 
-        this.#pendingAutoContinuation.delete(worker.sessionId);
-        const deliveryId = randomUUID();
-        this.#getOrCreatePendingBuffer(worker.sessionId, deliveryId);
+        let deliveryId: string;
         let receipt: RuntimeDeliveryReceipt;
         try {
-          receipt = await workerSession.deliver(answerMessage, { deliveryId });
-        } catch (error) {
-          this.#pendingDeliveries.delete(deliveryId);
-          throw error;
+          const workerSession = await this.#ensureWorkerLoaded(worker);
+          if (workerSession.status === 'interrupted') {
+            throw new SecretaryError(
+              'SESSION_INTERRUPTED',
+              `Worker "${worker.sessionId}" is interrupted and requires explicit interruption resolution before continuing.`
+            );
+          }
+
+          this.#pendingAutoContinuation.delete(worker.sessionId);
+          deliveryId = randomUUID();
+          this.#getOrCreatePendingBuffer(worker.sessionId, deliveryId);
+          try {
+            receipt = await workerSession.deliver(answerMessage, { deliveryId });
+          } catch (error) {
+            this.#pendingDeliveries.delete(deliveryId);
+            throw error;
+          }
+        } catch (preAcceptError) {
+          this.#answeringQuestions.delete(claimKey);
+          throw preAcceptError;
         }
+
         this.#trackDeliveryReceipt(worker.sessionId, receipt);
 
         if (isBackground) {
@@ -4816,46 +4816,68 @@ class SecretaryAppImpl implements SecretaryApp {
           }
         }
 
-        const committed = await this.#store.mutate((draft) => {
-          const latestWorker = draft.workers[worker.sessionId];
-          if (!latestWorker) {
-            throw new SecretaryError('STORE_CORRUPT', `Worker "${worker.sessionId}" missing.`);
-          }
-          const stageVer = nextStageVersion(latestWorker);
-          const followUpCount = isBackground
-            ? (latestWorker.autoFollowUpCount ?? 0) + 1
-            : (latestWorker.autoFollowUpCount ?? 0);
-          const buf = this.#pendingDeliveries.get(deliveryId);
-          const builtStage = buildStageFromBuffer({
-            stageVersion: stageVer,
-            deliveryId,
-            originalUserRequest: currentStage.originalUserRequest,
-            taskBrief: answerMessage,
-            acceptedAt: receipt.acceptedAt,
-            requirementRevision: currentReqRev,
-            effectiveRequirement:
-              latestWorker.effectiveRequirement ??
-              currentStage.effectiveRequirement ??
-              currentStage.originalUserRequest,
-            triggerSource: isBackground ? 'background_review' : 'user',
-            ...(receipt.executionId !== undefined
-              ? { initialExecutionId: receipt.executionId }
-              : {}),
-            initialRunId: receipt.runId,
-            ...(buf !== undefined ? { buffer: buf } : {}),
+        let committed: { stage: PersistedWorkerStageRecord };
+        try {
+          committed = await this.#store.mutate((draft) => {
+            const latestWorker = draft.workers[worker.sessionId];
+            if (!latestWorker) {
+              throw new SecretaryError('STORE_CORRUPT', `Worker "${worker.sessionId}" missing.`);
+            }
+            const latestQ = latestWorker.questions?.find((q) => q.questionId === params.questionId);
+            const answeredQ: PersistedWorkerQuestion = {
+              ...(latestQ ?? question),
+              status: 'answered',
+              answerText: params.answer,
+              answerSource: source,
+              answeredAt: now,
+            };
+            const stageVer = nextStageVersion(latestWorker);
+            const followUpCount = isBackground
+              ? (latestWorker.autoFollowUpCount ?? 0) + 1
+              : (latestWorker.autoFollowUpCount ?? 0);
+            const buf = this.#pendingDeliveries.get(deliveryId);
+            const builtStage = buildStageFromBuffer({
+              stageVersion: stageVer,
+              deliveryId,
+              originalUserRequest: currentStage.originalUserRequest,
+              taskBrief: answerMessage,
+              acceptedAt: receipt.acceptedAt,
+              requirementRevision: currentReqRev,
+              effectiveRequirement:
+                latestWorker.effectiveRequirement ??
+                currentStage.effectiveRequirement ??
+                currentStage.originalUserRequest,
+              triggerSource: isBackground ? 'background_review' : 'user',
+              ...(receipt.executionId !== undefined
+                ? { initialExecutionId: receipt.executionId }
+                : {}),
+              initialRunId: receipt.runId,
+              ...(buf !== undefined ? { buffer: buf } : {}),
+            });
+            draft.workers[worker.sessionId] = {
+              ...latestWorker,
+              questions: appendBoundedQuestions(latestWorker.questions, answeredQ),
+              autoFollowUpCount: followUpCount,
+              currentStageVersion: stageVer,
+              updatedAt: now,
+              stages: appendBoundedStage(latestWorker.stages, {
+                ...builtStage,
+                sendMode: 'followup',
+              }),
+            };
+            return { stage: builtStage };
           });
-          draft.workers[worker.sessionId] = {
-            ...latestWorker,
-            autoFollowUpCount: followUpCount,
-            currentStageVersion: stageVer,
-            updatedAt: now,
-            stages: appendBoundedStage(latestWorker.stages, {
-              ...builtStage,
-              sendMode: 'followup',
-            }),
-          };
-          return { stage: builtStage };
-        });
+        } catch (storeError) {
+          this.#unreconciledStageErrors.set(worker.sessionId, {
+            deliveryId,
+            stageVersion: nextStageVersion(worker),
+            reason:
+              'Secretary persistence failed after Runtime accepted question answer; outcome cannot be verified without reopening.',
+          });
+          throw storeError;
+        } finally {
+          this.#answeringQuestions.delete(claimKey);
+        }
 
         return {
           questionId: question.questionId,

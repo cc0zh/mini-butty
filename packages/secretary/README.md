@@ -85,9 +85,9 @@ await app.send('用简洁版');
 - **Startup Reconciliation & Zero Auto-Replay**: On `openSecretaryApp()`, `reconcileSession` runs on the main session and all managed workers. Pending stages are reconciled against `traces.json` (by `executionId` or `deliveryId`). Crashed `in_flight` runs become `interrupted` and lost pre-trace runs become `unsettled_unknown`; settled stages whose Runtime session is `interrupted` or has a newer untracked `prompt` trace in `traces.json` are conservatively marked `interrupted` / `unsettled_unknown` and never impersonate old results or auto-replay.
 - **Uncovered Crash Window (No Cross-File Transactions)**: `secretary.json` uses serialized single-writer atomic temp+fsync+rename writes, but there is no cross-file transaction across `secretary.json`, `runtime/index.json`, `goals.json`, `traces.json`, and Pi JSONL transcripts (`exactly-once` across files is not promised). If `workerSession.deliver()` accepts a continuation into Runtime's in-memory FIFO queue (without yet writing `index.json` `in_flight` or `traces.json`) and the process crashes before `secretary.json` commits the new stage, neither file has disk evidence of that queued item on restart.
 
-## M4.2 Scope Boundary (Out of Scope)
+## M4 Scope Boundary & Host vs Model Guarantees
 
-- Multi-work semantic disambiguation / dynamic revision pause-replace (M4.3)
-- Proactive push feedback & shared `ask_user` routing (M4.4)
-- Follow-up orchestration (M4.5)
-- Long-term Memory / Skills, Steer, BTW, UI, and full-text search
+- **Delivered in M4.2 + Increments 1–3**: Non-blocking parallel delegation with dispatch-order reservation, scoped per-work requirements across pause/resume/supplement/revise, `session_search` (>20k + pre-compaction + background self-hit exclusion), byte-bounded `session_read(view="traces")` cursor pagination, symmetric `wait_for` combined single delivery with post-read revalidation & all-stopped review suppression, and business Q&A (`ask_user` / `session_answer` / `getOpenQuestions()`).
+- **Host-Enforced Guarantees**: Reserved `ask_user` ownership (custom static/dynamic `ask_user` rejected with `FORBIDDEN_CAPABILITY`, single dynamic factory invocation), `session_answer` barred from workers, immediate expiry of open questions on paused `revise` / `stop_work`, non-loss of open questions on pre-acceptance answer rejection, in-memory + atomic at-most-once answer claim, explicit non-approval framing on business answers, and `workIndex` truncation markers.
+- **Model-Judgment Responsibilities**: Deciding when an open business question is already resolved by user requirements vs must be forwarded (`work_question_forwarded`), distinguishing a neutral comparison explicitly requested by the user vs a deferred unresolved choice, and avoiding unverified sibling commentary in single-work deliveries.
+- **Out of Scope**: Long-term Memory / Skills, Steer, BTW, UI, CLI, and dedicated evaluation platforms.

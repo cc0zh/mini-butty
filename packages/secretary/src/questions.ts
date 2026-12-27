@@ -121,7 +121,7 @@ export function buildWorkerAskUserTool(callbacks: WorkerQuestionCallbacks): Host
       name: WORKER_ASK_USER_TOOL_NAME,
       label: 'Ask Business Question',
       description:
-        'Ask a concrete business clarification question routed to the Secretary (never request tool approvals or extra permissions). After calling this tool, stop guessing and finish your current turn politely awaiting the answer.',
+        'Ask a concrete business clarification question routed to the Secretary (never request tool approvals or extra permissions). When the user explicitly reserved a decision or asked to be asked before proceeding, ask the decision directly without adding a self-authorized "defer/neutral first" option. After calling this tool, stop guessing and finish your current turn politely awaiting the answer.',
       parameters: {
         type: 'object',
         properties: {
