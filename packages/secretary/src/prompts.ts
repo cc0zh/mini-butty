@@ -1,5 +1,10 @@
-import type { HostPromptConfig, HostToolInput, HostToolRegistration } from '@mini-butty/engine';
-import type { RuntimeHostSessionOptions, RuntimeToolContext } from '@mini-butty/runtime';
+import type {
+  HostPromptConfig,
+  HostToolInput,
+  HostToolRegistration,
+  RuntimeHostSessionOptions,
+  RuntimeToolContext,
+} from '@mini-butty/runtime';
 import { createSecretValuesSupplier } from '@mini-butty/shared';
 import { SecretaryError } from './errors.js';
 import type {

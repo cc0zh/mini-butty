@@ -8,7 +8,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Type } from '@mini-butty/engine/testing';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -28,20 +28,96 @@ const DUMMY_MAGPIE = {
   apiKey: 'dummy-runtime-test-key',
 };
 
-describe('[Module Boundary] Runtime package isolation from Pi internals', () => {
-  it('ensures packages/runtime/src has zero direct imports from @earendil-works/pi-*', () => {
-    const srcDir = dirname(fileURLToPath(import.meta.url));
-    const files = readdirSync(srcDir, { withFileTypes: true })
-      .filter(
-        (entry) => entry.isFile() && entry.name.endsWith('.ts') && !entry.name.endsWith('.test.ts')
-      )
-      .map((entry) => entry.name);
+function collectProductionTsFiles(rootDir: string, currentDir = rootDir): string[] {
+  const results: string[] = [];
+  for (const entry of readdirSync(currentDir, { withFileTypes: true })) {
+    const fullPath = join(currentDir, entry.name);
+    if (entry.isDirectory()) {
+      if (entry.name === 'scripts' || entry.name === 'testing') {
+        continue;
+      }
+      results.push(...collectProductionTsFiles(rootDir, fullPath));
+    } else if (entry.isFile() && entry.name.endsWith('.ts') && !entry.name.endsWith('.test.ts')) {
+      results.push(relative(rootDir, fullPath).replaceAll('\\', '/'));
+    }
+  }
+  return results.sort();
+}
 
-    for (const fileName of files) {
-      const content = readFileSync(join(srcDir, fileName), 'utf8');
-      expect(content, `${fileName} must not import @earendil-works/pi-* directly`).not.toMatch(
+function extractRelativeImportTargets(srcDir: string, relFile: string, content: string): string[] {
+  const targets: string[] = [];
+  const fileDir = dirname(join(srcDir, relFile));
+  const importRegex = /(?:import|export)\s+(?:type\s+)?[\s\S]*?\s+from\s+['"](\.[^'"]+)['"]/g;
+  for (const match of content.matchAll(importRegex)) {
+    const spec = match[1];
+    if (!spec) {
+      continue;
+    }
+    const resolved = resolve(fileDir, spec.replace(/\.js$/, '.ts'));
+    targets.push(relative(srcDir, resolved).replaceAll('\\', '/'));
+  }
+  return targets;
+}
+
+describe('[Module Boundary] Runtime package isolation from Pi internals and circular dependencies', () => {
+  it('recursively ensures packages/runtime/src has zero direct imports from @earendil-works/pi-* or package internals', () => {
+    const srcDir = dirname(fileURLToPath(import.meta.url));
+    const files = collectProductionTsFiles(srcDir);
+
+    expect(files).toContain('runtime.ts');
+    expect(files).toContain('goals.ts');
+    expect(files).toContain('trace.ts');
+
+    for (const relPath of files) {
+      const content = readFileSync(join(srcDir, relPath), 'utf8');
+      expect(content, `${relPath} must not import @earendil-works/pi-* directly`).not.toMatch(
         /@earendil-works\/pi-/
       );
+      expect(content, `${relPath} must not import engine/shared internal paths`).not.toMatch(
+        /packages\/(?:engine|shared)\/src|(?:\.\.\/){2,}(?:engine|shared)/
+      );
+    }
+  });
+
+  it('ensures packages/runtime/src production modules contain zero circular dependencies', () => {
+    const srcDir = dirname(fileURLToPath(import.meta.url));
+    const files = collectProductionTsFiles(srcDir);
+    const fileSet = new Set(files);
+    const graph = new Map<string, string[]>();
+
+    for (const relPath of files) {
+      const content = readFileSync(join(srcDir, relPath), 'utf8');
+      const deps = extractRelativeImportTargets(srcDir, relPath, content).filter((dep) =>
+        fileSet.has(dep)
+      );
+      graph.set(relPath, deps);
+    }
+
+    const visiting = new Set<string>();
+    const visited = new Set<string>();
+    const stack: string[] = [];
+
+    const visit = (node: string): void => {
+      if (visited.has(node)) {
+        return;
+      }
+      if (visiting.has(node)) {
+        const cycleStart = stack.indexOf(node);
+        const cycle = [...stack.slice(cycleStart), node].join(' -> ');
+        throw new Error(`Circular dependency detected: ${cycle}`);
+      }
+      visiting.add(node);
+      stack.push(node);
+      for (const dep of graph.get(node) ?? []) {
+        visit(dep);
+      }
+      stack.pop();
+      visiting.delete(node);
+      visited.add(node);
+    };
+
+    for (const relPath of files) {
+      visit(relPath);
     }
   });
 });

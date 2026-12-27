@@ -79,6 +79,10 @@ describe('[Module Boundary] Secretary isolation from Pi internals, Runtime inter
       );
       expect(
         content,
+        `${relPath} must not bypass @mini-butty/runtime by importing @mini-butty/engine directly`
+      ).not.toMatch(/from\s+['"]@mini-butty\/engine(?:\/[^'"]*)?['"]/);
+      expect(
+        content,
         `${relPath} must not import runtime/engine/shared internal paths`
       ).not.toMatch(
         /packages\/(?:runtime|engine|shared)\/src|(?:\.\.\/){2,}(?:runtime|engine|shared)/

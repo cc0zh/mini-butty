@@ -16,19 +16,42 @@ import type {
   HostDisposeResult,
   HostPromptConfig,
   HostRedactionOptions,
+  HostToolDefinition,
   HostToolInput,
   HostToolOutputOptions,
   HostToolPolicy,
+  HostToolRegistration,
   MagpieConfig,
   PersistedTurnBaseline,
   RunInputCacheStats,
+  ToolExecutionPolicyContext,
   ToolExecutionStage,
+  ToolPolicyDecision,
   TransientContextInput,
+  TransientContextItem,
   UnpairedToolCallInfo,
 } from '@mini-butty/engine';
 import type { RuntimeErrorCode } from './errors.js';
 
-export type { AgentMessage };
+export type {
+  AgentMessage,
+  EngineCompactionConfig,
+  EngineCompactOptions,
+  EngineCompactResult,
+  EngineEvent,
+  EngineRunOutcome,
+  HostPromptConfig,
+  HostRedactionOptions,
+  HostToolDefinition,
+  HostToolInput,
+  HostToolOutputOptions,
+  HostToolPolicy,
+  HostToolRegistration,
+  MagpieConfig,
+  ToolExecutionPolicyContext,
+  ToolPolicyDecision,
+  TransientContextItem,
+};
 
 export type RuntimeRunStage =
   | 'pre_host'
@@ -1232,6 +1255,45 @@ export interface ListExecutionTracesResult {
   readonly hasMore: boolean;
 }
 
+export interface ResolveExecutionChainOptions extends RuntimeSessionLookup {
+  /** Primary anchor deliveryId for the execution chain. */
+  readonly deliveryId?: string;
+  /** Optional fallback anchor originExecutionId if deliveryId is absent from traces. */
+  readonly originExecutionId?: string;
+  /** Optional fallback anchor executionId if deliveryId and originExecutionId are absent. */
+  readonly executionId?: string;
+  /** Optional expected Goal ID required to validate internal_continuation hops. */
+  readonly expectedGoalId?: string;
+  /** Optional ISO timestamp lower bound used when anchor is absent and executionId is unset. */
+  readonly acceptedAt?: string;
+  /** Optional known deliveryIds to exclude when checking for untracked prompt executions. */
+  readonly knownDeliveryIds?: readonly string[];
+  /** Optional known executionIds to exclude when checking for untracked prompt executions. */
+  readonly knownExecutionIds?: readonly string[];
+}
+
+export type ResolveExecutionChainResult =
+  | {
+      readonly status: 'resolved';
+      readonly anchor: RuntimeExecutionTrace;
+      readonly finalTrace: RuntimeExecutionTrace;
+      readonly chain: readonly RuntimeExecutionTrace[];
+    }
+  | {
+      readonly status: 'untracked_execution';
+      readonly anchor: RuntimeExecutionTrace;
+      readonly chain: readonly RuntimeExecutionTrace[];
+      readonly untrackedTrace: RuntimeExecutionTrace;
+    }
+  | {
+      readonly status: 'not_found';
+      readonly hasUntrackedPromptInWindow: boolean;
+    }
+  | {
+      readonly status: 'unavailable';
+      readonly reason: 'trace_store_corrupt';
+    };
+
 export interface ReadExecutionMessagesOptions extends RuntimeSessionLookup {
   /** Required stable execution identity from send/enqueue receipt or runtime event. */
   readonly executionId: string;
@@ -1312,6 +1374,9 @@ export interface SessionRuntime {
   readSessionMessage(options: ReadSessionMessageOptions): Promise<RuntimeSessionMessageChunk>;
   getExecutionTrace(options: GetExecutionTraceOptions): Promise<GetExecutionTraceResult>;
   listExecutionTraces(options: ListExecutionTracesOptions): Promise<ListExecutionTracesResult>;
+  resolveExecutionChain(
+    options: ResolveExecutionChainOptions
+  ): Promise<ResolveExecutionChainResult>;
   readExecutionMessages(
     options: ReadExecutionMessagesOptions
   ): Promise<ReadExecutionMessagesResult>;

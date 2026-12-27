@@ -1,9 +1,10 @@
 import type {
   HostToolDefinition,
   HostToolRegistration,
+  RuntimeActiveRunSnapshot,
+  RuntimeToolContext,
   TransientContextItem,
-} from '@mini-butty/engine';
-import type { RuntimeActiveRunSnapshot, RuntimeToolContext } from '@mini-butty/runtime';
+} from '@mini-butty/runtime';
 import { scrubSecretsFromText, truncateCodePoints } from '@mini-butty/shared';
 import { SecretaryError } from './errors.js';
 import { getWorkerLifecycleStatus, getWorkerRequirementVersion } from './requirements.js';

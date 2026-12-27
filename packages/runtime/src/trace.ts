@@ -14,6 +14,8 @@ import type {
   GetExecutionTraceResult,
   ListExecutionTracesOptions,
   ListExecutionTracesResult,
+  ResolveExecutionChainOptions,
+  ResolveExecutionChainResult,
   RuntimeEntryAssociationStatus,
   RuntimeExecutionToolTrace,
   RuntimeExecutionTrace,
@@ -561,6 +563,133 @@ export class SerializedTraceStore {
       status: 'ok' as const,
       traces: Object.freeze(sliced),
       hasMore: newestFirst.length > limit,
+    });
+  }
+
+  resolveExecutionChain(options: ResolveExecutionChainOptions): ResolveExecutionChainResult {
+    if (!options || typeof options !== 'object') {
+      throw new RuntimeError('INVALID_CONFIG', 'resolveExecutionChain options object is required.');
+    }
+    const projectId = validateIdentifier('projectId', options.projectId);
+    const sessionId = validateIdentifier('sessionId', options.sessionId);
+    const workspace =
+      options.workspace !== undefined ? validateWorkspace(options.workspace) : undefined;
+    const deliveryId =
+      options.deliveryId !== undefined
+        ? validateNonEmptyQueryParam('deliveryId', options.deliveryId)
+        : undefined;
+    const originExecutionId =
+      options.originExecutionId !== undefined
+        ? validateNonEmptyQueryParam('originExecutionId', options.originExecutionId)
+        : undefined;
+    const executionId =
+      options.executionId !== undefined
+        ? validateNonEmptyQueryParam('executionId', options.executionId)
+        : undefined;
+    const expectedGoalId =
+      options.expectedGoalId !== undefined
+        ? validateNonEmptyQueryParam('expectedGoalId', options.expectedGoalId)
+        : undefined;
+
+    const record = this.#getIndexSnapshot().sessions[sessionId];
+    if (!record) {
+      throw new RuntimeError('SESSION_NOT_FOUND', `Session "${sessionId}" was not found.`);
+    }
+    verifySessionOwnership(record, projectId, workspace);
+
+    if (this.#corrupt) {
+      return Object.freeze({
+        status: 'unavailable' as const,
+        reason: 'trace_store_corrupt' as const,
+      });
+    }
+
+    const chronological = this.#cached.sessions[sessionId] ?? [];
+    let anchorIdx =
+      deliveryId !== undefined ? chronological.findIndex((t) => t.deliveryId === deliveryId) : -1;
+    if (anchorIdx < 0 && originExecutionId !== undefined) {
+      anchorIdx = chronological.findIndex((t) => t.executionId === originExecutionId);
+    }
+    if (anchorIdx < 0 && executionId !== undefined) {
+      anchorIdx = chronological.findIndex((t) => t.executionId === executionId);
+    }
+
+    if (anchorIdx >= 0) {
+      const anchor = chronological[anchorIdx];
+      if (!anchor) {
+        return Object.freeze({
+          status: 'not_found' as const,
+          hasUntrackedPromptInWindow: false,
+        });
+      }
+      const promptTail = chronological.slice(anchorIdx + 1).filter((t) => t.kind === 'prompt');
+      let prevTrace: RuntimeExecutionTrace = anchor;
+      const chainTraces: RuntimeExecutionTrace[] = [anchor];
+
+      for (const nextTrace of promptTail) {
+        const expectedGoalRevision =
+          prevTrace.autoContinuation?.goalRevision ?? prevTrace.goalRevision;
+        const validContinuation =
+          expectedGoalId !== undefined &&
+          nextTrace.origin === 'internal_continuation' &&
+          nextTrace.goalId === expectedGoalId &&
+          prevTrace.autoContinuation?.status === 'scheduled' &&
+          prevTrace.autoContinuation.goalId === expectedGoalId &&
+          (expectedGoalRevision === undefined || nextTrace.goalRevision === expectedGoalRevision);
+
+        if (!validContinuation) {
+          const frozenChain = Object.freeze(chainTraces.map(cloneFrozenTrace));
+          return Object.freeze({
+            status: 'untracked_execution' as const,
+            anchor: frozenChain[0] ?? cloneFrozenTrace(anchor),
+            chain: frozenChain,
+            untrackedTrace: cloneFrozenTrace(nextTrace),
+          });
+        }
+        chainTraces.push(nextTrace);
+        prevTrace = nextTrace;
+      }
+
+      const frozenChain = Object.freeze(chainTraces.map(cloneFrozenTrace));
+      const frozenAnchor = frozenChain[0] ?? cloneFrozenTrace(anchor);
+      const frozenFinal = frozenChain[frozenChain.length - 1] ?? frozenAnchor;
+      return Object.freeze({
+        status: 'resolved' as const,
+        anchor: frozenAnchor,
+        finalTrace: frozenFinal,
+        chain: frozenChain,
+      });
+    }
+
+    const knownDeliverySet = new Set<string>(options.knownDeliveryIds ?? []);
+    if (deliveryId !== undefined) {
+      knownDeliverySet.add(deliveryId);
+    }
+    const knownExecutionSet = new Set<string>(options.knownExecutionIds ?? []);
+    if (originExecutionId !== undefined) {
+      knownExecutionSet.add(originExecutionId);
+    }
+    if (executionId !== undefined) {
+      knownExecutionSet.add(executionId);
+    }
+
+    const promptTraces = chronological.filter((t) => t.kind === 'prompt');
+    const hasUntrackedPromptInWindow = promptTraces.some((t) => {
+      if (
+        (t.deliveryId !== undefined && knownDeliverySet.has(t.deliveryId)) ||
+        knownExecutionSet.has(t.executionId)
+      ) {
+        return false;
+      }
+      if (executionId !== undefined) {
+        return true;
+      }
+      return options.acceptedAt !== undefined ? t.startedAt >= options.acceptedAt : true;
+    });
+
+    return Object.freeze({
+      status: 'not_found' as const,
+      hasUntrackedPromptInWindow,
     });
   }
 

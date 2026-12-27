@@ -14,8 +14,10 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@mini-butty/engine": "workspace:*",
     "@mini-butty/runtime": "workspace:*",
     "@mini-butty/shared": "workspace:*"
+  },
+  "devDependencies": {
+    "@mini-butty/engine": "workspace:*"
   }
 }

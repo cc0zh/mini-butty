@@ -2,15 +2,13 @@ import { createHash, randomUUID } from 'node:crypto';
 import type {
   HostToolDefinition,
   HostToolRegistration,
-  TransientContextItem,
-} from '@mini-butty/engine';
-import type {
   RuntimeActiveRunSnapshot,
   RuntimeDeliveryReceipt,
   RuntimeEvent,
   RuntimeSession,
   RuntimeToolContext,
   SessionRuntime,
+  TransientContextItem,
 } from '@mini-butty/runtime';
 import {
   collectSecretValues,
@@ -64,6 +62,7 @@ import type {
   SecretaryWorkResultView,
   WorkerProfileRegistry,
 } from './types.js';
+import { syncWorkerGoalForRework } from './workerGoals.js';
 
 export const FOLLOW_UPS_CONTEXT_LABEL = 'secretary-follow-ups';
 export const DEFAULT_MAX_REWORK_ROUNDS = 2;
@@ -3735,28 +3734,15 @@ export class FollowUpManager {
       }
 
       const effectiveReq = getWorkerEffectiveRequirement(producer);
-      let nextGoalId = producer.goalId;
-      if (producer.goalMode === 'goal' && producer.goalId) {
-        const goal = await this.#host.runtime.getGoal({
+      const { goalId: nextGoalId } = await syncWorkerGoalForRework(
+        {
+          runtime: this.#host.runtime,
           projectId: this.#host.projectId,
-          sessionId: producer.sessionId,
           workspace: this.#host.workspace,
-          goalId: producer.goalId,
-          includeTerminal: true,
-        });
-        if (goal?.status === 'cancelled') {
-          return;
-        }
-        if (goal?.status === 'completed') {
-          const freshGoal = await this.#host.runtime.createGoal({
-            projectId: this.#host.projectId,
-            sessionId: producer.sessionId,
-            workspace: this.#host.workspace,
-            text: effectiveReq,
-          });
-          nextGoalId = freshGoal.goalId;
-        }
-      }
+        },
+        producer,
+        effectiveReq
+      );
 
       const reworkBrief = buildReworkDispatchBrief({
         followUp: fu,

@@ -1,5 +1,8 @@
-import type { HostToolDefinition, HostToolRegistration } from '@mini-butty/engine';
-import type { RuntimeStopExecutionResult } from '@mini-butty/runtime';
+import type {
+  HostToolDefinition,
+  HostToolRegistration,
+  RuntimeStopExecutionResult,
+} from '@mini-butty/runtime';
 import { isPlainObject } from '@mini-butty/shared';
 import { SecretaryError } from './errors.js';
 import type {

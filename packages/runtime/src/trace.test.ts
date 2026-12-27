@@ -1417,4 +1417,100 @@ describe('[Contract / Host & Runtime] M3.4 Lightweight Trace & Entry Association
     expect(windowCandidates.status).toBe('ok');
     expect(windowCandidates.traces.map((t) => t.executionId)).toEqual([execId68]);
   });
+
+  it('resolves valid single-session internal_continuation chains and flags untracked/cross-goal prompts via resolveExecutionChain', async () => {
+    const env = createIsolatedEnv('mb-trace-chain-');
+    cleanups.push(() => env.cleanup());
+
+    const autoDone = createDeferred<void>();
+    const server = await startMockMagpieServer(async (ctx) => {
+      const userText = getLastWireUserText(ctx, 'openai-completions');
+      const toolOutputs = getWireToolOutputsSinceLastUser(ctx, 'openai-completions');
+      if (userText === 'begin-chain') {
+        await sendWireText(ctx, 'openai-completions', ['Step 1 progress.']);
+        return;
+      }
+      if (userText.includes('user_authorized=false') && toolOutputs.length === 0) {
+        await sendWireToolCall(ctx, 'openai-completions', {
+          id: 'gc_chain_1',
+          name: 'goal_complete',
+          args: { summary: 'CHAIN_GOAL_DONE' },
+        });
+        return;
+      }
+      await sendWireText(ctx, 'openai-completions', ['Finalized chain.']);
+    });
+    servers.push(server);
+
+    const rt = await createSessionRuntime({ dataDir: env.dataDir });
+    runtimes.push(rt);
+    rt.subscribe({}, (ev) => {
+      if (ev.type === 'run_settled' && ev.origin === 'internal_continuation') {
+        autoDone.resolve();
+      }
+    });
+
+    const project = { projectId: 'proj-chain', workspace: join(env.root, 'ws') };
+    const session = await rt.createSession({
+      sessionId: 'sess-chain',
+      project,
+      magpie: {
+        baseUrl: server.baseUrl,
+        api: 'openai-completions',
+        modelId: 'mock-model',
+        apiKey: 'mock-chain-key',
+      },
+      goalDeclarationTools: true,
+      goalAutoContinuation: { enabled: true, maxConsecutiveRuns: 2 },
+    });
+
+    const goal = await rt.createGoal({
+      projectId: project.projectId,
+      sessionId: 'sess-chain',
+      text: 'Finish chained work',
+    });
+
+    const sendRes = await session.send('begin-chain', { deliveryId: 'del-anchor-1' });
+    expect(sendRes.executed && sendRes.outcome).toBe('completed');
+    await withTimeout(autoDone.promise, 5000, 'auto continuation done');
+
+    // 1. Valid multi-hop internal_continuation chain resolves cleanly
+    const resolved = await rt.resolveExecutionChain({
+      projectId: project.projectId,
+      sessionId: 'sess-chain',
+      workspace: project.workspace,
+      deliveryId: 'del-anchor-1',
+      expectedGoalId: goal.goalId,
+    });
+    expect(resolved.status).toBe('resolved');
+    if (resolved.status === 'resolved') {
+      expect(resolved.chain).toHaveLength(2);
+      expect(resolved.anchor.deliveryId).toBe('del-anchor-1');
+      expect(resolved.finalTrace.origin).toBe('internal_continuation');
+      expect(resolved.finalTrace.goalSettlement?.status).toBe('committed');
+    }
+
+    // 2. Wrong expectedGoalId flags the continuation hop as untracked_execution
+    const wrongGoal = await rt.resolveExecutionChain({
+      projectId: project.projectId,
+      sessionId: 'sess-chain',
+      workspace: project.workspace,
+      deliveryId: 'del-anchor-1',
+      expectedGoalId: 'other-goal-id',
+    });
+    expect(wrongGoal.status).toBe('untracked_execution');
+
+    // 3. Missing anchor reports not_found and detects untracked prompts in window
+    const missingUntracked = await rt.resolveExecutionChain({
+      projectId: project.projectId,
+      sessionId: 'sess-chain',
+      workspace: project.workspace,
+      deliveryId: 'del-evicted',
+      acceptedAt: '2000-01-01T00:00:00.000Z',
+    });
+    expect(missingUntracked).toEqual({
+      status: 'not_found',
+      hasUntrackedPromptInWindow: true,
+    });
+  });
 });

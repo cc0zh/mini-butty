@@ -10,7 +10,6 @@ import {
   validatePersistedGoalResultRecord,
 } from './goalResults.js';
 import { freezeGoalSettlement, isValidGoalDeclarationFinalText } from './goalTools.js';
-import type { SessionRegistry } from './registry.js';
 import {
   isPlainObject,
   validateIdentifier,
@@ -1009,14 +1008,24 @@ export interface GoalController {
 export function createGoalController(params: {
   readonly goalStore: SerializedGoalStore;
   readonly getIndexSnapshot: () => RuntimeIndexFile;
-  readonly registry: SessionRegistry;
+  readonly verifySessionSlotOwnership: (
+    sessionId: string,
+    projectId: string,
+    workspace?: string
+  ) => { readonly isOpening: boolean };
   readonly assertOpen: () => void;
   readonly onSessionGoalCommitted?: (
     sessionId: string,
     activeGoal: SessionGoal | undefined
   ) => void;
 }): GoalController {
-  const { goalStore, getIndexSnapshot, registry, assertOpen, onSessionGoalCommitted } = params;
+  const {
+    goalStore,
+    getIndexSnapshot,
+    verifySessionSlotOwnership,
+    assertOpen,
+    onSessionGoalCommitted,
+  } = params;
 
   function parseLookup(
     raw: unknown,
@@ -1048,15 +1057,7 @@ export function createGoalController(params: {
       readonly workspace?: string;
     }
   ): PersistedSessionRecord {
-    const slot = registry.getSlot(identity.sessionId);
-    if (slot) {
-      registry.verifySlotOwnership(
-        slot,
-        identity.sessionId,
-        identity.projectId,
-        identity.workspace
-      );
-    }
+    verifySessionSlotOwnership(identity.sessionId, identity.projectId, identity.workspace);
     const record = index.sessions[identity.sessionId];
     if (!record) {
       throw new RuntimeError('SESSION_NOT_FOUND', `Session "${identity.sessionId}" was not found.`);
@@ -1191,19 +1192,15 @@ export function createGoalController(params: {
         includeTerminal = options.includeTerminal;
       }
 
-      const slot = registry.getSlot(identity.sessionId);
-      if (slot) {
-        registry.verifySlotOwnership(
-          slot,
-          identity.sessionId,
-          identity.projectId,
-          identity.workspace
-        );
-      }
+      const { isOpening } = verifySessionSlotOwnership(
+        identity.sessionId,
+        identity.projectId,
+        identity.workspace
+      );
 
       const record = getIndexSnapshot().sessions[identity.sessionId];
       if (!record) {
-        if (slot?.kind === 'opening') {
+        if (isOpening) {
           return undefined;
         }
         throw new RuntimeError(
@@ -1252,19 +1249,15 @@ export function createGoalController(params: {
         );
       }
 
-      const slot = registry.getSlot(identity.sessionId);
-      if (slot) {
-        registry.verifySlotOwnership(
-          slot,
-          identity.sessionId,
-          identity.projectId,
-          identity.workspace
-        );
-      }
+      const { isOpening } = verifySessionSlotOwnership(
+        identity.sessionId,
+        identity.projectId,
+        identity.workspace
+      );
 
       const record = getIndexSnapshot().sessions[identity.sessionId];
       if (!record) {
-        if (slot?.kind === 'opening') {
+        if (isOpening) {
           return undefined;
         }
         throw new RuntimeError(
@@ -1336,13 +1329,10 @@ export function createGoalController(params: {
             'projectId is required when filtering listGoals by sessionId.'
           );
         }
-        const slot = registry.getSlot(sessionId);
-        if (slot) {
-          registry.verifySlotOwnership(slot, sessionId, projectId, workspace);
-        }
+        const { isOpening } = verifySessionSlotOwnership(sessionId, projectId, workspace);
         const record = getIndexSnapshot().sessions[sessionId];
         if (!record) {
-          if (slot?.kind === 'opening') {
+          if (isOpening) {
             return Object.freeze([]);
           }
           throw new RuntimeError('SESSION_NOT_FOUND', `Session "${sessionId}" was not found.`);

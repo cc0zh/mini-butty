@@ -1,9 +1,7 @@
 import type {
   GoalResult,
   RuntimeEntryAssociationStatus,
-  RuntimeExecutionTrace,
   RuntimeSessionMessageItem,
-  SessionGoal,
   SessionRuntime,
 } from '@mini-butty/runtime';
 import { SecretaryError } from './errors.js';
@@ -23,9 +21,9 @@ import type {
   SecretaryStageSettlementStatus,
   SecretaryToolFailureSummary,
   SecretaryVerificationStatus,
-  SecretaryWorkLifecycleStatus,
   SecretaryWorkResultView,
 } from './types.js';
+import { reconcileWorkerGoalProjectionOnOpen } from './workerGoals.js';
 
 export const MAX_TOOL_FAILURES_PER_STAGE = 32;
 
@@ -707,17 +705,8 @@ export async function reconcilePendingStagesOnOpen(params: {
     readonly patch: Partial<PersistedWorkerStageRecord>;
   }> = [];
 
-  const workerLifecycleUpdates: Array<{
-    readonly sessionId: string;
-    readonly lifecycleStatus?: SecretaryWorkLifecycleStatus;
-    readonly pausedAt?: string;
-    readonly pauseReason?: string;
-    readonly cancelledAt?: string;
-    readonly cancelReason?: string;
-    readonly deferredExecution?: boolean;
-  }> = [];
-
   let clearFocusedSessionId = false;
+  const goalProjectionCtx = { runtime, projectId, workspace };
 
   for (const worker of Object.values(snapshot.workers)) {
     const summary = await runtime.reconcileSession({
@@ -726,48 +715,11 @@ export async function reconcilePendingStagesOnOpen(params: {
       workspace,
     });
     const currentStage = getCurrentStage(worker);
-    let lifecycleStatus = getWorkerLifecycleStatus(worker);
+    const lifecycleStatus = getWorkerLifecycleStatus(worker);
 
-    // Cross-check authoritative Runtime Goal state against Secretary lifecycle state.
-    let goalMismatchDetected = false;
-    if (worker.goalMode === 'goal' && worker.goalId) {
-      const goal: SessionGoal | undefined = await runtime.getGoal({
-        projectId,
-        sessionId: worker.sessionId,
-        workspace,
-        goalId: worker.goalId,
-        includeTerminal: true,
-      });
-
-      if (!goal) {
-        goalMismatchDetected = true;
-      } else if (goal.status === 'cancelled' && lifecycleStatus !== 'cancelled') {
-        lifecycleStatus = 'cancelled';
-        workerLifecycleUpdates.push({
-          sessionId: worker.sessionId,
-          lifecycleStatus: 'cancelled',
-          cancelledAt: goal.cancelledAt ?? new Date().toISOString(),
-          cancelReason: 'reconciled_goal_cancelled',
-          deferredExecution: false,
-        });
-        if (snapshot.focusedSessionId === worker.sessionId) {
-          clearFocusedSessionId = true;
-        }
-      } else if (goal.status === 'paused' && lifecycleStatus === 'active') {
-        lifecycleStatus = 'paused';
-        workerLifecycleUpdates.push({
-          sessionId: worker.sessionId,
-          lifecycleStatus: 'paused',
-          pausedAt: goal.pausedAt ?? new Date().toISOString(),
-          pauseReason: 'reconciled_goal_paused',
-        });
-      } else if (
-        (lifecycleStatus === 'paused' || lifecycleStatus === 'cancelled') &&
-        goal.status === 'active'
-      ) {
-        goalMismatchDetected = true;
-      }
-    }
+    // Unidirectionally converge Runtime Goal projection (`goals.json`) to match
+    // authoritative Secretary lifecycle (`secretary.json`); never overwrite Secretary from goals.json.
+    const goalSync = await reconcileWorkerGoalProjectionOnOpen(goalProjectionCtx, worker);
 
     if (lifecycleStatus === 'cancelled' && snapshot.focusedSessionId === worker.sessionId) {
       clearFocusedSessionId = true;
@@ -777,27 +729,60 @@ export async function reconcilePendingStagesOnOpen(params: {
       continue;
     }
 
-    if (goalMismatchDetected && currentStage.settlement !== 'unsettled_unknown') {
+    if (
+      (goalSync.missingGoal || goalSync.converged) &&
+      currentStage.settlement !== 'unsettled_unknown'
+    ) {
       stageUpdates.push({
         sessionId: worker.sessionId,
         stageVersion: currentStage.stageVersion,
         patch: {
           settlement: 'unsettled_unknown',
-          reasonCode: 'reconciled_goal_lifecycle_mismatch',
+          reasonCode: goalSync.missingGoal
+            ? 'reconciled_goal_missing'
+            : 'reconciled_goal_projection_mismatch',
           assistantEntryIds: [],
         },
       });
       continue;
     }
 
-    const list = await runtime.listExecutionTraces({
+    const expectedGoalId =
+      currentStage.goalId ?? (worker.goalMode === 'goal' ? worker.goalId : undefined);
+    const knownDeliveryIds: string[] = [];
+    const knownExecutionIds: string[] = [];
+    if (currentStage.latestDeliveryId !== undefined) {
+      knownDeliveryIds.push(currentStage.latestDeliveryId);
+    }
+    for (const s of worker.stages) {
+      knownDeliveryIds.push(s.deliveryId);
+      if (s.latestDeliveryId !== undefined) {
+        knownDeliveryIds.push(s.latestDeliveryId);
+      }
+      if (s.originExecutionId !== undefined) {
+        knownExecutionIds.push(s.originExecutionId);
+      }
+      if (s.executionId !== undefined) {
+        knownExecutionIds.push(s.executionId);
+      }
+    }
+
+    const chainResult = await runtime.resolveExecutionChain({
       projectId,
       sessionId: worker.sessionId,
       workspace,
-      limit: 64,
+      deliveryId: currentStage.deliveryId,
+      ...(currentStage.originExecutionId !== undefined
+        ? { originExecutionId: currentStage.originExecutionId }
+        : {}),
+      ...(currentStage.executionId !== undefined ? { executionId: currentStage.executionId } : {}),
+      ...(expectedGoalId !== undefined ? { expectedGoalId } : {}),
+      acceptedAt: currentStage.acceptedAt,
+      knownDeliveryIds,
+      knownExecutionIds,
     });
 
-    if (list.status === 'unavailable') {
+    if (chainResult.status === 'unavailable') {
       if (summary.status === 'interrupted' && currentStage.settlement !== 'interrupted') {
         stageUpdates.push({
           sessionId: worker.sessionId,
@@ -812,64 +797,24 @@ export async function reconcilePendingStagesOnOpen(params: {
       continue;
     }
 
-    const chronological = [...list.traces].reverse();
-    let anchorIdx = chronological.findIndex((t) => t.deliveryId === currentStage.deliveryId);
-    if (anchorIdx < 0 && currentStage.originExecutionId) {
-      anchorIdx = chronological.findIndex((t) => t.executionId === currentStage.originExecutionId);
+    if (chainResult.status === 'untracked_execution') {
+      stageUpdates.push({
+        sessionId: worker.sessionId,
+        stageVersion: currentStage.stageVersion,
+        patch: {
+          settlement: summary.status === 'interrupted' ? 'interrupted' : 'unsettled_unknown',
+          reasonCode:
+            summary.status === 'interrupted'
+              ? 'reconciled_runtime_interrupted'
+              : 'reconciled_untracked_runtime_execution',
+          assistantEntryIds: [],
+        },
+      });
+      continue;
     }
-    if (anchorIdx < 0 && currentStage.executionId) {
-      anchorIdx = chronological.findIndex((t) => t.executionId === currentStage.executionId);
-    }
 
-    if (anchorIdx >= 0) {
-      const anchor = chronological[anchorIdx];
-      if (!anchor) {
-        continue;
-      }
-      const promptTail = chronological.slice(anchorIdx + 1).filter((t) => t.kind === 'prompt');
-      const expectedGoalId =
-        currentStage.goalId ?? (worker.goalMode === 'goal' ? worker.goalId : undefined);
-
-      let prevTrace: RuntimeExecutionTrace = anchor;
-      let chainValid = true;
-      const chainTraces: RuntimeExecutionTrace[] = [anchor];
-
-      for (const nextTrace of promptTail) {
-        const expectedGoalRevision =
-          prevTrace.autoContinuation?.goalRevision ?? prevTrace.goalRevision;
-        const validContinuation =
-          expectedGoalId !== undefined &&
-          nextTrace.origin === 'internal_continuation' &&
-          nextTrace.goalId === expectedGoalId &&
-          prevTrace.autoContinuation?.status === 'scheduled' &&
-          prevTrace.autoContinuation.goalId === expectedGoalId &&
-          (expectedGoalRevision === undefined || nextTrace.goalRevision === expectedGoalRevision);
-
-        if (!validContinuation) {
-          chainValid = false;
-          break;
-        }
-        chainTraces.push(nextTrace);
-        prevTrace = nextTrace;
-      }
-
-      if (!chainValid) {
-        stageUpdates.push({
-          sessionId: worker.sessionId,
-          stageVersion: currentStage.stageVersion,
-          patch: {
-            settlement: summary.status === 'interrupted' ? 'interrupted' : 'unsettled_unknown',
-            reasonCode:
-              summary.status === 'interrupted'
-                ? 'reconciled_runtime_interrupted'
-                : 'reconciled_untracked_runtime_execution',
-            assistantEntryIds: [],
-          },
-        });
-        continue;
-      }
-
-      const finalTrace = chainTraces[chainTraces.length - 1] ?? anchor;
+    if (chainResult.status === 'resolved') {
+      const { anchor, finalTrace, chain: chainTraces } = chainResult;
       const aggFailures = mergeToolFailures(
         currentStage.toolFailures,
         chainTraces.flatMap((trace) =>
@@ -955,7 +900,7 @@ export async function reconcilePendingStagesOnOpen(params: {
       continue;
     }
 
-    // anchorIdx < 0: currentStage's trace is absent from the 64-entry trace ring buffer.
+    // chainResult.status === 'not_found': currentStage's trace is absent from the 64-entry ring buffer.
     if (currentStage.settlement === 'pending') {
       const preExecCancelled =
         summary.status !== 'interrupted' &&
@@ -999,22 +944,7 @@ export async function reconcilePendingStagesOnOpen(params: {
       continue;
     }
 
-    const promptTraces = chronological.filter((t) => t.kind === 'prompt');
-    const hasUntrackedPromptInWindow = promptTraces.some((t) => {
-      if (
-        t.deliveryId === currentStage.deliveryId ||
-        t.deliveryId === currentStage.latestDeliveryId ||
-        worker.stages.some((s) => s.deliveryId === t.deliveryId || s.executionId === t.executionId)
-      ) {
-        return false;
-      }
-      if (currentStage.executionId !== undefined) {
-        return true;
-      }
-      return t.startedAt >= currentStage.acceptedAt;
-    });
-
-    if (hasUntrackedPromptInWindow && currentStage.settlement !== 'unsettled_unknown') {
+    if (chainResult.hasUntrackedPromptInWindow && currentStage.settlement !== 'unsettled_unknown') {
       stageUpdates.push({
         sessionId: worker.sessionId,
         stageVersion: currentStage.stageVersion,
@@ -1027,28 +957,10 @@ export async function reconcilePendingStagesOnOpen(params: {
     }
   }
 
-  if (stageUpdates.length > 0 || workerLifecycleUpdates.length > 0 || clearFocusedSessionId) {
+  if (stageUpdates.length > 0 || clearFocusedSessionId) {
     await store.mutate((draft) => {
       if (clearFocusedSessionId) {
         delete draft.focusedSessionId;
-      }
-      for (const lcUpd of workerLifecycleUpdates) {
-        const worker = draft.workers[lcUpd.sessionId];
-        if (!worker) continue;
-        draft.workers[lcUpd.sessionId] = {
-          ...worker,
-          ...(lcUpd.lifecycleStatus !== undefined
-            ? { lifecycleStatus: lcUpd.lifecycleStatus }
-            : {}),
-          ...(lcUpd.pausedAt !== undefined ? { pausedAt: lcUpd.pausedAt } : {}),
-          ...(lcUpd.pauseReason !== undefined ? { pauseReason: lcUpd.pauseReason } : {}),
-          ...(lcUpd.cancelledAt !== undefined ? { cancelledAt: lcUpd.cancelledAt } : {}),
-          ...(lcUpd.cancelReason !== undefined ? { cancelReason: lcUpd.cancelReason } : {}),
-          ...(lcUpd.deferredExecution !== undefined
-            ? { deferredExecution: lcUpd.deferredExecution }
-            : {}),
-          updatedAt: new Date().toISOString(),
-        };
       }
       for (const upd of stageUpdates) {
         const worker = draft.workers[upd.sessionId];

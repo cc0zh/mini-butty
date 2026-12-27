@@ -1,4 +1,4 @@
-import type { TransientContextItem } from '@mini-butty/engine';
+import type { TransientContextItem } from '@mini-butty/runtime';
 import {
   truncateCodePoints as sharedTruncateCodePoints,
   truncateHeadTailCodePoints,
