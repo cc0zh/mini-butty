@@ -410,7 +410,7 @@ function validateDeliveryBundle(raw: unknown, context: string): PersistedDeliver
     raw.sessionIds.length < 1 ||
     typeof raw.originalUserRequest !== 'string' ||
     raw.originalUserRequest.includes('\0') ||
-    (raw.status !== 'waiting' && raw.status !== 'delivered') ||
+    (raw.status !== 'waiting' && raw.status !== 'delivered' && raw.status !== 'cancelled') ||
     !isNonEmptySafeString(raw.createdAt) ||
     !isNonEmptySafeString(raw.updatedAt)
   ) {
@@ -695,6 +695,9 @@ function validatePendingDispatch(raw: unknown, context: string): PersistedPendin
     instruction: raw.instruction,
     requirementRevision: raw.requirementRevision,
     effectiveRequirement: raw.effectiveRequirement,
+    ...(typeof raw.workerRequirement === 'string' && !raw.workerRequirement.includes('\0')
+      ? { workerRequirement: raw.workerRequirement }
+      : {}),
     originalUserRequest: raw.originalUserRequest,
     ...(typeof raw.useGoal === 'boolean' ? { useGoal: raw.useGoal } : {}),
     ...(typeof raw.goalText === 'string' && !raw.goalText.includes('\0')
@@ -788,6 +791,9 @@ function validateWorkerRecord(
       : {}),
     ...(typeof raw.effectiveRequirement === 'string' && !raw.effectiveRequirement.includes('\0')
       ? { effectiveRequirement: raw.effectiveRequirement }
+      : {}),
+    ...(typeof raw.scopedRequirement === 'string' && !raw.scopedRequirement.includes('\0')
+      ? { scopedRequirement: raw.scopedRequirement }
       : {}),
     ...(Array.isArray(raw.requirementHistory)
       ? {

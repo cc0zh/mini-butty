@@ -74,6 +74,7 @@ export interface PersistedPendingDispatch {
   readonly instruction: string;
   readonly requirementRevision: number;
   readonly effectiveRequirement: string;
+  readonly workerRequirement?: string;
   readonly originalUserRequest: string;
   readonly useGoal?: boolean;
   readonly goalText?: string;
@@ -102,7 +103,7 @@ export interface PersistedDeliveryBundle {
   readonly sessionIds: readonly string[];
   readonly deliveryNote?: string;
   readonly originalUserRequest: string;
-  readonly status: 'waiting' | 'delivered';
+  readonly status: 'waiting' | 'delivered' | 'cancelled';
   readonly deliveryEventId?: string;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -224,6 +225,7 @@ export interface PersistedManagedWorkerRecord {
   readonly currentStageVersion: number;
   readonly requirementRevision?: number;
   readonly effectiveRequirement?: string;
+  readonly scopedRequirement?: string;
   readonly requirementHistory?: readonly PersistedRequirementHistoryEntry[];
   readonly pendingDispatch?: PersistedPendingDispatch;
   readonly workStatus?: SecretaryWorkStatus;
