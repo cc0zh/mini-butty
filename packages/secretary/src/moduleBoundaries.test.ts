@@ -67,10 +67,15 @@ describe('[Module Boundary] Secretary isolation from Pi internals, Runtime inter
     const srcDir = dirname(fileURLToPath(import.meta.url));
     const files = collectProductionTsFiles(srcDir);
 
-    // Ensure subdirectories (memory/, capabilities/) are actually covered by the recursive scan.
+    // Ensure subdirectories (memory/, capabilities/, secretary/) are actually covered by the recursive scan.
     expect(files).toContain('memory/capability.ts');
     expect(files).toContain('capabilities/skills.ts');
     expect(files).toContain('capabilities/types.ts');
+    expect(files).toContain('secretary/turnPolicy.ts');
+    expect(files).toContain('secretary/questionRouter.ts');
+    expect(files).toContain('secretary/proactiveScheduler.ts');
+    expect(files).toContain('secretary/eventMultiplexer.ts');
+    expect(files).toContain('secretary/workerControl.ts');
 
     for (const relPath of files) {
       const content = readFileSync(join(srcDir, relPath), 'utf8');
@@ -88,6 +93,12 @@ describe('[Module Boundary] Secretary isolation from Pi internals, Runtime inter
         /packages\/(?:runtime|engine|shared)\/src|(?:\.\.\/){2,}(?:runtime|engine|shared)/
       );
       expect(content, `${relPath} must not call .getMessages()`).not.toMatch(/\.getMessages\s*\(/);
+      if (relPath.startsWith('secretary/')) {
+        expect(
+          content,
+          `${relPath} must not import ../secretary.js or reference SecretaryAppImpl`
+        ).not.toMatch(/\.\.\/secretary(?:\.js)?['"]|SecretaryAppImpl/);
+      }
     }
   });
 
