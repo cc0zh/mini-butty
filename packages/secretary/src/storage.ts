@@ -19,15 +19,20 @@ import { SecretaryError } from './errors.js';
 import type {
   PersistedManagedWorkerRecord,
   PersistedWorkerStageRecord,
+  SecretaryDeliveryKind,
+  SecretaryDeliveryRecord,
+  SecretaryDeliveryStatus,
   SecretaryStageSettlementStatus,
   SecretaryStoreFile,
   SecretaryToolFailureSummary,
+  SecretaryWorkStatus,
 } from './types.js';
 
 export const SECRETARY_STORE_FILENAME = 'secretary.json';
 export const SECRETARY_LOCK_FILENAME = 'secretary.lock';
 export const SECRETARY_RUNTIME_SUBDIR = 'runtime';
 export const MAX_RETAINED_STAGES_PER_WORKER = 16;
+export const MAX_RETAINED_DELIVERIES = 64;
 
 const SAFE_ID_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9])?$/u;
 const ACTIVE_SECRETARY_DIRS = new Set<string>();
@@ -38,7 +43,21 @@ const VALID_SETTLEMENTS = new Set<SecretaryStageSettlementStatus>([
   'cancelled_pre_exec',
   'interrupted',
   'unsettled_unknown',
+  'stopped',
 ]);
+
+const VALID_WORK_STATUSES = new Set<SecretaryWorkStatus>(['active', 'stopped']);
+
+const VALID_DELIVERY_KINDS = new Set<SecretaryDeliveryKind>([
+  'completed',
+  'partial',
+  'failed',
+  'blocked',
+  'interrupted',
+  'aborted',
+]);
+
+const VALID_DELIVERY_STATUSES = new Set<SecretaryDeliveryStatus>(['undelivered', 'delivered']);
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
@@ -334,6 +353,55 @@ function validateToolFailureSummary(raw: unknown, context: string): SecretaryToo
   };
 }
 
+function validateDeliveryRecord(raw: unknown, context: string): SecretaryDeliveryRecord {
+  if (!isPlainObject(raw)) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid delivery record in ${context}.`);
+  }
+  if (
+    !isNonEmptySafeString(raw.deliveryEventId) ||
+    !isNonEmptySafeString(raw.sessionId) ||
+    typeof raw.assignmentSeq !== 'number' ||
+    !Number.isSafeInteger(raw.assignmentSeq) ||
+    raw.assignmentSeq < 1 ||
+    !isNonEmptySafeString(raw.title) ||
+    typeof raw.stageVersion !== 'number' ||
+    !Number.isSafeInteger(raw.stageVersion) ||
+    raw.stageVersion < 1 ||
+    typeof raw.requirementRevision !== 'number' ||
+    !Number.isSafeInteger(raw.requirementRevision) ||
+    raw.requirementRevision < 1 ||
+    typeof raw.kind !== 'string' ||
+    !VALID_DELIVERY_KINDS.has(raw.kind as SecretaryDeliveryKind) ||
+    typeof raw.summary !== 'string' ||
+    raw.summary.includes('\0') ||
+    typeof raw.verificationStatus !== 'string' ||
+    !isNonEmptySafeString(raw.deliveredAt)
+  ) {
+    throw new SecretaryError('STORE_CORRUPT', `Malformed delivery record in ${context}.`);
+  }
+  if (raw.executionId !== undefined && !isNonEmptySafeString(raw.executionId)) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid delivery executionId in ${context}.`);
+  }
+  if (raw.resultId !== undefined && !isNonEmptySafeString(raw.resultId)) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid delivery resultId in ${context}.`);
+  }
+  return {
+    deliveryEventId: raw.deliveryEventId,
+    sessionId: validateSafeId('sessionId', raw.sessionId),
+    assignmentSeq: raw.assignmentSeq,
+    title: raw.title,
+    stageVersion: raw.stageVersion,
+    requirementRevision: raw.requirementRevision,
+    ...(raw.executionId !== undefined ? { executionId: raw.executionId } : {}),
+    ...(raw.resultId !== undefined ? { resultId: raw.resultId } : {}),
+    kind: raw.kind as SecretaryDeliveryKind,
+    summary: raw.summary,
+    verificationStatus: raw.verificationStatus as SecretaryDeliveryRecord['verificationStatus'],
+    inspected: raw.inspected === true,
+    deliveredAt: raw.deliveredAt,
+  };
+}
+
 function validateStageRecord(
   raw: unknown,
   sessionId: string,
@@ -434,6 +502,36 @@ function validateStageRecord(
       : {}),
     toolFailures,
     ...(typeof raw.settledAt === 'string' ? { settledAt: raw.settledAt } : {}),
+    ...(typeof raw.requirementRevision === 'number' &&
+    Number.isSafeInteger(raw.requirementRevision) &&
+    raw.requirementRevision >= 1
+      ? { requirementRevision: raw.requirementRevision }
+      : {}),
+    ...(typeof raw.effectiveRequirement === 'string' && !raw.effectiveRequirement.includes('\0')
+      ? { effectiveRequirement: raw.effectiveRequirement }
+      : {}),
+    ...(raw.triggerSource === 'user' || raw.triggerSource === 'background_review'
+      ? { triggerSource: raw.triggerSource }
+      : {}),
+    ...(typeof raw.stoppedAt === 'string' ? { stoppedAt: raw.stoppedAt } : {}),
+    ...(typeof raw.stoppedReason === 'string' ? { stoppedReason: raw.stoppedReason } : {}),
+    ...(typeof raw.inspectedExecutionId === 'string' &&
+    isNonEmptySafeString(raw.inspectedExecutionId)
+      ? { inspectedExecutionId: raw.inspectedExecutionId }
+      : {}),
+    ...(typeof raw.inspectedAt === 'string' ? { inspectedAt: raw.inspectedAt } : {}),
+    ...(typeof raw.deliveryStatus === 'string' &&
+    VALID_DELIVERY_STATUSES.has(raw.deliveryStatus as SecretaryDeliveryStatus)
+      ? { deliveryStatus: raw.deliveryStatus as SecretaryDeliveryStatus }
+      : {}),
+    ...(typeof raw.deliveredAt === 'string' ? { deliveredAt: raw.deliveredAt } : {}),
+    ...(typeof raw.deliveredKind === 'string' &&
+    VALID_DELIVERY_KINDS.has(raw.deliveredKind as SecretaryDeliveryKind)
+      ? { deliveredKind: raw.deliveredKind as SecretaryDeliveryKind }
+      : {}),
+    ...(typeof raw.deliveryEventId === 'string' && isNonEmptySafeString(raw.deliveryEventId)
+      ? { deliveryEventId: raw.deliveryEventId }
+      : {}),
   };
 }
 
@@ -500,6 +598,33 @@ function validateWorkerRecord(
     createdAt: raw.createdAt,
     updatedAt: raw.updatedAt,
     currentStageVersion: raw.currentStageVersion,
+    ...(typeof raw.requirementRevision === 'number' &&
+    Number.isSafeInteger(raw.requirementRevision) &&
+    raw.requirementRevision >= 1
+      ? { requirementRevision: raw.requirementRevision }
+      : {}),
+    ...(typeof raw.effectiveRequirement === 'string' && !raw.effectiveRequirement.includes('\0')
+      ? { effectiveRequirement: raw.effectiveRequirement }
+      : {}),
+    ...(typeof raw.workStatus === 'string' &&
+    VALID_WORK_STATUSES.has(raw.workStatus as SecretaryWorkStatus)
+      ? { workStatus: raw.workStatus as SecretaryWorkStatus }
+      : {}),
+    ...(typeof raw.stoppedAt === 'string' ? { stoppedAt: raw.stoppedAt } : {}),
+    ...(typeof raw.stoppedReason === 'string' ? { stoppedReason: raw.stoppedReason } : {}),
+    ...(typeof raw.autoFollowUpCount === 'number' &&
+    Number.isSafeInteger(raw.autoFollowUpCount) &&
+    raw.autoFollowUpCount >= 0
+      ? { autoFollowUpCount: raw.autoFollowUpCount }
+      : {}),
+    ...(raw.lastDelivery !== undefined
+      ? {
+          lastDelivery: validateDeliveryRecord(
+            raw.lastDelivery,
+            `worker "${sessionId}".lastDelivery`
+          ),
+        }
+      : {}),
     stages,
   };
 }
@@ -537,6 +662,16 @@ export function validateSecretaryStoreFile(raw: unknown): SecretaryStoreFile {
     );
   }
 
+  const deliveries: SecretaryDeliveryRecord[] = [];
+  if (raw.deliveries !== undefined) {
+    if (!Array.isArray(raw.deliveries)) {
+      throw new SecretaryError('STORE_CORRUPT', 'secretary.json deliveries must be an array.');
+    }
+    for (let i = 0; i < raw.deliveries.length; i += 1) {
+      deliveries.push(validateDeliveryRecord(raw.deliveries[i], `deliveries[${i}]`));
+    }
+  }
+
   return {
     schemaVersion: 1,
     secretarySessionId,
@@ -546,6 +681,7 @@ export function validateSecretaryStoreFile(raw: unknown): SecretaryStoreFile {
     createdAt: raw.createdAt,
     updatedAt: raw.updatedAt,
     workers,
+    ...(deliveries.length > 0 ? { deliveries } : {}),
   };
 }
 
@@ -572,6 +708,18 @@ export function appendBoundedStage(
     return filtered;
   }
   return filtered.slice(filtered.length - MAX_RETAINED_STAGES_PER_WORKER);
+}
+
+export function appendBoundedDelivery(
+  existing: readonly SecretaryDeliveryRecord[] | undefined,
+  nextDelivery: SecretaryDeliveryRecord
+): SecretaryDeliveryRecord[] {
+  const list = [...(existing ?? [])];
+  list.push(nextDelivery);
+  if (list.length <= MAX_RETAINED_DELIVERIES) {
+    return list;
+  }
+  return list.slice(list.length - MAX_RETAINED_DELIVERIES);
 }
 
 export class SerializedSecretaryStore {
@@ -651,6 +799,7 @@ export class SerializedSecretaryStore {
       createdAt: string;
       updatedAt: string;
       workers: Record<string, PersistedManagedWorkerRecord>;
+      deliveries?: SecretaryDeliveryRecord[];
     }) => T
   ): Promise<T> {
     if (this.#closed) {
@@ -669,6 +818,7 @@ export class SerializedSecretaryStore {
         createdAt: string;
         updatedAt: string;
         workers: Record<string, PersistedManagedWorkerRecord>;
+        deliveries?: SecretaryDeliveryRecord[];
       };
       const result = mutator(draft);
       const next: SecretaryStoreFile = {

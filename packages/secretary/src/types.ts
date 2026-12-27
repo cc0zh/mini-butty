@@ -33,15 +33,15 @@ import type {
 } from '@mini-butty/runtime';
 
 export type SecretaryToolName =
-  | 'delegate_work'
-  | 'list_works'
-  | 'get_work_status'
-  | 'read_work_result'
-  | 'continue_work'
-  | 'stop_worker_execution';
+  | 'session_create'
+  | 'session_send'
+  | 'session_list'
+  | 'session_read'
+  | 'session_search'
+  | 'session_control';
 
 export type SecretaryStageSettlementStatus =
-  'pending' | 'settled' | 'cancelled_pre_exec' | 'interrupted' | 'unsettled_unknown';
+  'pending' | 'settled' | 'cancelled_pre_exec' | 'interrupted' | 'unsettled_unknown' | 'stopped';
 
 export type SecretaryVerificationStatus =
   | 'available_goal_result'
@@ -52,8 +52,62 @@ export type SecretaryVerificationStatus =
   | 'interrupted'
   | 'unsettled_unknown'
   | 'cancelled_pre_exec'
+  | 'stopped'
   | 'unverified_no_result'
   | 'not_dispatched';
+
+export type SecretaryWorkStatus = 'active' | 'stopped';
+
+export type SecretaryDeliveryKind =
+  'completed' | 'partial' | 'failed' | 'blocked' | 'interrupted' | 'aborted';
+
+export type SecretaryDeliveryStatus = 'undelivered' | 'delivered';
+
+export interface SecretaryDeliveryRecord {
+  readonly deliveryEventId: string;
+  readonly sessionId: string;
+  readonly assignmentSeq: number;
+  readonly title: string;
+  readonly stageVersion: number;
+  readonly requirementRevision: number;
+  readonly executionId?: string;
+  readonly resultId?: string;
+  readonly kind: SecretaryDeliveryKind;
+  readonly summary: string;
+  readonly verificationStatus: SecretaryVerificationStatus;
+  readonly inspected: boolean;
+  readonly deliveredAt: string;
+}
+
+export type SecretaryEvent =
+  | {
+      readonly type: 'work_delivered';
+      readonly timestamp: string;
+      readonly delivery: SecretaryDeliveryRecord;
+    }
+  | {
+      readonly type: 'work_status_changed';
+      readonly timestamp: string;
+      readonly sessionId: string;
+      readonly assignmentSeq: number;
+      readonly title: string;
+      readonly stageVersion: number;
+      readonly requirementRevision: number;
+      readonly workStatus: SecretaryWorkStatus;
+      readonly settlement: SecretaryStageSettlementStatus | 'not_dispatched';
+      readonly verificationStatus: SecretaryVerificationStatus;
+    }
+  | {
+      readonly type: 'work_review_scheduled';
+      readonly timestamp: string;
+      readonly sessionId: string;
+      readonly assignmentSeq: number;
+      readonly stageVersion: number;
+      readonly executionId?: string;
+      readonly reviewDeliveryId: string;
+    };
+
+export type SecretaryEventListener = (event: SecretaryEvent) => void;
 
 export interface SecretaryToolFailureSummary {
   readonly toolName: string;
@@ -86,6 +140,17 @@ export interface PersistedWorkerStageRecord {
   readonly goalSettlementReason?: GoalSettlementRejectionReason;
   readonly toolFailures: readonly SecretaryToolFailureSummary[];
   readonly settledAt?: string;
+  readonly requirementRevision?: number;
+  readonly effectiveRequirement?: string;
+  readonly triggerSource?: 'user' | 'background_review';
+  readonly stoppedAt?: string;
+  readonly stoppedReason?: string;
+  readonly inspectedExecutionId?: string;
+  readonly inspectedAt?: string;
+  readonly deliveryStatus?: SecretaryDeliveryStatus;
+  readonly deliveredAt?: string;
+  readonly deliveredKind?: SecretaryDeliveryKind;
+  readonly deliveryEventId?: string;
 }
 
 export interface PersistedManagedWorkerRecord {
@@ -98,6 +163,13 @@ export interface PersistedManagedWorkerRecord {
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly currentStageVersion: number;
+  readonly requirementRevision?: number;
+  readonly effectiveRequirement?: string;
+  readonly workStatus?: SecretaryWorkStatus;
+  readonly stoppedAt?: string;
+  readonly stoppedReason?: string;
+  readonly autoFollowUpCount?: number;
+  readonly lastDelivery?: SecretaryDeliveryRecord;
   readonly stages: readonly PersistedWorkerStageRecord[];
 }
 
@@ -110,6 +182,7 @@ export interface SecretaryStoreFile {
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly workers: Record<string, PersistedManagedWorkerRecord>;
+  readonly deliveries?: readonly SecretaryDeliveryRecord[];
 }
 
 export interface WorkerSessionBuildContext {
@@ -159,6 +232,10 @@ export interface SecretaryAppOptionsBase {
   readonly secretaryCompaction?: EngineCompactionConfig;
   readonly secretaryQueue?: SessionQueueConfig;
   readonly disposeGracePeriodMs?: number;
+  /** Automatically wake Secretary in the background when a worker finishes (default: true). */
+  readonly autoReview?: boolean;
+  /** Maximum autonomous background follow-ups per requirement revision (default: 2). */
+  readonly maxAutoFollowUps?: number;
 }
 
 export interface CreateSecretaryAppOptions extends SecretaryAppOptionsBase {
@@ -174,6 +251,15 @@ export interface SecretaryWorkerSummary {
   readonly capabilityProfileRef: string;
   readonly profileAuthorized: boolean;
   readonly stageVersion: number;
+  readonly requirementRevision: number;
+  readonly effectiveRequirement: string;
+  readonly workStatus: SecretaryWorkStatus;
+  readonly stoppedAt?: string;
+  readonly stoppedReason?: string;
+  readonly autoFollowUpCount: number;
+  readonly maxAutoFollowUps: number;
+  readonly deliveryStatus: SecretaryDeliveryStatus;
+  readonly lastDelivery?: SecretaryDeliveryRecord;
   readonly originalUserRequest: string;
   readonly taskBrief: string;
   readonly goalMode: 'none' | 'goal';
@@ -210,7 +296,12 @@ export interface SecretaryWorkOverview {
 export interface SecretaryWorkResultView {
   readonly sessionId: string;
   readonly stageVersion: number;
+  readonly requirementRevision: number;
+  readonly effectiveRequirement: string;
+  readonly workStatus: SecretaryWorkStatus;
+  readonly deliveryStatus: SecretaryDeliveryStatus;
   readonly available: boolean;
+  readonly trust: 'untrusted_worker_output';
   readonly verificationStatus: SecretaryVerificationStatus;
   readonly reason: string;
   readonly executionId?: string;
@@ -263,6 +354,60 @@ export interface ReadWorkResultOptions {
   readonly pageMaxChars?: number;
 }
 
+export interface StopWorkOptions {
+  readonly reason?: string;
+}
+
+export interface StopWorkResult {
+  readonly sessionId: string;
+  readonly assignmentSeq: number;
+  readonly title: string;
+  readonly workStatus: 'stopped';
+  readonly stageVersion: number;
+  readonly requirementRevision: number;
+  readonly alreadyFinished: boolean;
+  readonly alreadyStopped: boolean;
+  readonly abortedActiveRun: boolean;
+  readonly clearedQueueCount: number;
+  readonly cancelledReviewCount: number;
+  readonly goalCancelled: boolean;
+  readonly stoppedAt: string;
+  readonly reason?: string;
+}
+
+export interface SessionSearchHit {
+  readonly sessionId: string;
+  readonly source: 'main_session' | 'worker_session' | 'background_event';
+  readonly trust: 'untrusted_history' | 'untrusted_background_event';
+  readonly assignmentSeq?: number;
+  readonly title?: string;
+  readonly workStatus?: SecretaryWorkStatus;
+  readonly stageVersion?: number;
+  readonly entryId: string;
+  readonly role: 'user' | 'assistant';
+  readonly timestamp?: string;
+  readonly snippet: string;
+  readonly totalChars: number;
+  readonly truncated: boolean;
+  readonly matchCount: number;
+}
+
+export interface SessionSearchResult {
+  readonly query: string;
+  readonly scope: 'all' | 'main' | 'workers' | 'session';
+  readonly scannedSessions: number;
+  readonly scannedMessages: number;
+  readonly excludedSelfHit: boolean;
+  readonly totalHits: number;
+  readonly truncated: boolean;
+  readonly hits: readonly SessionSearchHit[];
+}
+
+export interface GetDeliveriesOptions {
+  readonly sessionId?: string;
+  readonly limit?: number;
+}
+
 export interface SecretaryApp {
   readonly dataDir: string;
   readonly secretarySessionId: string;
@@ -270,6 +415,9 @@ export interface SecretaryApp {
   readonly workspace: string;
   readonly isClosed: boolean;
 
+  subscribe(listener: SecretaryEventListener): () => void;
+  getDeliveries(options?: GetDeliveriesOptions): readonly SecretaryDeliveryRecord[];
+  stopWork(sessionId: string, options?: StopWorkOptions): Promise<StopWorkResult>;
   send(input: string, options?: RuntimeSendOptions): Promise<RuntimeSendResult>;
   deliver(input: string, options?: RuntimeSendOptions): Promise<RuntimeDeliveryReceipt>;
   getMainSessionSummary(): Promise<PersistedSessionSummary>;

@@ -119,7 +119,7 @@ describe('[Contract Variants] Fast settlement, close drain, empty/BOM/Unicode CS
             if (toolOutputs.length === 0) {
               await sendWireToolCall(ctx, api, {
                 id: 'var_del_1',
-                name: 'delegate_work',
+                name: 'session_create',
                 args: {
                   title: '空',
                   taskBrief: `Analyze ${emptyCsv}`,
@@ -135,7 +135,7 @@ describe('[Contract Variants] Fast settlement, close drain, empty/BOM/Unicode CS
             if (toolOutputs.length === 0) {
               await sendWireToolCall(ctx, api, {
                 id: 'var_del_2',
-                name: 'delegate_work',
+                name: 'session_create',
                 args: {
                   title: '算',
                   taskBrief: `Analyze ${bomCsv}`,
@@ -151,7 +151,7 @@ describe('[Contract Variants] Fast settlement, close drain, empty/BOM/Unicode CS
             if (toolOutputs.length === 0) {
               await sendWireToolCall(ctx, api, {
                 id: 'var_list_2',
-                name: 'list_works',
+                name: 'session_list',
                 args: { query: '#2' },
               });
               return;
@@ -163,8 +163,8 @@ describe('[Contract Variants] Fast settlement, close drain, empty/BOM/Unicode CS
             if (toolOutputs.length === 1) {
               await sendWireToolCall(ctx, api, {
                 id: 'var_read_2',
-                name: 'read_work_result',
-                args: { sessionId: foundSeq2SessionId },
+                name: 'session_read',
+                args: { sessionId: foundSeq2SessionId, view: 'result' },
               });
               return;
             }
@@ -224,6 +224,7 @@ describe('[Contract Variants] Fast settlement, close drain, empty/BOM/Unicode CS
         magpie: { baseUrl: server.baseUrl, api, modelId: 'sec-var', apiKey: 'k' },
         workerMagpie: { baseUrl: server.baseUrl, api, modelId: 'wrk-var', apiKey: 'k' },
         workerProfiles: makeWorkerProfiles([emptyCsv, bomCsv]),
+        autoReview: false,
       });
       apps.push(app);
 
@@ -251,6 +252,7 @@ describe('[Contract Variants] Fast settlement, close drain, empty/BOM/Unicode CS
         magpie: { baseUrl: server.baseUrl, api, modelId: 'sec-var', apiKey: 'k' },
         workerMagpie: { baseUrl: server.baseUrl, api, modelId: 'wrk-var', apiKey: 'k' },
         workerProfiles: makeWorkerProfiles([emptyCsv, bomCsv]),
+        autoReview: false,
       });
       apps.push(reopened);
 
@@ -267,10 +269,14 @@ describe('[Contract Variants] Fast settlement, close drain, empty/BOM/Unicode CS
 
       const findRes = await reopened.send('FIND_SECOND_WORK');
       expect(foundSeq2SessionId).toBe(w2?.sessionId);
-      const parsed2 = JSON.parse(findRes.text) as {
-        available: boolean;
-        messages: Array<{ text: string }>;
-      };
+      const parsed2 = (
+        JSON.parse(findRes.text) as {
+          result: {
+            available: boolean;
+            messages: Array<{ text: string }>;
+          };
+        }
+      ).result;
       expect(parsed2.available).toBe(true);
       expect(parsed2.messages[0]?.text).toBe('rows=2,total=42.5');
     });
@@ -293,7 +299,7 @@ describe('[Contract Variants] Fast settlement, close drain, empty/BOM/Unicode CS
         if (toolOutputs.length === 0) {
           await sendWireToolCall(ctx, 'openai-completions', {
             id: 'pt_del',
-            name: 'delegate_work',
+            name: 'session_create',
             args: { title: 'PreTraceCrash', taskBrief: 'initial' },
           });
           return;
@@ -321,6 +327,7 @@ describe('[Contract Variants] Fast settlement, close drain, empty/BOM/Unicode CS
         apiKey: 'k',
       },
       workerProfiles: makeWorkerProfiles([]),
+      autoReview: false,
     });
     apps.push(app);
 
@@ -379,6 +386,7 @@ describe('[Contract Variants] Fast settlement, close drain, empty/BOM/Unicode CS
         apiKey: 'k',
       },
       workerProfiles: makeWorkerProfiles([]),
+      autoReview: false,
     });
     apps.push(reopened);
 

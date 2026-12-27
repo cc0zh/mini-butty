@@ -262,6 +262,12 @@ describe('[Module Unit] Secretary dataDir, lock, corrupt store, forbidden worker
       capabilityProfileRef: 'default-worker',
       profileAuthorized: true,
       stageVersion: 1,
+      requirementRevision: 1,
+      effectiveRequirement: `请处理第${i + 1}份数据文件📊${'详细描述'.repeat(30)}`,
+      workStatus: 'active',
+      autoFollowUpCount: 0,
+      maxAutoFollowUps: 2,
+      deliveryStatus: 'undelivered',
       originalUserRequest: `请处理第${i + 1}份数据文件📊${'详细描述'.repeat(30)}`,
       taskBrief: 'brief',
       goalMode: 'none',
@@ -295,6 +301,6 @@ describe('[Module Unit] Secretary dataDir, lock, corrupt store, forbidden worker
     expect(indexItem.content.length).toBeLessThanOrEqual(4_200);
     // Active/pending worker #1 is prioritized first
     expect(indexItem.content).toContain('[#1]');
-    expect(indexItem.content).toContain('more; call list_works');
+    expect(indexItem.content).toContain('more; call session_list');
   });
 });

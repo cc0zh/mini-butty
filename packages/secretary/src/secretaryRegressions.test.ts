@@ -118,7 +118,7 @@ describe('[M4.2 Regressions] B (DELIVERY_CONFLICT), D1 (queued fresh index), and
             const tag = userText.slice('TURN_LEGIT:'.length);
             await sendWireToolCall(ctx, api, {
               id: `call_${tag}`,
-              name: 'delegate_work',
+              name: 'session_create',
               args: { title: `Work_${tag}`, taskBrief: `TASK_${tag}` },
             });
             return;
@@ -156,6 +156,7 @@ describe('[M4.2 Regressions] B (DELIVERY_CONFLICT), D1 (queued fresh index), and
         apiKey: 'k',
       },
       workerProfiles: makeSimpleProfiles(),
+      autoReview: false,
     });
     apps.push(app);
 
@@ -255,7 +256,7 @@ describe('[M4.2 Regressions] B (DELIVERY_CONFLICT), D1 (queued fresh index), and
             await turnARelease.promise;
             await sendWireToolCall(ctx, api, {
               id: 'call_d1_a',
-              name: 'delegate_work',
+              name: 'session_create',
               args: { title: '动态索引测试任务🚀', taskBrief: 'HOLD_WORKER_D1' },
             });
             return;
@@ -302,6 +303,7 @@ describe('[M4.2 Regressions] B (DELIVERY_CONFLICT), D1 (queued fresh index), and
         apiKey: 'k',
       },
       workerProfiles: makeSimpleProfiles(),
+      autoReview: false,
     });
     apps.push(app);
 
@@ -357,7 +359,7 @@ describe('[M4.2 Regressions] B (DELIVERY_CONFLICT), D1 (queued fresh index), and
           if (toolOutputs.length === 0) {
             await sendWireToolCall(ctx, api, {
               id: 'i3_del',
-              name: 'delegate_work',
+              name: 'session_create',
               args: { title: 'Stage1Valid', taskBrief: 'STAGE_1_JOB' },
             });
             return;
@@ -370,7 +372,7 @@ describe('[M4.2 Regressions] B (DELIVERY_CONFLICT), D1 (queued fresh index), and
           if (toolOutputs.length === 0) {
             await sendWireToolCall(ctx, api, {
               id: 'i3_cont',
-              name: 'continue_work',
+              name: 'session_send',
               args: { sessionId: workerSessionId, instruction: 'STAGE_2_JOB' },
             });
             return;
@@ -401,6 +403,7 @@ describe('[M4.2 Regressions] B (DELIVERY_CONFLICT), D1 (queued fresh index), and
         apiKey: 'k',
       },
       workerProfiles: makeSimpleProfiles(),
+      autoReview: false,
     });
     apps.push(app);
 
@@ -452,6 +455,7 @@ describe('[M4.2 Regressions] B (DELIVERY_CONFLICT), D1 (queued fresh index), and
         apiKey: 'k',
       },
       workerProfiles: makeSimpleProfiles(),
+      autoReview: false,
     });
     apps.push(reopenedDesync);
 
@@ -503,6 +507,7 @@ describe('[M4.2 Regressions] B (DELIVERY_CONFLICT), D1 (queued fresh index), and
         apiKey: 'k',
       },
       workerProfiles: makeSimpleProfiles(),
+      autoReview: false,
     });
     apps.push(reopenedInterrupted);
 
@@ -533,7 +538,7 @@ describe('[M4.2 Regressions] B (DELIVERY_CONFLICT), D1 (queued fresh index), and
               await turnARelease.promise;
               await sendWireToolCall(ctx, api, {
                 id: 'vr_del_a',
-                name: 'delegate_work',
+                name: 'session_create',
                 args: { title: '甲', taskBrief: 'W_A' },
               });
               return;
@@ -549,7 +554,7 @@ describe('[M4.2 Regressions] B (DELIVERY_CONFLICT), D1 (queued fresh index), and
               );
               await sendWireToolCall(ctx, api, {
                 id: 'vr_del_b',
-                name: 'delegate_work',
+                name: 'session_create',
                 args: { title: '乙🚀', taskBrief: 'W_B' },
               });
               return;
@@ -618,7 +623,7 @@ describe('[M4.2 Regressions] B (DELIVERY_CONFLICT), D1 (queued fresh index), and
           if (toolOutputs.length === 0) {
             await sendWireToolCall(ctx, api, {
               id: 'ac_del',
-              name: 'delegate_work',
+              name: 'session_create',
               args: {
                 title: '自动续跑统计🚀',
                 taskBrief: 'AUTO_GOAL_TASK',
@@ -635,8 +640,8 @@ describe('[M4.2 Regressions] B (DELIVERY_CONFLICT), D1 (queued fresh index), and
           if (toolOutputs.length === 0) {
             await sendWireToolCall(ctx, api, {
               id: 'ac_read',
-              name: 'read_work_result',
-              args: { sessionId: workerSessionId },
+              name: 'session_read',
+              args: { sessionId: workerSessionId, view: 'result' },
             });
             return;
           }
@@ -757,12 +762,16 @@ describe('[M4.2 Regressions] B (DELIVERY_CONFLICT), D1 (queued fresh index), and
       'E1_INTERMEDIATE_TEXT_DO_NOT_RETURN'
     );
 
-    const readToolRes = JSON.parse((await reopened.send('READ_AUTO_GOAL')).text) as {
-      available: boolean;
-      verificationStatus: string;
-      goalResult?: { claim: { summary: string } };
-      messages: Array<{ text: string }>;
-    };
+    const readToolRes = (
+      JSON.parse((await reopened.send('READ_AUTO_GOAL')).text) as {
+        result: {
+          available: boolean;
+          verificationStatus: string;
+          goalResult?: { claim: { summary: string } };
+          messages: Array<{ text: string }>;
+        };
+      }
+    ).result;
     expect(readToolRes.available).toBe(true);
     expect(readToolRes.verificationStatus).toBe('available_goal_result');
     expect(readToolRes.goalResult?.claim.summary).toBe('E2_FINAL_GOAL_SUMMARY');
@@ -792,7 +801,7 @@ describe('[M4.2 Regressions] B (DELIVERY_CONFLICT), D1 (queued fresh index), and
             if (toolOutputs.length === 0) {
               await sendWireToolCall(ctx, api, {
                 id: 'm3_del1',
-                name: 'delegate_work',
+                name: 'session_create',
                 args: { title: '多轮续跑📊', taskBrief: 'HOP_JOB_1', useGoal: true },
               });
               return;
@@ -805,7 +814,7 @@ describe('[M4.2 Regressions] B (DELIVERY_CONFLICT), D1 (queued fresh index), and
             if (toolOutputs.length === 0) {
               await sendWireToolCall(ctx, api, {
                 id: 'm3_del2',
-                name: 'delegate_work',
+                name: 'session_create',
                 args: { title: '续跑失败❌', taskBrief: 'FAIL_E2_JOB', useGoal: true },
               });
               return;
@@ -938,7 +947,7 @@ describe('[M4.2 Regressions] B (DELIVERY_CONFLICT), D1 (queued fresh index), and
           if (toolOutputs.length === 0) {
             await sendWireToolCall(ctx, api, {
               id: 'neg_del',
-              name: 'delegate_work',
+              name: 'session_create',
               args: { title: 'ConservativeCheck', taskBrief: 'STEP1', useGoal: true },
             });
             return;

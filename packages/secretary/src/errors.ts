@@ -18,7 +18,10 @@ export type SecretaryErrorCode =
   | 'PROFILE_NOT_AUTHORIZED'
   | 'STAGE_CONFLICT'
   | 'SESSION_INTERRUPTED'
-  | 'DISPATCH_FAILED';
+  | 'DISPATCH_FAILED'
+  | 'FORBIDDEN_IN_BACKGROUND_TURN'
+  | 'WORK_STOPPED'
+  | 'AUTO_FOLLOWUP_LIMIT_REACHED';
 
 export class SecretaryError extends Error {
   readonly code: SecretaryErrorCode;

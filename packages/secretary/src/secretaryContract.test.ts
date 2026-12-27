@@ -177,7 +177,7 @@ describe('[Contract / M4.2] Secretary <-> Worker delegation, isolation, recovery
             if (toolOutputs.length === 0) {
               await sendWireToolCall(ctx, api, {
                 id: 'sec_call_delegate',
-                name: 'delegate_work',
+                name: 'session_create',
                 args: {
                   title: '销售报表统计🚀',
                   taskBrief: `Read ${csvPath} and compute sum by category using isolated_compute.`,
@@ -198,17 +198,16 @@ describe('[Contract / M4.2] Secretary <-> Worker delegation, isolation, recovery
             if (toolOutputs.length === 0) {
               await sendWireToolCall(ctx, api, {
                 id: 'sec_call_status',
-                name: 'get_work_status',
-                args: { sessionId: workerSessionId },
+                name: 'session_read',
+                args: { sessionId: workerSessionId, view: 'status' },
               });
               return;
             }
-            const statusPayload = JSON.parse(toolOutputs[0] ?? '{}') as {
-              settlement: string;
-              runtimeStatus: { phase: string };
+            const parsedStatus = JSON.parse(toolOutputs[0] ?? '{}') as {
+              summary: { settlement: string; runtimeStatus: { phase: string } };
             };
             await sendWireText(ctx, api, [
-              `当前状态：settlement=${statusPayload.settlement}, phase=${statusPayload.runtimeStatus.phase}。`,
+              `当前状态：settlement=${parsedStatus.summary.settlement}, phase=${parsedStatus.summary.runtimeStatus.phase}。`,
             ]);
             return;
           }
@@ -222,16 +221,19 @@ describe('[Contract / M4.2] Secretary <-> Worker delegation, isolation, recovery
             if (toolOutputs.length === 0) {
               await sendWireToolCall(ctx, api, {
                 id: 'sec_call_read',
-                name: 'read_work_result',
-                args: { sessionId: workerSessionId },
+                name: 'session_read',
+                args: { sessionId: workerSessionId, view: 'result' },
               });
               return;
             }
-            const res = JSON.parse(toolOutputs[0] ?? '{}') as {
-              available: boolean;
-              verificationStatus: string;
-              messages: Array<{ text: string }>;
+            const parsedRead = JSON.parse(toolOutputs[0] ?? '{}') as {
+              result: {
+                available: boolean;
+                verificationStatus: string;
+                messages: Array<{ text: string }>;
+              };
             };
+            const res = parsedRead.result;
             await sendWireText(ctx, api, [
               `核验状态=${res.verificationStatus}，available=${String(res.available)}；结果：${res.messages[0]?.text ?? '无'}`,
             ]);
@@ -242,7 +244,7 @@ describe('[Contract / M4.2] Secretary <-> Worker delegation, isolation, recovery
             if (toolOutputs.length === 0) {
               await sendWireToolCall(ctx, api, {
                 id: 'sec_call_continue',
-                name: 'continue_work',
+                name: 'session_send',
                 args: {
                   sessionId: workerSessionId,
                   instruction: 'Compute grand total across all rows and report concisely.',
@@ -259,16 +261,19 @@ describe('[Contract / M4.2] Secretary <-> Worker delegation, isolation, recovery
             if (toolOutputs.length === 0) {
               await sendWireToolCall(ctx, api, {
                 id: 'sec_call_read_v2',
-                name: 'read_work_result',
-                args: { sessionId: workerSessionId, expectedStageVersion: 2 },
+                name: 'session_read',
+                args: { sessionId: workerSessionId, view: 'result', expectedStageVersion: 2 },
               });
               return;
             }
-            const res = JSON.parse(toolOutputs[0] ?? '{}') as {
-              stageVersion: number;
-              available: boolean;
-              messages: Array<{ text: string }>;
+            const parsedV2 = JSON.parse(toolOutputs[0] ?? '{}') as {
+              result: {
+                stageVersion: number;
+                available: boolean;
+                messages: Array<{ text: string }>;
+              };
             };
+            const res = parsedV2.result;
             await sendWireText(ctx, api, [
               `v${res.stageVersion}结果(${String(res.available)}): ${res.messages[0]?.text ?? ''}`,
             ]);
@@ -352,6 +357,7 @@ describe('[Contract / M4.2] Secretary <-> Worker delegation, isolation, recovery
         },
         workerProfiles: makeCsvWorkerProfiles({ authorizedCsvPaths: [csvPath] }),
         defaultWorkerProfileRef: 'csv-analyst',
+        autoReview: false,
       });
       apps.push(app);
 
@@ -430,6 +436,7 @@ describe('[Contract / M4.2] Secretary <-> Worker delegation, isolation, recovery
         },
         workerProfiles: makeCsvWorkerProfiles({ authorizedCsvPaths: [csvPath] }),
         defaultWorkerProfileRef: 'csv-analyst',
+        autoReview: false,
       });
       apps.push(reopened);
 
@@ -482,7 +489,7 @@ describe('[Contract / M4.2] Secretary <-> Worker delegation, isolation, recovery
           if (toolOutputs.length === 0) {
             await sendWireToolCall(ctx, api, {
               id: 'sc1',
-              name: 'delegate_work',
+              name: 'session_create',
               args: {
                 title: 'Goal任务',
                 taskBrief: 'Run initial goal step.',
@@ -500,7 +507,7 @@ describe('[Contract / M4.2] Secretary <-> Worker delegation, isolation, recovery
           if (toolOutputs.length === 0) {
             await sendWireToolCall(ctx, api, {
               id: 'sc_bad_ver',
-              name: 'continue_work',
+              name: 'session_send',
               args: {
                 sessionId: workerSessionId,
                 instruction: 'Should reject stale stage version.',
@@ -516,7 +523,7 @@ describe('[Contract / M4.2] Secretary <-> Worker delegation, isolation, recovery
           if (toolOutputs.length === 0) {
             await sendWireToolCall(ctx, api, {
               id: 'sc_cont_2',
-              name: 'continue_work',
+              name: 'session_send',
               args: {
                 sessionId: workerSessionId,
                 instruction: 'Run failing step 2.',
@@ -532,8 +539,8 @@ describe('[Contract / M4.2] Secretary <-> Worker delegation, isolation, recovery
           if (toolOutputs.length === 0) {
             await sendWireToolCall(ctx, api, {
               id: 'sc_read_fail',
-              name: 'read_work_result',
-              args: { sessionId: workerSessionId },
+              name: 'session_read',
+              args: { sessionId: workerSessionId, view: 'result' },
             });
             return;
           }
@@ -596,6 +603,7 @@ describe('[Contract / M4.2] Secretary <-> Worker delegation, isolation, recovery
         authorizedCsvPaths: [join(env.csvDir, 'dummy.csv')],
         goalDeclarationTools: ['goal_complete'],
       }),
+      autoReview: false,
     });
     apps.push(app);
 
@@ -639,11 +647,15 @@ describe('[Contract / M4.2] Secretary <-> Worker delegation, isolation, recovery
     expect(d2.result.toolFailures[0]?.toolName).toBe(READ_TEXT_FILE_TOOL_NAME);
 
     const checkText = (await app.send('CHECK_RESULT')).text;
-    const parsedCheck = JSON.parse(checkText) as {
-      available: boolean;
-      verificationStatus: string;
-      toolFailures: Array<{ toolName: string }>;
-    };
+    const parsedCheck = (
+      JSON.parse(checkText) as {
+        result: {
+          available: boolean;
+          verificationStatus: string;
+          toolFailures: Array<{ toolName: string }>;
+        };
+      }
+    ).result;
     expect(parsedCheck.available).toBe(false);
     expect(parsedCheck.verificationStatus).toBe('failed');
     expect(parsedCheck.toolFailures[0]?.toolName).toBe(READ_TEXT_FILE_TOOL_NAME);
@@ -669,7 +681,7 @@ describe('[Contract / M4.2] Secretary <-> Worker delegation, isolation, recovery
           if (toolOutputs.length === 0) {
             await sendWireToolCall(ctx, 'openai-completions', {
               id: 'c_del',
-              name: 'delegate_work',
+              name: 'session_create',
               args: { title: 'HoldTask', taskBrief: 'HOLD_JOB' },
             });
             return;
@@ -687,7 +699,7 @@ describe('[Contract / M4.2] Secretary <-> Worker delegation, isolation, recovery
           if (toolOutputs.length === 0) {
             await sendWireToolCall(ctx, 'openai-completions', {
               id: 'c_q2',
-              name: 'continue_work',
+              name: 'session_send',
               args: { sessionId: targetWorkerId, instruction: 'SECOND_JOB' },
             });
             return;
@@ -699,8 +711,12 @@ describe('[Contract / M4.2] Secretary <-> Worker delegation, isolation, recovery
           if (toolOutputs.length === 0) {
             await sendWireToolCall(ctx, 'openai-completions', {
               id: 'c_wstop',
-              name: 'stop_worker_execution',
-              args: { sessionId: targetWorkerId, executionId: activeDeliveryId },
+              name: 'session_control',
+              args: {
+                sessionId: targetWorkerId,
+                action: 'stop_execution',
+                executionId: activeDeliveryId,
+              },
             });
             return;
           }
@@ -711,8 +727,12 @@ describe('[Contract / M4.2] Secretary <-> Worker delegation, isolation, recovery
           if (toolOutputs.length === 0) {
             await sendWireToolCall(ctx, 'openai-completions', {
               id: 'c_estop',
-              name: 'stop_worker_execution',
-              args: { sessionId: targetWorkerId, executionId: activeExecId },
+              name: 'session_control',
+              args: {
+                sessionId: targetWorkerId,
+                action: 'stop_execution',
+                executionId: activeExecId,
+              },
             });
             return;
           }
@@ -744,6 +764,7 @@ describe('[Contract / M4.2] Secretary <-> Worker delegation, isolation, recovery
         apiKey: 'k',
       },
       workerProfiles: makeCsvWorkerProfiles({ authorizedCsvPaths: [] }),
+      autoReview: false,
     });
     apps.push(app);
 
@@ -775,13 +796,13 @@ describe('[Contract / M4.2] Secretary <-> Worker delegation, isolation, recovery
     await app.send('QUEUE_SECOND');
 
     const weakStopText = (await app.send('WEAK_STOP')).text;
-    expect(JSON.parse(weakStopText)).toMatchObject({
+    expect((JSON.parse(weakStopText) as { result: unknown }).result).toMatchObject({
       stopRequested: false,
       reason: 'execution_mismatch',
     });
 
     const exactStopText = (await app.send('EXACT_STOP')).text;
-    expect(JSON.parse(exactStopText)).toMatchObject({
+    expect((JSON.parse(exactStopText) as { result: unknown }).result).toMatchObject({
       executionId: activeExecId,
       stopRequested: true,
       reason: 'stop_requested',
@@ -850,7 +871,7 @@ describe('[Contract / M4.2] Secretary <-> Worker delegation, isolation, recovery
           if (toolOutputs.length === 0) {
             await sendWireToolCall(ctx, 'openai-completions', {
               id: 's_del',
-              name: 'delegate_work',
+              name: 'session_create',
               args: { title: 'Trace64Task', taskBrief: 'Compute answer' },
             });
             return;
@@ -863,7 +884,7 @@ describe('[Contract / M4.2] Secretary <-> Worker delegation, isolation, recovery
           if (toolOutputs.length === 0) {
             await sendWireToolCall(ctx, 'openai-completions', {
               id: 's_cont',
-              name: 'continue_work',
+              name: 'session_send',
               args: { sessionId: workerSessionId, instruction: 'After crash' },
             });
             return;
@@ -891,6 +912,7 @@ describe('[Contract / M4.2] Secretary <-> Worker delegation, isolation, recovery
         apiKey: 'k',
       },
       workerProfiles: makeCsvWorkerProfiles({ authorizedCsvPaths: [] }),
+      autoReview: false,
     });
     apps.push(app);
 
@@ -928,6 +950,7 @@ describe('[Contract / M4.2] Secretary <-> Worker delegation, isolation, recovery
         apiKey: 'k',
       },
       workerProfiles: makeCsvWorkerProfiles({ authorizedCsvPaths: [] }),
+      autoReview: false,
     });
     apps.push(app2);
 
@@ -996,6 +1019,7 @@ describe('[Contract / M4.2] Secretary <-> Worker delegation, isolation, recovery
         apiKey: 'k',
       },
       workerProfiles: makeCsvWorkerProfiles({ authorizedCsvPaths: [] }),
+      autoReview: false,
     });
     apps.push(app3);
 

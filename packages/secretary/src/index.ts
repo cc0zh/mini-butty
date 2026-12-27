@@ -1,8 +1,13 @@
 export { SecretaryError, type SecretaryErrorCode } from './errors.js';
-export { SECRETARY_DEFAULT_ROLE_BASELINE, SECRETARY_TOOL_NAMES } from './prompts.js';
+export {
+  SECRETARY_DEFAULT_ROLE_BASELINE,
+  SECRETARY_SILENT_REPLY_TOKEN,
+  SECRETARY_TOOL_NAMES,
+} from './prompts.js';
 export { createSecretaryApp, openSecretaryApp } from './secretary.js';
 export type {
   CreateSecretaryAppOptions,
+  GetDeliveriesOptions,
   OpenSecretaryAppOptions,
   PersistedManagedWorkerRecord,
   PersistedWorkerStageRecord,
@@ -11,6 +16,11 @@ export type {
   SecretaryApp,
   SecretaryAppOptionsBase,
   SecretaryCloseResult,
+  SecretaryDeliveryKind,
+  SecretaryDeliveryRecord,
+  SecretaryDeliveryStatus,
+  SecretaryEvent,
+  SecretaryEventListener,
   SecretaryStageSettlementStatus,
   SecretaryToolFailureSummary,
   SecretaryToolName,
@@ -20,6 +30,11 @@ export type {
   SecretaryWorkOverview,
   SecretaryWorkProcessView,
   SecretaryWorkResultView,
+  SecretaryWorkStatus,
+  SessionSearchHit,
+  SessionSearchResult,
+  StopWorkOptions,
+  StopWorkResult,
   WorkerCapabilityProfile,
   WorkerProfileRegistry,
   WorkerSessionBuildContext,
@@ -28,5 +43,7 @@ export type {
 export {
   MAX_WORK_INDEX_CHARS,
   MAX_WORK_INDEX_ITEMS,
+  REVIEW_TARGET_CONTEXT_LABEL,
+  TURN_AUTHORITY_CONTEXT_LABEL,
   WORK_INDEX_CONTEXT_LABEL,
 } from './workIndex.js';

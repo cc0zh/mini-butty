@@ -1,4 +1,4 @@
-# @mini-butty/secretary (Stage M4.2)
+# @mini-butty/secretary (Stage M4.2 + Increment 1)
 
 `@mini-butty/secretary` sits above `@mini-butty/runtime` and `@mini-butty/engine` public entrypoints to provide a minimal, recoverable Secretary-to-Worker coordination layer without duplicating Runtime's agent loop, memory FIFO queue, context projection, or introducing an independent Work state machine.
 
@@ -6,7 +6,7 @@
 
 1. **Shared `RuntimeSession`, Role Composition**
    - Both the primary Secretary session and each delegated Worker session are ordinary `RuntimeSession` instances created and opened through `@mini-butty/runtime`'s `SessionRuntime`, reusing Pi's native compaction and `transientContext` projection.
-   - **Secretary Role**: Receives ONLY the 6 M4.2 coordination tools (`delegate_work`, `list_works`, `get_work_status`, `read_work_result`, `continue_work`, `stop_worker_execution`). It has NO file, compute, shell, or approval-resolution tools.
+   - **Secretary Role**: Receives ONLY the 6 Increment 1 coordination tools (`session_create`, `session_send`, `session_list`, `session_read`, `session_search`, `session_control`). The legacy standalone `read_work_result` model tool has been removed; Host verification and controlled result reading remain intact inside `session_read(view="result")` and `app.getWorkDetail()`. It has NO file, compute, shell, or approval-resolution tools.
    - **Worker Role**: Compiled on-demand from a trusted host `WorkerCapabilityProfile` (`capabilityProfileRef`) with explicit minimal M3 tools (e.g., scoped `read_text_file` + `isolated_compute`). Workers are structurally barred from receiving Secretary coordination tools or self-approval capabilities.
 
 2. **Re-authorization on Reopen (Zero Persisted Permission/Secret Snapshots)**
@@ -22,24 +22,34 @@
    - `stageVersion` tracks accepted work stages and is strictly independent of `Goal.revision`.
    - Supports ordinary no-Goal work (`useGoal: false` default) as well as optional Runtime `SessionGoal` (`useGoal: true`). Read-only status queries never mutate Goals or wake unloaded Workers.
 
+## Secretary Model Tools (Increment 1)
+
+1. `session_create` *(user-turn only)*: Create and asynchronously dispatch a new managed Worker session (returns immediately upon queue/start acceptance; never waits for Worker completion inside the tool).
+2. `session_send`: Send a follow-up instruction asynchronously to an existing managed Worker session. In a `BACKGROUND_REVIEW` turn, allowed only for the target work within `maxAutoFollowUps` while preserving the trusted `effectiveRequirement` and `originalUserRequest`.
+3. `session_list`: Bounded read-only lookup/filtering of managed works by title, request, sequence, or `sessionId`.
+4. `session_read`: Unified read-only inspection of authorized sessions (`view="result"` default for host-verified current-stage outcome, `toolFailures`, and requirement; `view="status"` without waking; `view="messages"` with `beforeEntryId` or `aroundEntryId` for adjacent context; `view="message"` with `entryId` + `offset` for truncation continuation; `view="traces"` for execution traces).
+5. `session_search`: On-demand read-only keyword search across authorized visible history, including pre-compaction main session entries and managed worker sessions, excluding current prompt self-hits and tagging source/trust (`main_session`, `worker_session`, `background_event`).
+6. `session_control` *(user-turn only)*: Scoped control for one managed work: `action="stop_execution"` (exact active `executionId`, preserves queued items), `action="withdraw_delivery"` (cancels one queued `deliveryId`), or `action="stop_work"` (stops active run, queued deliveries, queued background reviews, and active Goal for that work only).
+
+## Event-Driven Background Review & Silent Delivery
+
+- By default (`autoReview: true`), when a managed worker stage settles (including only the final hop of a `goalAutoContinuation` chain), the Host schedules a `BACKGROUND_REVIEW` turn on the same primary Secretary session via Runtime's FIFO queue (no extra loop or polling).
+- The wake-up prompt omits the raw worker output body so the Secretary inspects via `session_read(view="result")` before acting.
+- Ephemeral `transientContext` injects `secretary-turn-authority` (`USER_TURN` vs `BACKGROUND_REVIEW`), `secretary-review-target`, and `secretary-work-index` right before execution.
+- Replying with `NO_REPLY` (or calling `session_send` to continue the work) stays silent without emitting a premature `work_delivered` event.
+- Non-silent replies from an active, current, undelivered `BACKGROUND_REVIEW` turn persist a `SecretaryDeliveryRecord` (`app.getDeliveries()`) and emit `{ type: 'work_delivered', delivery }` via `app.subscribe()`. Stopped, stale, or already-delivered targets are suppressed.
+
 ## Application Entrypoints
 
 - `createSecretaryApp(options)` / `openSecretaryApp(options)`: Single-writer locked (`secretary.lock`) entrypoint managing `<dataDir>/secretary.json` and `<dataDir>/runtime/`.
-- `app.send(input, options?)` / `app.deliver(input, options?)`: Sends user turns to the primary Secretary session. The bounded `[secretary-work-index]` is assembled right before each turn enters Host execution via Runtime's `resolveTransientContext` hook (preserving FIFO queueing, idempotency on `deliveryId` retries, and zero conflict pollution when `DELIVERY_CONFLICT` rejects a bad call).
+- `app.subscribe(listener)` / `app.getDeliveries(options?)`: Observe and read persisted proactive delivery records and status/review events.
+- `app.stopWork(sessionId, options?)`: Stop a managed work, withdraw its queued background reviews, abort its active run & worker queue, cancel its active Goal, and suppress late receipts.
+- `app.send(input, options?)` / `app.deliver(input, options?)`: Sends user turns to the primary Secretary session.
 - `app.getWorkOverview()` / `app.getWorkDetail(sessionId, options?)`: Read-only overview and current-stage verified outcome without waking unloaded workers.
 - `app.readWorkProcess(sessionId, options?)`: Read-only sanitized message and trace view via `runtime.readSessionMessages` and `runtime.listExecutionTraces` (never calls `session.getMessages()`).
 - `app.stopWorkerExecution(sessionId, expectedExecutionId)`: Exposes M4.1 targeted cancellation by exact `executionId`.
 - `app.resolveMainInterruption({ strategy })` / `app.resolveWorkerInterruption({ sessionId, strategy })`: Explicit interruption handling without auto-replay.
 - `app.close()`: Closes `SessionRuntime`, drains pending delivery settlements, flushes serialized `secretary.json` writes, and releases `secretary.lock`.
-
-## Secretary Model Tools
-
-1. `delegate_work`: Create and asynchronously dispatch a new managed Worker session (returns immediately upon queue/start acceptance; never waits for Worker completion inside the tool).
-2. `list_works`: Bounded read-only lookup/filtering of managed works by title, request, sequence, or `sessionId`.
-3. `get_work_status`: Read-only live + persisted status for a managed worker (never wakes unloaded workers or modifies Goals).
-4. `read_work_result`: Verifies and returns current-stage deliverables (`GoalResult` and/or sanitized assistant output). Falls back to persisted `assistantEntryIds` via `runtime.readSessionMessage` when `executionId` has been evicted from Runtime's 64-entry `traces.json` ring buffer.
-5. `continue_work`: Sends follow-up instructions to an existing managed Worker session.
-6. `stop_worker_execution`: M4.1 targeted execution cancellation using exact `executionId` (rejects weak IDs like `sessionId`, `deliveryId`, or `runId`).
 
 ## Contracts, Failure & Recovery Boundaries
 
