@@ -21,6 +21,7 @@ import { SecretaryError } from './errors.js';
 import {
   buildSecretaryHostPrompt,
   buildWorkerRuntimeHostOptions,
+  SECRETARY_SCOPED_PARTIAL_PREFIX,
   SECRETARY_SILENT_REPLY_TOKEN,
   SECRETARY_TOOL_NAMES,
 } from './prompts.js';
@@ -355,7 +356,8 @@ function evaluateStageInspectionScope(
 ): SecretaryInspectionScope {
   if (!tracker) {
     if (stage.executionId !== undefined && stage.inspectedExecutionId === stage.executionId) {
-      return stage.inspectedLevel ?? 'full';
+      // Never fabricate 'full' when persisted record lacks scope evidence (pre-V1 legacy format).
+      return stage.inspectedLevel ?? 'preview';
     }
     return 'none';
   }
@@ -376,6 +378,48 @@ function evaluateStageInspectionScope(
     return 'preview';
   }
   return 'none';
+}
+
+function parseScopedPartialReply(raw: string): {
+  readonly isScopedPartial: boolean;
+  readonly text: string;
+} {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith(SECRETARY_SCOPED_PARTIAL_PREFIX)) {
+    return {
+      isScopedPartial: true,
+      text: trimmed.slice(SECRETARY_SCOPED_PARTIAL_PREFIX.length).trim(),
+    };
+  }
+  return { isScopedPartial: false, text: trimmed };
+}
+
+function formatReadCoverageSummary(
+  stage: PersistedWorkerStageRecord,
+  tracker: StageReadTracker | undefined
+): string {
+  if (!tracker || tracker.entries.size === 0) {
+    return 'no message body read';
+  }
+  const parts: string[] = [];
+  const expected = new Set<string>(stage.assistantEntryIds);
+  for (const id of tracker.expectedEntryIds) {
+    expected.add(id);
+  }
+  for (const entryId of expected) {
+    const cov = tracker.entries.get(entryId);
+    if (!cov) {
+      parts.push(`entryId=${entryId} unread`);
+      continue;
+    }
+    const readChars = cov.ranges.reduce((sum, [s, e]) => sum + Math.max(0, e - s), 0);
+    const first = cov.ranges[0];
+    const nextOffset = first && first[0] === 0 ? first[1] : 0;
+    const unreadHint =
+      readChars < cov.totalChars ? ` (unread from offset=${nextOffset})` : ' (complete)';
+    parts.push(`entryId=${entryId} read=${readChars}/${cov.totalChars} chars${unreadHint}`);
+  }
+  return parts.join('; ');
 }
 
 function formatScopedPromptFields(params: {
@@ -489,6 +533,7 @@ interface PendingReviewTarget {
   inspected: boolean;
   calledFollowUpSend: boolean;
   followUpRejectedLimit?: boolean;
+  scopeCheckAttempted?: boolean;
 }
 
 function validateWorkerProfiles(raw: unknown): WorkerProfileRegistry {
@@ -1906,10 +1951,23 @@ class SecretaryAppImpl implements SecretaryApp {
           s.verificationStatus === 'available_goal_result' ||
           s.verificationStatus === 'available_assistant_output';
         const activeSources = sources.filter((s) => s.verificationStatus !== 'stopped');
-        const anyActiveVerified = activeSources.some(isVerifiedSource);
-        const allActiveVerifiedAndInspected =
-          activeSources.length > 0 &&
-          activeSources.every((s) => isVerifiedSource(s) && s.inspected);
+        const verifiedActiveSources = activeSources.filter(isVerifiedSource);
+        const failedActiveSources = activeSources.filter((s) => !isVerifiedSource(s));
+        // Prefer the first non-stopped verified member as primary so order never masks valid outcomes.
+        const primaryVerifiedSource = verifiedActiveSources[0];
+        if (primaryVerifiedSource) {
+          const pvWorker = draft.workers[primaryVerifiedSource.sessionId];
+          if (pvWorker) {
+            primaryWorker = pvWorker;
+            primaryStage = getCurrentStage(pvWorker);
+            primaryVerificationStatus = primaryVerifiedSource.verificationStatus;
+          }
+        }
+        const anyActiveVerified = verifiedActiveSources.length > 0;
+        const allVerifiedActiveInspected = verifiedActiveSources.every((s) => s.inspected);
+        const allFailedActiveInspected = failedActiveSources.every((s) => s.inspected);
+        const hasUnreadVerifiedActive = verifiedActiveSources.some((s) => !s.inspected);
+        const hasUnreadFailedActive = failedActiveSources.some((s) => !s.inspected);
         const anyStoppedOrUnverified = sources.some((s) => !isVerifiedSource(s));
         const bundleInspectionScope: SecretaryInspectionScope =
           activeSources.length > 0 && activeSources.every((s) => s.inspectionScope === 'full')
@@ -1920,41 +1978,48 @@ class SecretaryAppImpl implements SecretaryApp {
               ? 'preview'
               : 'none';
 
+        const parsedBundleReply = parseScopedPartialReply(rawText);
         let kind: SecretaryDeliveryKind;
         let summary: string;
+        let markActiveDelivered = false;
         if (
           !reviewFailed &&
           !reviewSilent &&
-          allActiveVerifiedAndInspected &&
-          !anyStoppedOrUnverified &&
+          anyActiveVerified &&
+          allVerifiedActiveInspected &&
+          allFailedActiveInspected &&
           !target.followUpRejectedLimit
         ) {
-          kind = 'completed';
-          summary = rawText;
-        } else if (
-          !reviewFailed &&
-          !reviewSilent &&
-          allActiveVerifiedAndInspected &&
-          !target.followUpRejectedLimit
-        ) {
-          kind = 'partial';
-          summary = rawText;
+          kind = anyStoppedOrUnverified ? 'partial' : 'completed';
+          summary = parsedBundleReply.text;
+          markActiveDelivered = true;
+        } else if (!anyActiveVerified) {
+          kind = 'failed';
+          const noteSuffix = reviewNote ? `（${reviewNote}）` : '';
+          summary = [
+            `合并交付已完成汇总${noteSuffix}：`,
+            ...summaryLines,
+            '当前均无可核实成果，请确认是否需要重试或调整要求。',
+          ].join('\n');
+          markActiveDelivered = true;
         } else {
-          kind = anyActiveVerified ? 'partial' : 'failed';
+          kind = 'partial';
           const noteSuffix = reviewNote
             ? `（${reviewNote}）`
             : target.followUpRejectedLimit
               ? '（自动返工已达上限，存在未修复遗漏）'
-              : anyActiveVerified && !allActiveVerifiedAndInspected
+              : hasUnreadVerifiedActive
                 ? '（存在未完整读取核对的有效来源，已拦截未核实综合结论）'
-                : '';
+                : hasUnreadFailedActive
+                  ? '（存在未读取失败事实的异常来源）'
+                  : '';
           summary = [
             `合并交付已完成汇总${noteSuffix}：`,
             ...summaryLines,
-            anyActiveVerified
-              ? '部分或全部有效输出已就绪但尚未完成可靠整理，可回复让我核对后重新交付。'
-              : '当前均无可核实成果，请确认是否需要重试或调整要求。',
+            '部分或全部有效输出已就绪但尚未完成可靠整理，可回复让我核对后重新交付。',
           ].join('\n');
+          // Status notice != delivered: keep unread/uninspected valid members undelivered.
+          markActiveDelivered = false;
         }
 
         const record: SecretaryDeliveryRecord = {
@@ -1992,9 +2057,13 @@ class SecretaryAppImpl implements SecretaryApp {
           ) {
             continue;
           }
+          const srcInfo = sources.find((s) => s.sessionId === w.sessionId);
+          const shouldMarkDelivered =
+            markActiveDelivered ||
+            (srcInfo !== undefined && !isVerifiedSource(srcInfo) && srcInfo.inspected);
           const idx = w.stages.findIndex((s) => s.stageVersion === curStage.stageVersion);
           const nextStages = [...w.stages];
-          if (idx >= 0 && curStage.deliveryStatus !== 'delivered') {
+          if (idx >= 0 && curStage.deliveryStatus !== 'delivered' && shouldMarkDelivered) {
             nextStages[idx] = {
               ...curStage,
               deliveryStatus: 'delivered',
@@ -2043,7 +2112,17 @@ class SecretaryAppImpl implements SecretaryApp {
       })
       .catch(() => undefined);
 
-    const emitted = await this.#store.mutate((draft): SecretaryDeliveryRecord | undefined => {
+    type SingleFinalizeOutcome =
+      | {
+          readonly needsScopeCheck: true;
+          readonly workerTitle: string;
+          readonly assignmentSeq: number;
+          readonly stageVersion: number;
+          readonly readSummary: string;
+        }
+      | { readonly needsScopeCheck: false; readonly record: SecretaryDeliveryRecord };
+
+    const emitted = await this.#store.mutate((draft): SingleFinalizeOutcome | undefined => {
       const worker = draft.workers[target.targetSessionId];
       const validity = evaluateReviewTargetValidity({
         worker,
@@ -2086,10 +2165,8 @@ class SecretaryAppImpl implements SecretaryApp {
         verificationStatus === 'available_goal_result' ||
         verificationStatus === 'available_assistant_output';
       const trackerKey = `${worker.sessionId}:${currentStage.stageVersion}:${currentStage.executionId ?? currentStage.deliveryId}`;
-      const scopeFromTracker = evaluateStageInspectionScope(
-        currentStage,
-        this.#stageReadCoverage.get(trackerKey)
-      );
+      const tracker = this.#stageReadCoverage.get(trackerKey);
+      const scopeFromTracker = evaluateStageInspectionScope(currentStage, tracker);
       const scopeFromTurn = target.inspectedScopeBySession.get(worker.sessionId);
       const inspectionScope: SecretaryInspectionScope =
         scopeFromTurn === 'full' || scopeFromTracker === 'full'
@@ -2100,9 +2177,31 @@ class SecretaryAppImpl implements SecretaryApp {
               ? 'full'
               : 'none';
       const inspected = inspectionScope === 'full';
+      const readSummary = formatReadCoverageSummary(currentStage, tracker);
+      const parsedReply = parseScopedPartialReply(rawText);
+
+      // R2: On preview-only read with unacknowledged prose, trigger AT MOST 1 bounded scope check
+      // instead of swallowing a useful local answer or letting an unchecked full claim pass.
+      if (
+        hasVerifiedOutput &&
+        inspectionScope === 'preview' &&
+        !reviewFailed &&
+        !reviewSilent &&
+        !parsedReply.isScopedPartial &&
+        !target.scopeCheckAttempted
+      ) {
+        return {
+          needsScopeCheck: true as const,
+          workerTitle: worker.title,
+          assignmentSeq: worker.assignmentSeq,
+          stageVersion: currentStage.stageVersion,
+          readSummary,
+        };
+      }
 
       let kind: SecretaryDeliveryKind;
       let summary: string;
+      let markDelivered = true;
 
       if (!hasVerifiedOutput) {
         kind =
@@ -2120,6 +2219,18 @@ class SecretaryAppImpl implements SecretaryApp {
           inspectionScope,
           ...(reviewNote !== undefined ? { reviewNote } : {}),
         });
+        markDelivered = true;
+      } else if (
+        inspectionScope === 'preview' &&
+        !reviewFailed &&
+        !reviewSilent &&
+        parsedReply.isScopedPartial &&
+        parsedReply.text.length > 0
+      ) {
+        // Grounded partial answer explicitly scoped to the read preview.
+        kind = 'partial';
+        summary = `${parsedReply.text}\n\n（范围说明：本答复仅基于当前已读取预览 ${readSummary}，未读取部分未经核验。）`;
+        markDelivered = true;
       } else if (!inspected || reviewFailed || reviewSilent) {
         kind = 'partial';
         summary = buildFactualDeliverySummary({
@@ -2131,9 +2242,12 @@ class SecretaryAppImpl implements SecretaryApp {
           inspectionScope,
           ...(reviewNote !== undefined ? { reviewNote } : {}),
         });
+        // Status notice != deliverable delivered: keep current stage undelivered.
+        markDelivered = false;
       } else {
         kind = target.followUpRejectedLimit ? 'partial' : 'completed';
-        summary = rawText;
+        summary = parsedReply.text;
+        markDelivered = true;
       }
 
       const now = new Date().toISOString();
@@ -2158,13 +2272,15 @@ class SecretaryAppImpl implements SecretaryApp {
       };
 
       const nextStages = [...worker.stages];
-      nextStages[idx] = {
-        ...currentStage,
-        deliveryStatus: 'delivered',
-        deliveredAt: now,
-        deliveredKind: kind,
-        deliveryEventId,
-      };
+      if (markDelivered) {
+        nextStages[idx] = {
+          ...currentStage,
+          deliveryStatus: 'delivered',
+          deliveredAt: now,
+          deliveredKind: kind,
+          deliveryEventId,
+        };
+      }
       draft.workers[worker.sessionId] = {
         ...worker,
         updatedAt: now,
@@ -2172,14 +2288,63 @@ class SecretaryAppImpl implements SecretaryApp {
         stages: nextStages,
       };
       draft.deliveries = appendBoundedDelivery(draft.deliveries, record);
-      return record;
+      return { needsScopeCheck: false as const, record };
     });
 
-    if (emitted) {
+    if (emitted?.needsScopeCheck) {
+      target.scopeCheckAttempted = true;
+      const scopeDeliveryId = `rev-scope-${randomUUID()}`;
+      const scopePrompt = [
+        BACKGROUND_EVENT_PREFIX,
+        `[HOST_SCOPE_CHECK] Your previous reply for [#${emitted.assignmentSeq}] "${emitted.workerTitle}" (v${emitted.stageVersion}) was NOT sent yet because you only read a truncated preview.`,
+        `sessionId: ${target.targetSessionId}`,
+        `readCoverage: ${emitted.readSummary}`,
+        `Action: Choose one: (1) If the unread portion is needed, call session_read(view="message", entryId, offset) to finish reading before answering. (2) If the already-read excerpt fully answers what the user asked, reply starting with ${SECRETARY_SCOPED_PARTIAL_PREFIX} followed by only the grounded partial answer (Host delivers it as kind="partial" with a scope note).`,
+      ].join('\n');
+      const scopeTarget: PendingReviewTarget = {
+        ...target,
+        reviewDeliveryId: scopeDeliveryId,
+        reviewPrompt: scopePrompt,
+        scopeCheckAttempted: true,
+        calledFollowUpSend: false,
+      };
+      this.#pendingReviewTargets.set(scopeDeliveryId, scopeTarget);
+      let set = this.#pendingReviewDeliveriesByWorker.get(target.targetSessionId);
+      if (!set) {
+        set = new Set();
+        this.#pendingReviewDeliveriesByWorker.set(target.targetSessionId, set);
+      }
+      set.add(scopeDeliveryId);
+      try {
+        const receipt = await this.#mainSession.deliver(scopePrompt, {
+          deliveryId: scopeDeliveryId,
+        });
+        const trackScope = receipt.result
+          .then(async (res) => {
+            await this.#finalizeBackgroundReviewTurn({
+              target: scopeTarget,
+              result: res,
+              inspectedInTurn: scopeTarget.inspected,
+              calledFollowUpSend: scopeTarget.calledFollowUpSend,
+            });
+          })
+          .catch(() => undefined)
+          .finally(() => {
+            this.#removePendingReviewDelivery(target.targetSessionId, scopeDeliveryId);
+            this.#pendingResultPromises.delete(trackScope);
+          });
+        this.#pendingResultPromises.add(trackScope);
+      } catch {
+        this.#removePendingReviewDelivery(target.targetSessionId, scopeDeliveryId);
+      }
+      return;
+    }
+
+    if (emitted && !emitted.needsScopeCheck) {
       this.#emitEvent({
         type: 'work_delivered',
-        timestamp: emitted.deliveredAt,
-        delivery: emitted,
+        timestamp: emitted.record.deliveredAt,
+        delivery: emitted.record,
       });
     }
   }
@@ -3107,6 +3272,29 @@ class SecretaryAppImpl implements SecretaryApp {
     return this.#activeMainTurn;
   }
 
+  #pruneStageReadCoverageForWorker(
+    sessionId: string,
+    retainedStages: readonly PersistedWorkerStageRecord[] | undefined
+  ): void {
+    const prefix = `${sessionId}:`;
+    if (!retainedStages) {
+      for (const key of this.#stageReadCoverage.keys()) {
+        if (key.startsWith(prefix)) {
+          this.#stageReadCoverage.delete(key);
+        }
+      }
+      return;
+    }
+    const keepKeys = new Set(
+      retainedStages.map((s) => `${sessionId}:${s.stageVersion}:${s.executionId ?? s.deliveryId}`)
+    );
+    for (const key of this.#stageReadCoverage.keys()) {
+      if (key.startsWith(prefix) && !keepKeys.has(key)) {
+        this.#stageReadCoverage.delete(key);
+      }
+    }
+  }
+
   async #recordMessageReadCoverage(
     worker: PersistedManagedWorkerRecord,
     ranges: readonly {
@@ -3553,6 +3741,7 @@ class SecretaryAppImpl implements SecretaryApp {
         return nextRecord;
       });
       dispatchStageVersion = updated.currentStageVersion;
+      this.#pruneStageReadCoverageForWorker(worker.sessionId, updated.stages);
     } else {
       await this.#store.mutate((draft) => {
         const latest = draft.workers[worker.sessionId];
@@ -3643,6 +3832,7 @@ class SecretaryAppImpl implements SecretaryApp {
 
     // Synchronously suppress new reviews / deliveries before any await.
     this.#stoppingWorkers.add(worker.sessionId);
+    this.#pruneStageReadCoverageForWorker(worker.sessionId, undefined);
     this.#pendingAutoContinuation.delete(worker.sessionId);
 
     // 1. Cancel ONLY this worker's queued background review deliveries on mainSession.
@@ -4158,6 +4348,16 @@ class SecretaryAppImpl implements SecretaryApp {
               deliveryStatus: result.deliveryStatus,
               inspectionScope,
               ...(anyTruncated ? { truncated: true } : {}),
+              ...(currentStage && inspectionScope === 'preview'
+                ? {
+                    readSummary: formatReadCoverageSummary(
+                      currentStage,
+                      this.#stageReadCoverage.get(
+                        `${worker.sessionId}:${result.stageVersion}:${result.executionId ?? currentStage.deliveryId}`
+                      )
+                    ),
+                  }
+                : {}),
             },
             result,
           };
@@ -4808,6 +5008,10 @@ class SecretaryAppImpl implements SecretaryApp {
           throw storeError;
         }
         this.#unreconciledStageErrors.delete(worker.sessionId);
+        const latestAfterSend = this.#store.getSnapshot().workers[worker.sessionId];
+        if (latestAfterSend) {
+          this.#pruneStageReadCoverageForWorker(worker.sessionId, latestAfterSend.stages);
+        }
 
         return {
           sessionId: worker.sessionId,
@@ -5305,6 +5509,10 @@ class SecretaryAppImpl implements SecretaryApp {
         } finally {
           this.#answeringQuestions.delete(claimKey);
         }
+        const latestAfterAnswer = this.#store.getSnapshot().workers[worker.sessionId];
+        if (latestAfterAnswer) {
+          this.#pruneStageReadCoverageForWorker(worker.sessionId, latestAfterAnswer.stages);
+        }
 
         return {
           questionId: question.questionId,
@@ -5644,6 +5852,7 @@ class SecretaryAppImpl implements SecretaryApp {
         this.#stoppingWorkers.clear();
         this.#scheduledReviewKeys.clear();
         this.#pendingReviewTargets.clear();
+        this.#stageReadCoverage.clear();
         this.#pendingReviewDeliveriesByWorker.clear();
         this.#listeners.clear();
         return runtimeClose;

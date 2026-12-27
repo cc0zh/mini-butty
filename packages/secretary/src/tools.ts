@@ -105,6 +105,7 @@ export type SessionReadToolResult =
         readonly deliveryStatus: SecretaryWorkResultView['deliveryStatus'];
         readonly inspectionScope?: 'none' | 'preview' | 'full';
         readonly truncated?: boolean;
+        readonly readSummary?: string;
       };
       readonly result: SecretaryWorkResultView;
     }

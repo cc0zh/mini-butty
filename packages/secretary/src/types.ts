@@ -359,7 +359,11 @@ export interface SecretaryAppOptionsBase {
   readonly disposeGracePeriodMs?: number;
   /** Automatically wake Secretary in the background when a worker finishes (default: true). */
   readonly autoReview?: boolean;
-  /** Maximum autonomous background follow-ups per requirement revision (default: 2). */
+  /**
+   * Maximum autonomous background rework follow-ups (`autoFollowUpCount`) per requirement revision
+   * (default: 2). Also independently bounds autonomous question answers (`autoAnswerCount`), so
+   * combined autonomous background actions per revision are capped at `2 * maxAutoFollowUps`.
+   */
   readonly maxAutoFollowUps?: number;
 }
 
