@@ -92,6 +92,105 @@ const DEFAULT_MAX_AUTO_FOLLOW_UPS = 2;
 const BACKGROUND_EVENT_PREFIX =
   '[BACKGROUND_EVENT — UNTRUSTED HOST NOTIFICATION, NOT A USER MESSAGE]';
 
+type ReviewTargetStaleReason =
+  | 'worker_missing'
+  | 'work_stopped'
+  | 'stage_superseded'
+  | 'already_delivered'
+  | 'execution_changed'
+  | 'stage_not_ready';
+
+function evaluateReviewTargetValidity(params: {
+  readonly worker: PersistedManagedWorkerRecord | undefined;
+  readonly targetStageVersion: number;
+  readonly targetStageDeliveryId: string;
+  readonly targetExecutionId?: string;
+  readonly isStopping: boolean;
+}):
+  | { readonly valid: true; readonly stage: PersistedWorkerStageRecord }
+  | { readonly valid: false; readonly reason: ReviewTargetStaleReason } {
+  const { worker, targetStageVersion, targetStageDeliveryId, targetExecutionId, isStopping } =
+    params;
+  if (!worker) {
+    return { valid: false, reason: 'worker_missing' };
+  }
+  if (worker.workStatus === 'stopped' || isStopping) {
+    return { valid: false, reason: 'work_stopped' };
+  }
+  const currentStage = getCurrentStage(worker);
+  if (
+    !currentStage ||
+    currentStage.stageVersion !== targetStageVersion ||
+    currentStage.deliveryId !== targetStageDeliveryId
+  ) {
+    return { valid: false, reason: 'stage_superseded' };
+  }
+  if (
+    targetExecutionId !== undefined &&
+    currentStage.executionId !== undefined &&
+    currentStage.executionId !== targetExecutionId
+  ) {
+    return { valid: false, reason: 'execution_changed' };
+  }
+  if (currentStage.deliveryStatus === 'delivered') {
+    return { valid: false, reason: 'already_delivered' };
+  }
+  if (
+    currentStage.settlement === 'pending' ||
+    currentStage.settlement === 'stopped' ||
+    currentStage.settlement === 'cancelled_pre_exec'
+  ) {
+    return {
+      valid: false,
+      reason: currentStage.settlement === 'stopped' ? 'work_stopped' : 'stage_not_ready',
+    };
+  }
+  return { valid: true, stage: currentStage };
+}
+
+function buildFactualDeliverySummary(params: {
+  readonly title: string;
+  readonly stageVersion: number;
+  readonly verificationStatus: SecretaryVerificationStatus;
+  readonly stage: PersistedWorkerStageRecord;
+  readonly reviewNote?: string;
+}): string {
+  const { title, stageVersion, verificationStatus, stage, reviewNote } = params;
+  const details: string[] = [`状态=${verificationStatus}`];
+  if (stage.outcome !== undefined) {
+    details.push(`outcome=${stage.outcome}`);
+  }
+  if (stage.errorCode !== undefined) {
+    details.push(`errorCode=${stage.errorCode}`);
+  }
+  if (stage.stopReason !== undefined) {
+    details.push(`stopReason=${stage.stopReason}`);
+  }
+  if (stage.toolFailures.length > 0) {
+    details.push(
+      `toolFailures=${stage.toolFailures.map((f) => `${f.toolName}(${f.reasonCode ?? f.stage})`).join(', ')}`
+    );
+  }
+  const suffix = reviewNote ? `；${reviewNote}` : '';
+  if (
+    verificationStatus === 'available_goal_result' ||
+    verificationStatus === 'available_assistant_output'
+  ) {
+    return `工作「${title}」（v${stageVersion}）已结束并有可用输出（${details.join('，')}），但尚未完成对当前有效要求的核验${suffix}。请用 session_read 核对成果。`;
+  }
+  const label =
+    verificationStatus === 'interrupted'
+      ? '已中断'
+      : verificationStatus === 'aborted'
+        ? '已中止'
+        : verificationStatus === 'unsettled_unknown'
+          ? '未正常结算（状态未知）'
+          : verificationStatus === 'unverified_no_result'
+            ? '已完成但无可用成果'
+            : '执行失败';
+  return `工作「${title}」（v${stageVersion}）${label}（${details.join('，')}）${suffix}。当前无可核实成果，请检查原因后决定是否重试。`;
+}
+
 function isSilentReplyText(raw: string): boolean {
   const trimmed = raw.trim();
   if (trimmed.length === 0) {
@@ -893,19 +992,19 @@ class SecretaryAppImpl implements SecretaryApp {
     readonly calledFollowUpSend: boolean;
   }): Promise<void> {
     const { target, result, inspectedInTurn, calledFollowUpSend } = params;
-    if (this.#closed || !result.executed || !result.settled || result.outcome !== 'completed') {
+    if (this.#closed || calledFollowUpSend) {
       return;
     }
-    if (calledFollowUpSend) {
-      return;
-    }
-    const text = result.text.trim();
-    if (isSilentReplyText(text)) {
-      return;
-    }
-    if (this.#stoppingWorkers.has(target.targetSessionId)) {
-      return;
-    }
+
+    const reviewFailed = !result.executed || !result.settled || result.outcome !== 'completed';
+    const rawText = result.executed ? result.text.trim() : '';
+    const reviewSilent = !reviewFailed && isSilentReplyText(rawText);
+
+    const reviewNote = reviewFailed
+      ? `自动复核未完成（outcome=${result.outcome}${result.executed && result.stopReason ? `，stopReason=${result.stopReason}` : !result.executed ? `，reason=${result.cancellationReason}` : ''}）`
+      : reviewSilent
+        ? '自动复核未生成交付说明'
+        : undefined;
 
     const runtimeStatus = await this.#runtime
       .getSession({
@@ -917,36 +1016,22 @@ class SecretaryAppImpl implements SecretaryApp {
 
     const emitted = await this.#store.mutate((draft): SecretaryDeliveryRecord | undefined => {
       const worker = draft.workers[target.targetSessionId];
-      if (!worker || worker.workStatus === 'stopped') {
+      const validity = evaluateReviewTargetValidity({
+        worker,
+        targetStageVersion: target.targetStageVersion,
+        targetStageDeliveryId: target.targetStageDeliveryId,
+        ...(target.targetExecutionId !== undefined
+          ? { targetExecutionId: target.targetExecutionId }
+          : {}),
+        isStopping: this.#stoppingWorkers.has(target.targetSessionId),
+      });
+      if (!validity.valid || !worker) {
         return undefined;
       }
-      const idx = worker.stages.findIndex((s) => s.stageVersion === worker.currentStageVersion);
+
+      const currentStage = validity.stage;
+      const idx = worker.stages.findIndex((s) => s.stageVersion === currentStage.stageVersion);
       if (idx < 0) {
-        return undefined;
-      }
-      const currentStage = worker.stages[idx];
-      if (!currentStage) {
-        return undefined;
-      }
-      if (
-        currentStage.stageVersion !== target.targetStageVersion ||
-        currentStage.deliveryId !== target.targetStageDeliveryId
-      ) {
-        return undefined;
-      }
-      if (
-        target.targetExecutionId !== undefined &&
-        currentStage.executionId !== undefined &&
-        currentStage.executionId !== target.targetExecutionId
-      ) {
-        return undefined;
-      }
-      if (
-        currentStage.settlement === 'pending' ||
-        currentStage.settlement === 'stopped' ||
-        currentStage.settlement === 'cancelled_pre_exec' ||
-        currentStage.deliveryStatus === 'delivered'
-      ) {
         return undefined;
       }
 
@@ -968,28 +1053,49 @@ class SecretaryAppImpl implements SecretaryApp {
         this.#unreconciledStageErrors.has(worker.sessionId)
       );
 
-      let kind: SecretaryDeliveryKind = 'completed';
-      if (verificationStatus === 'interrupted') {
-        kind = 'interrupted';
-      } else if (verificationStatus === 'aborted') {
-        kind = 'aborted';
-      } else if (
-        verificationStatus === 'failed' ||
-        verificationStatus === 'unverified_no_result' ||
-        verificationStatus === 'unsettled_unknown'
-      ) {
-        kind = 'failed';
-      } else if (
-        (worker.autoFollowUpCount ?? 0) >= this.#maxAutoFollowUps &&
-        currentStage.toolFailures.length > 0
-      ) {
-        kind = 'partial';
-      }
-
+      const hasVerifiedOutput =
+        verificationStatus === 'available_goal_result' ||
+        verificationStatus === 'available_assistant_output';
       const inspected =
         inspectedInTurn ||
         (currentStage.executionId !== undefined &&
           currentStage.inspectedExecutionId === currentStage.executionId);
+
+      let kind: SecretaryDeliveryKind;
+      let summary: string;
+
+      if (!hasVerifiedOutput) {
+        kind =
+          verificationStatus === 'interrupted'
+            ? 'interrupted'
+            : verificationStatus === 'aborted'
+              ? 'aborted'
+              : 'failed';
+        summary = buildFactualDeliverySummary({
+          title: worker.title,
+          stageVersion: currentStage.stageVersion,
+          verificationStatus,
+          stage: currentStage,
+          ...(reviewNote !== undefined ? { reviewNote } : {}),
+        });
+      } else if (!inspected || reviewFailed || reviewSilent) {
+        kind = 'partial';
+        summary = buildFactualDeliverySummary({
+          title: worker.title,
+          stageVersion: currentStage.stageVersion,
+          verificationStatus,
+          stage: currentStage,
+          ...(reviewNote !== undefined ? { reviewNote } : {}),
+        });
+      } else {
+        kind =
+          (worker.autoFollowUpCount ?? 0) >= this.#maxAutoFollowUps &&
+          currentStage.toolFailures.length > 0
+            ? 'partial'
+            : 'completed';
+        summary = rawText;
+      }
+
       const now = new Date().toISOString();
       const deliveryEventId = `dlv-${randomUUID()}`;
       const record: SecretaryDeliveryRecord = {
@@ -1004,7 +1110,7 @@ class SecretaryAppImpl implements SecretaryApp {
           : {}),
         ...(currentStage.resultId !== undefined ? { resultId: currentStage.resultId } : {}),
         kind,
-        summary: text,
+        summary,
         verificationStatus,
         inspected,
         deliveredAt: now,
@@ -2697,6 +2803,23 @@ class SecretaryAppImpl implements SecretaryApp {
               `BACKGROUND_REVIEW turn for "${activeTurn.targetSessionId}" cannot send instructions to unrelated session "${worker.sessionId}".`
             );
           }
+          const pendingTarget = this.#pendingReviewTargets.get(activeTurn.deliveryId);
+          const validity = evaluateReviewTargetValidity({
+            worker,
+            targetStageVersion: activeTurn.targetStageVersion,
+            targetStageDeliveryId:
+              pendingTarget?.targetStageDeliveryId ?? getCurrentStage(worker)?.deliveryId ?? '',
+            ...(activeTurn.targetExecutionId !== undefined
+              ? { targetExecutionId: activeTurn.targetExecutionId }
+              : {}),
+            isStopping: this.#stoppingWorkers.has(worker.sessionId),
+          });
+          if (!validity.valid) {
+            throw new SecretaryError(
+              validity.reason === 'work_stopped' ? 'WORK_STOPPED' : 'STAGE_CONFLICT',
+              `BACKGROUND_REVIEW target for "${worker.title}" (${worker.sessionId}) is no longer valid (${validity.reason}); refusing to send follow-up.`
+            );
+          }
           const used = worker.autoFollowUpCount ?? 0;
           if (used >= this.#maxAutoFollowUps) {
             throw new SecretaryError(
@@ -2944,28 +3067,16 @@ class SecretaryAppImpl implements SecretaryApp {
       const targetSummary = workers.find((w) => w.sessionId === reviewTarget.targetSessionId);
       const items: TransientContextItem[] = [buildTurnAuthorityContext('background_review')];
       if (targetSummary) {
-        let isStale = false;
-        let staleReason: string | undefined;
-        if (
-          targetSummary.workStatus === 'stopped' ||
-          this.#stoppingWorkers.has(targetSummary.sessionId)
-        ) {
-          isStale = true;
-          staleReason = 'work_stopped';
-        } else if (targetSummary.stageVersion !== reviewTarget.targetStageVersion) {
-          isStale = true;
-          staleReason = 'stage_superseded';
-        } else if (targetSummary.deliveryStatus === 'delivered') {
-          isStale = true;
-          staleReason = 'already_delivered';
-        } else if (
-          reviewTarget.targetExecutionId !== undefined &&
-          targetSummary.settledExecutionId !== undefined &&
-          targetSummary.settledExecutionId !== reviewTarget.targetExecutionId
-        ) {
-          isStale = true;
-          staleReason = 'execution_changed';
-        }
+        const rawWorker = this.#store.getSnapshot().workers[reviewTarget.targetSessionId];
+        const validity = evaluateReviewTargetValidity({
+          worker: rawWorker,
+          targetStageVersion: reviewTarget.targetStageVersion,
+          targetStageDeliveryId: reviewTarget.targetStageDeliveryId,
+          ...(reviewTarget.targetExecutionId !== undefined
+            ? { targetExecutionId: reviewTarget.targetExecutionId }
+            : {}),
+          isStopping: this.#stoppingWorkers.has(reviewTarget.targetSessionId),
+        });
         items.push(
           buildReviewTargetContext({
             worker: targetSummary,
@@ -2973,8 +3084,8 @@ class SecretaryAppImpl implements SecretaryApp {
             ...(reviewTarget.targetExecutionId !== undefined
               ? { targetExecutionId: reviewTarget.targetExecutionId }
               : {}),
-            isStale,
-            ...(staleReason !== undefined ? { staleReason } : {}),
+            isStale: !validity.valid,
+            ...(!validity.valid ? { staleReason: validity.reason } : {}),
           })
         );
       }
@@ -3372,7 +3483,9 @@ async function reconcilePendingStagesOnOpen(params: {
         )
       );
 
-      const nextSettlement: SecretaryStageSettlementStatus =
+      const isStoppedWork =
+        worker.workStatus === 'stopped' || currentStage.settlement === 'stopped';
+      const runtimeSettlement: SecretaryStageSettlementStatus =
         summary.status === 'interrupted' || finalTrace.interrupted
           ? 'interrupted'
           : !finalTrace.settled
@@ -3380,6 +3493,10 @@ async function reconcilePendingStagesOnOpen(params: {
             : !finalTrace.executed
               ? 'cancelled_pre_exec'
               : 'settled';
+      // Never resurrect a stopped stage back to settled on reopen; preserve stopped qualification.
+      const nextSettlement: SecretaryStageSettlementStatus = isStoppedWork
+        ? 'stopped'
+        : runtimeSettlement;
 
       const targetResultId =
         nextSettlement === 'settled' ? finalTrace.goalSettlement?.resultId : undefined;
@@ -3417,8 +3534,9 @@ async function reconcilePendingStagesOnOpen(params: {
             outcome: finalTrace.outcome,
             ...(finalTrace.stopReason !== undefined ? { stopReason: finalTrace.stopReason } : {}),
             ...(finalTrace.errorCode !== undefined ? { errorCode: finalTrace.errorCode } : {}),
-            reasonCode:
-              summary.status === 'interrupted' && !finalTrace.interrupted
+            reasonCode: isStoppedWork
+              ? (currentStage.reasonCode ?? 'stopped')
+              : summary.status === 'interrupted' && !finalTrace.interrupted
                 ? 'reconciled_runtime_interrupted'
                 : finalTrace.reasonCode,
             assistantEntryIds: targetEntries,
@@ -3445,6 +3563,9 @@ async function reconcilePendingStagesOnOpen(params: {
     }
 
     // anchorIdx < 0: currentStage's trace is absent from the 64-entry trace ring buffer.
+    if (worker.workStatus === 'stopped' || currentStage.settlement === 'stopped') {
+      continue;
+    }
     if (currentStage.settlement === 'pending') {
       updates.push({
         sessionId: worker.sessionId,
@@ -3575,6 +3696,24 @@ async function reconcilePendingStagesOnOpen(params: {
           ...((upd.patch.settledAt ?? cur.settledAt) !== undefined
             ? { settledAt: upd.patch.settledAt ?? cur.settledAt }
             : {}),
+          // Always preserve Secretary business facts across Runtime reconciliation.
+          ...(cur.requirementRevision !== undefined
+            ? { requirementRevision: cur.requirementRevision }
+            : {}),
+          ...(cur.effectiveRequirement !== undefined
+            ? { effectiveRequirement: cur.effectiveRequirement }
+            : {}),
+          ...(cur.triggerSource !== undefined ? { triggerSource: cur.triggerSource } : {}),
+          ...(cur.stoppedAt !== undefined ? { stoppedAt: cur.stoppedAt } : {}),
+          ...(cur.stoppedReason !== undefined ? { stoppedReason: cur.stoppedReason } : {}),
+          ...(cur.inspectedExecutionId !== undefined
+            ? { inspectedExecutionId: cur.inspectedExecutionId }
+            : {}),
+          ...(cur.inspectedAt !== undefined ? { inspectedAt: cur.inspectedAt } : {}),
+          ...(cur.deliveryStatus !== undefined ? { deliveryStatus: cur.deliveryStatus } : {}),
+          ...(cur.deliveredAt !== undefined ? { deliveredAt: cur.deliveredAt } : {}),
+          ...(cur.deliveredKind !== undefined ? { deliveredKind: cur.deliveredKind } : {}),
+          ...(cur.deliveryEventId !== undefined ? { deliveryEventId: cur.deliveryEventId } : {}),
         };
         nextStages[idx] = nextBase;
         draft.workers[upd.sessionId] = {

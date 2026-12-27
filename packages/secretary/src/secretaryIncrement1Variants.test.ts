@@ -244,6 +244,14 @@ describe('[Contract Variants / Increment 1] Queued review withdrawal, goalAutoCo
             await sendWireText(ctx, api, ['BAD_A']);
             return;
           }
+          if (toolOutputs.length === 0) {
+            await sendWireToolCall(ctx, api, {
+              id: 'q2_rb',
+              name: 'session_read',
+              args: { sessionId: workerBId, view: 'result' },
+            });
+            return;
+          }
           await sendWireText(ctx, api, ['GOOD_B']);
           return;
         }

@@ -24,12 +24,12 @@
 
 ## Secretary Model Tools (Increment 1)
 
-1. `session_create` *(user-turn only)*: Create and asynchronously dispatch a new managed Worker session (returns immediately upon queue/start acceptance; never waits for Worker completion inside the tool).
+1. `session_create` _(user-turn only)_: Create and asynchronously dispatch a new managed Worker session (returns immediately upon queue/start acceptance; never waits for Worker completion inside the tool).
 2. `session_send`: Send a follow-up instruction asynchronously to an existing managed Worker session. In a `BACKGROUND_REVIEW` turn, allowed only for the target work within `maxAutoFollowUps` while preserving the trusted `effectiveRequirement` and `originalUserRequest`.
 3. `session_list`: Bounded read-only lookup/filtering of managed works by title, request, sequence, or `sessionId`.
 4. `session_read`: Unified read-only inspection of authorized sessions (`view="result"` default for host-verified current-stage outcome, `toolFailures`, and requirement; `view="status"` without waking; `view="messages"` with `beforeEntryId` or `aroundEntryId` for adjacent context; `view="message"` with `entryId` + `offset` for truncation continuation; `view="traces"` for execution traces).
 5. `session_search`: On-demand read-only keyword search across authorized visible history, including pre-compaction main session entries and managed worker sessions, excluding current prompt self-hits and tagging source/trust (`main_session`, `worker_session`, `background_event`).
-6. `session_control` *(user-turn only)*: Scoped control for one managed work: `action="stop_execution"` (exact active `executionId`, preserves queued items), `action="withdraw_delivery"` (cancels one queued `deliveryId`), or `action="stop_work"` (stops active run, queued deliveries, queued background reviews, and active Goal for that work only).
+6. `session_control` _(user-turn only)_: Scoped control for one managed work: `action="stop_execution"` (exact active `executionId`, preserves queued items), `action="withdraw_delivery"` (cancels one queued `deliveryId`), or `action="stop_work"` (stops active run, queued deliveries, queued background reviews, and active Goal for that work only).
 
 ## Event-Driven Background Review & Silent Delivery
 

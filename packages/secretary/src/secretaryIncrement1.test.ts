@@ -621,6 +621,14 @@ describe('[Contract / Increment 1] Event-driven review, NO_REPLY silence, author
             return;
           }
           if (userText.includes(`sessionId: ${workerBId}`)) {
+            if (toolOutputs.length === 0) {
+              await sendWireToolCall(ctx, api, {
+                id: 'lb_read',
+                name: 'session_read',
+                args: { sessionId: workerBId, view: 'result' },
+              });
+              return;
+            }
             await sendWireText(ctx, api, ['FRESH_B_DELIVERED']);
             return;
           }
@@ -1027,6 +1035,6 @@ describe('[Contract / Increment 1] Event-driven review, NO_REPLY silence, author
     expect(dlv[0]?.kind).toBe('failed');
     expect(dlv[0]?.verificationStatus).toBe('failed');
     expect(dlv[0]?.inspected).toBe(true);
-    expect(dlv[0]?.summary).toContain('任务失败');
+    expect(dlv[0]?.summary).toContain('执行失败');
   });
 });
