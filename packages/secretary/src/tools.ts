@@ -103,6 +103,8 @@ export type SessionReadToolResult =
         readonly workStatus: SecretaryWorkResultView['workStatus'];
         readonly verificationStatus: SecretaryWorkResultView['verificationStatus'];
         readonly deliveryStatus: SecretaryWorkResultView['deliveryStatus'];
+        readonly inspectionScope?: 'none' | 'preview' | 'full';
+        readonly truncated?: boolean;
       };
       readonly result: SecretaryWorkResultView;
     }
@@ -736,7 +738,8 @@ export function createSecretaryTools(
             type: 'string',
             minLength: 1,
             maxLength: 16000,
-            description: 'Clear deliverable-oriented instructions for the worker session.',
+            description:
+              'Clear deliverable-oriented instructions scoped to this single work (include shared constraints; does not expand raw user authorization).',
           },
           capabilityProfileRef: {
             type: 'string',
@@ -916,7 +919,7 @@ export function createSecretaryTools(
       name: 'session_read',
       label: 'Read Session',
       description:
-        'Read-only inspection of an authorized session (managed worker or main session). Supports view="result" (default: host-verified current-stage outcome, toolFailures, and requirement), view="status" (metadata without waking), view="messages" (paginated visible history with beforeEntryId or aroundEntryId for adjacent context), view="message" (read continuation chunk by entryId + offset for truncated text), and view="traces" (execution traces).',
+        'Read-only inspection of an authorized session (managed worker or main session). view="result" (default) returns host-verified current-stage outcome, toolFailures, and requirement (may truncate long text — continue via view="message" with offset to verify full output); view="status" returns metadata without waking; view="messages" (beforeEntryId / aroundEntryId) and view="message" (entryId + offset) inspect visible history and also count toward current-stage verification when they cover the full current output; view="traces" returns byte-bounded paginated JSON.',
       parameters: {
         type: 'object',
         properties: {
@@ -1226,7 +1229,7 @@ export function createSecretaryTools(
       name: 'session_answer',
       label: 'Answer Worker Question',
       description:
-        'Deliver a business answer to one specific open worker question (bound to questionId) so the original session continues once under its current requirement. Business answers never grant approvals or new permissions. Rejects stopped, expired, superseded, or already-answered questions; holds safely without waking if paused. In BACKGROUND_REVIEW, only source="secretary" is allowed for the target open question.',
+        'Deliver a business answer to one specific open worker question (bound to questionId) so the original session continues once under its current requirement. Business answers never grant approvals or new permissions. Autonomous answers (source="secretary") are tracked separately from rework follow-ups (both bounded by maxAutoFollowUps). Rejects stopped, expired, superseded, or already-answered questions; holds safely without waking if paused (compatible additive supplements keep open questions answerable). In BACKGROUND_REVIEW, only source="secretary" is allowed for the target open question.',
       parameters: {
         type: 'object',
         properties: {

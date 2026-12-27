@@ -628,6 +628,9 @@ function validateStageRecord(
       ? { inspectedExecutionId: raw.inspectedExecutionId }
       : {}),
     ...(typeof raw.inspectedAt === 'string' ? { inspectedAt: raw.inspectedAt } : {}),
+    ...(raw.inspectedLevel === 'preview' || raw.inspectedLevel === 'full'
+      ? { inspectedLevel: raw.inspectedLevel }
+      : {}),
     ...(typeof raw.deliveryStatus === 'string' &&
     VALID_DELIVERY_STATUSES.has(raw.deliveryStatus as SecretaryDeliveryStatus)
       ? { deliveryStatus: raw.deliveryStatus as SecretaryDeliveryStatus }
@@ -888,6 +891,11 @@ function validateWorkerRecord(
     Number.isSafeInteger(raw.autoFollowUpCount) &&
     raw.autoFollowUpCount >= 0
       ? { autoFollowUpCount: raw.autoFollowUpCount }
+      : {}),
+    ...(typeof raw.autoAnswerCount === 'number' &&
+    Number.isSafeInteger(raw.autoAnswerCount) &&
+    raw.autoAnswerCount >= 0
+      ? { autoAnswerCount: raw.autoAnswerCount }
       : {}),
     ...(raw.lastDelivery !== undefined
       ? {

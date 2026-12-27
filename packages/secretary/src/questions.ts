@@ -121,7 +121,7 @@ export function buildWorkerAskUserTool(callbacks: WorkerQuestionCallbacks): Host
       name: WORKER_ASK_USER_TOOL_NAME,
       label: 'Ask Business Question',
       description:
-        'Ask a concrete business clarification question routed to the Secretary (never request tool approvals or extra permissions). When the user explicitly reserved a decision or asked to be asked before proceeding, ask the decision directly without adding a self-authorized "defer/neutral first" option. After calling this tool, stop guessing and finish your current turn politely awaiting the answer.',
+        'Ask a concrete business clarification question routed to the Secretary (never request tool approvals or extra permissions). When the user explicitly reserved a decision or asked to be asked before proceeding, ask the decision itself concisely without inventing a self-authorized workaround option to bypass the user choice. Only one open question is held per work at a time. After calling this tool, stop guessing and finish your current turn awaiting the answer.',
       parameters: {
         type: 'object',
         properties: {
@@ -227,6 +227,38 @@ export function expireOpenQuestions(
     return q;
   });
   return changed ? next : [...existing];
+}
+
+/**
+ * Checks whether an open question raised on an earlier requirementRevision remains valid after
+ * additive `supplement` updates (no `revise` occurred between the question revision and current).
+ */
+export function isQuestionCompatibleWithRevision(
+  worker: PersistedManagedWorkerRecord,
+  question: PersistedWorkerQuestion,
+  currentStageVersion: number,
+  currentReqRev: number
+): boolean {
+  if (question.stageVersion !== currentStageVersion) {
+    return false;
+  }
+  if (question.requirementRevision === currentReqRev) {
+    return true;
+  }
+  if (question.requirementRevision > currentReqRev) {
+    return false;
+  }
+  const history = worker.requirementHistory;
+  if (!history || history.length === 0) {
+    return false;
+  }
+  const intervening = history.filter(
+    (entry) => entry.revision > question.requirementRevision && entry.revision <= currentReqRev
+  );
+  if (intervening.length === 0) {
+    return false;
+  }
+  return intervening.every((entry) => entry.mode === 'supplement');
 }
 
 export function buildBusinessAnswerMessage(params: {

@@ -124,6 +124,8 @@ export type SecretaryDeliveryKind =
 
 export type SecretaryDeliveryStatus = 'undelivered' | 'delivered';
 
+export type SecretaryInspectionScope = 'none' | 'preview' | 'full';
+
 export interface SecretaryDeliverySource {
   readonly sessionId: string;
   readonly assignmentSeq: number;
@@ -134,6 +136,7 @@ export interface SecretaryDeliverySource {
   readonly resultId?: string;
   readonly verificationStatus: SecretaryVerificationStatus;
   readonly inspected: boolean;
+  readonly inspectionScope?: SecretaryInspectionScope;
 }
 
 export interface PersistedDeliveryBundle {
@@ -171,6 +174,7 @@ export interface SecretaryDeliveryRecord {
   readonly summary: string;
   readonly verificationStatus: SecretaryVerificationStatus;
   readonly inspected: boolean;
+  readonly inspectionScope?: SecretaryInspectionScope;
   readonly deliveredAt: string;
 }
 
@@ -259,6 +263,7 @@ export interface PersistedWorkerStageRecord {
   readonly stoppedReason?: string;
   readonly inspectedExecutionId?: string;
   readonly inspectedAt?: string;
+  readonly inspectedLevel?: 'preview' | 'full';
   readonly deliveryStatus?: SecretaryDeliveryStatus;
   readonly deliveredAt?: string;
   readonly deliveredKind?: SecretaryDeliveryKind;
@@ -287,6 +292,7 @@ export interface PersistedManagedWorkerRecord {
   readonly stoppedAt?: string;
   readonly stoppedReason?: string;
   readonly autoFollowUpCount?: number;
+  readonly autoAnswerCount?: number;
   readonly lastDelivery?: SecretaryDeliveryRecord;
   readonly stages: readonly PersistedWorkerStageRecord[];
 }
@@ -372,6 +378,7 @@ export interface SecretaryWorkerSummary {
   readonly stageVersion: number;
   readonly requirementRevision: number;
   readonly effectiveRequirement: string;
+  readonly scopedRequirement?: string;
   readonly requirementHistory: readonly PersistedRequirementHistoryEntry[];
   readonly hasPendingDispatch: boolean;
   readonly pendingRequirementRevision?: number;
@@ -384,6 +391,7 @@ export interface SecretaryWorkerSummary {
   readonly stoppedReason?: string;
   readonly autoFollowUpCount: number;
   readonly maxAutoFollowUps: number;
+  readonly autoAnswerCount?: number;
   readonly deliveryStatus: SecretaryDeliveryStatus;
   readonly lastDelivery?: SecretaryDeliveryRecord;
   readonly originalUserRequest: string;
