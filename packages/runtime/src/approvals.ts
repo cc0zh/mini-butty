@@ -42,6 +42,7 @@ import type {
 
 export const APPROVALS_FILENAME = 'approvals.json';
 export const DEFAULT_APPROVAL_TIMEOUT_MS = 60_000;
+export const MAX_APPROVAL_TIMEOUT_MS = 24 * 60 * 60 * 1_000;
 const MAX_DISPLAY_TEXT_CODE_POINTS = 512;
 const MAX_ARGS_PREVIEW_CODE_POINTS = 1024;
 const MAX_SETTLED_APPROVAL_IDS = 256;
@@ -162,10 +163,15 @@ function validateRequirement(value: unknown, context: string): ToolApprovalRequi
 }
 
 function validateTimeoutMs(value: unknown, context: string): number {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+  if (
+    typeof value !== 'number' ||
+    !Number.isSafeInteger(value) ||
+    value < 1 ||
+    value > MAX_APPROVAL_TIMEOUT_MS
+  ) {
     throw new RuntimeError(
       'INVALID_CONFIG',
-      `Invalid ${context}: expected a positive safe integer >= 1.`
+      `Invalid ${context}: expected a positive safe integer between 1 and ${MAX_APPROVAL_TIMEOUT_MS}.`
     );
   }
   return value;
@@ -647,7 +653,16 @@ export class SerializedApprovalRuleStore {
     return outcome;
   }
 
-  listRules(filter?: ListApprovalRulesFilter): readonly PersistedApprovalRule[] {
+  listRules(
+    filter?: ListApprovalRulesFilter,
+    options?: {
+      readonly verifySessionSlotOwnership?: (
+        sessionId: string,
+        projectId: string,
+        workspace?: string
+      ) => { readonly isOpening: boolean };
+    }
+  ): readonly PersistedApprovalRule[] {
     if (this.#closed) {
       throw new RuntimeError('RUNTIME_CLOSED', 'SessionRuntime has been closed.');
     }
@@ -686,6 +701,24 @@ export class SerializedApprovalRuleStore {
         );
       }
       toolName = filter.toolName;
+    }
+
+    if (sessionId !== undefined) {
+      if (projectId === undefined) {
+        throw new RuntimeError(
+          'INVALID_IDENTITY',
+          'projectId is required when filtering listApprovalRules by sessionId.'
+        );
+      }
+      const slotInfo = options?.verifySessionSlotOwnership?.(sessionId, projectId, workspace);
+      const record = this.#getIndexSnapshot().sessions[sessionId];
+      if (!record) {
+        if (slotInfo?.isOpening) {
+          return Object.freeze([]);
+        }
+        throw new RuntimeError('SESSION_NOT_FOUND', `Session "${sessionId}" was not found.`);
+      }
+      verifySessionOwnership(record, projectId, workspace);
     }
 
     const filtered = this.#cached.rules.filter((rule) => {
@@ -1043,13 +1076,7 @@ export class SessionApprovalCoordinator {
         if (typeof classification.allowAlways !== 'boolean') {
           return { approved: false, waited: false, code: 'POLICY_ERROR' };
         }
-        if (staticRule?.allowAlways === false) {
-          allowAlwaysOptIn = false;
-        } else if (staticRule?.allowAlways === true) {
-          allowAlwaysOptIn = classification.allowAlways;
-        } else {
-          allowAlwaysOptIn = classification.allowAlways;
-        }
+        allowAlwaysOptIn = staticRule?.allowAlways === true && classification.allowAlways;
       }
       if (classification.timeoutMs !== undefined) {
         if (
@@ -1059,7 +1086,11 @@ export class SessionApprovalCoordinator {
         ) {
           return { approved: false, waited: false, code: 'POLICY_ERROR' };
         }
-        effectiveTimeoutMs = classification.timeoutMs;
+        effectiveTimeoutMs = Math.min(
+          effectiveTimeoutMs,
+          MAX_APPROVAL_TIMEOUT_MS,
+          classification.timeoutMs
+        );
       }
       if (classification.impact !== undefined) {
         if (

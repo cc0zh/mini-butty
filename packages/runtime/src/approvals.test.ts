@@ -26,6 +26,7 @@ import {
 } from '@mini-butty/engine/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  MAX_APPROVAL_TIMEOUT_MS,
   normalizeRuntimeApprovalConfig,
   readAndValidateApprovalsFile,
   SerializedApprovalRuleStore,
@@ -1237,7 +1238,7 @@ describe('[Runtime Contract] M3.2 Permission & Approval end-to-end', () => {
     expect((await runB).text).toBe('RUN_B_DONE');
 
     // Revoke sA rule so call_swap prompts, then simulate symlink target change while waiting!
-    const rules = await runtime.listApprovalRules({ sessionId: 's-sec-a' });
+    const rules = await runtime.listApprovalRules({ projectId: 'proj-sec', sessionId: 's-sec-a' });
     expect(rules).toHaveLength(1);
     const firstRule = requireDefined(rules[0], 'firstRule');
     expect(
@@ -1358,7 +1359,7 @@ describe('[Runtime Contract] M3.2 Permission & Approval end-to-end', () => {
 
     const rt = await createSessionRuntime({ dataDir: env.dataDir });
     runtimes.push(rt);
-    expect(await rt.listApprovalRules({ sessionId: 's-sub-1' })).toEqual([]);
+    expect(await rt.listApprovalRules({ projectId: 'proj-sub', sessionId: 's-sub-1' })).toEqual([]);
     const scope = createReadResourceScope({ directories: [dirA] });
     const reopened = await rt.openSession({
       sessionId: 's-sub-1',
@@ -1454,7 +1455,7 @@ describe('[Runtime Contract] M3.2 Permission & Approval end-to-end', () => {
 
     // Must NOT have executed fileA or saved any rule!
     expect(openSpy).toHaveBeenCalledTimes(0);
-    expect(await rt.listApprovalRules({ sessionId: 's-wf' })).toEqual([]);
+    expect(await rt.listApprovalRules({ projectId: 'proj-wf', sessionId: 's-wf' })).toEqual([]);
     expect(session.getPendingApprovals()).toHaveLength(1);
 
     // Clean up dir and deny cleanly
@@ -1506,7 +1507,7 @@ describe('[Runtime Contract] M3.2 Permission & Approval end-to-end', () => {
     const id2 = await withTimeout(asked2.promise, 5_000, 'seed rf');
     await s2.resolveApproval({ approvalId: id2, decision: 'allow_always' });
     await r2;
-    const rules2 = await rt2.listApprovalRules({ sessionId: 's-rf' });
+    const rules2 = await rt2.listApprovalRules({ projectId: 'proj-rf', sessionId: 's-rf' });
     expect(rules2).toHaveLength(1);
 
     // Block atomic rename on approvals.json? Replace approvals.json directory? No, chmod on POSIX or verify WRITE_FAILED via replacing parent or file lock; on Windows replacing approvals.json with read-only? Wait: renameSync overwrites read-only? Let's check: on Windows chmod doesn't block rename, instead test corrupt approvals.json on reopen!
@@ -1731,6 +1732,197 @@ describe('[Runtime Contract] M3.2 Permission & Approval end-to-end', () => {
     // Whichever won the synchronous turn before await: either resolved false or if resolved synchronously before abort, verify consistent state:
     // Actually resolveApproval enters verifyBinding (async!) BEFORE tryMutate, so abort() cancels it BEFORE tryMutate writes!
     expect(resolveRaceRes.resolved).toBe(false);
-    expect(await rt.listApprovalRules({ sessionId: 's-reent' })).toEqual([]);
+    expect(await rt.listApprovalRules({ projectId: 'proj-re', sessionId: 's-reent' })).toEqual([]);
   });
+
+  it('[Contract / Approval Query Boundaries] enforces projectId & session ownership in listApprovalRules and static MAX_APPROVAL_TIMEOUT_MS', async () => {
+    expect(() =>
+      normalizeRuntimeApprovalConfig({ defaultTimeoutMs: MAX_APPROVAL_TIMEOUT_MS + 1 })
+    ).toThrow(RuntimeError);
+    expect(() =>
+      normalizeRuntimeApprovalConfig({
+        tools: { read_text_file: { timeoutMs: MAX_APPROVAL_TIMEOUT_MS + 1 } },
+      })
+    ).toThrow(RuntimeError);
+
+    const env = createIsolatedEnv('mb-m32-iso-');
+    cleanups.push(() => env.cleanup());
+    const dirA = join(env.root, 'dirA');
+    const dirB = join(env.root, 'dirB');
+    mkdirSync(dirA, { recursive: true });
+    mkdirSync(dirB, { recursive: true });
+    const fileA = join(dirA, 'a.txt');
+    const fileB = join(dirB, 'b.txt');
+    writeFileSync(fileA, 'A', 'utf8');
+    writeFileSync(fileB, 'B', 'utf8');
+
+    const server = await startMockMagpieServer(async (ctx) => {
+      const outputs = getWireToolOutputsSinceLastUser(ctx, 'openai-completions');
+      if (outputs.length === 0) {
+        const path = JSON.stringify(ctx.request.body).includes('READ_A') ? fileA : fileB;
+        await sendWireToolCall(ctx, 'openai-completions', {
+          id: `call_iso_${ctx.request.id}`,
+          name: READ_TEXT_FILE_TOOL_NAME,
+          args: { path },
+        });
+        return;
+      }
+      await sendWireText(ctx, 'openai-completions', ['ISO_OK']);
+    });
+    servers.push(server);
+
+    const rt = await createSessionRuntime({ dataDir: env.dataDir });
+    runtimes.push(rt);
+
+    const askedA = createDeferred<string>();
+    const askedB = createDeferred<string>();
+    rt.subscribe({}, (e) => {
+      if (e.type === 'approval_requested') {
+        if (e.sessionId === 's-iso-a') askedA.resolve(e.approvalId);
+        if (e.sessionId === 's-iso-b') askedB.resolve(e.approvalId);
+      }
+    });
+
+    const sA = await rt.createSession({
+      sessionId: 's-iso-a',
+      project: { projectId: 'proj-iso-a', workspace: '/virtual/iso-a' },
+      magpie: {
+        baseUrl: server.baseUrl,
+        api: 'openai-completions',
+        modelId: 'mock-model',
+        apiKey: 'mock-key',
+      },
+      tools: [createReadTextFileTool({ scope: createReadResourceScope({ files: [fileA] }) })],
+      policy: { allowedTools: [READ_TEXT_FILE_TOOL_NAME] },
+      approval: { tools: { [READ_TEXT_FILE_TOOL_NAME]: { mode: 'prompt', allowAlways: true } } },
+    });
+    const sB = await rt.createSession({
+      sessionId: 's-iso-b',
+      project: { projectId: 'proj-iso-b', workspace: '/virtual/iso-b' },
+      magpie: {
+        baseUrl: server.baseUrl,
+        api: 'openai-completions',
+        modelId: 'mock-model',
+        apiKey: 'mock-key',
+      },
+      tools: [createReadTextFileTool({ scope: createReadResourceScope({ files: [fileB] }) })],
+      policy: { allowedTools: [READ_TEXT_FILE_TOOL_NAME] },
+      approval: { tools: { [READ_TEXT_FILE_TOOL_NAME]: { mode: 'prompt', allowAlways: true } } },
+    });
+
+    const rA = sA.send('READ_A');
+    const idA = await withTimeout(askedA.promise, 5_000, 'askedA');
+    await sA.resolveApproval({ approvalId: idA, decision: 'allow_always' });
+    await rA;
+
+    const rB = sB.send('READ_B');
+    const idB = await withTimeout(askedB.promise, 5_000, 'askedB');
+    await sB.resolveApproval({ approvalId: idB, decision: 'allow_always' });
+    await rB;
+
+    // Missing projectId when filtering by sessionId -> INVALID_IDENTITY
+    await expect(rt.listApprovalRules({ sessionId: 's-iso-a' })).rejects.toMatchObject({
+      code: 'INVALID_IDENTITY',
+    });
+    // Cross-project enumeration -> PROJECT_MISMATCH
+    await expect(
+      rt.listApprovalRules({ projectId: 'proj-iso-b', sessionId: 's-iso-a' })
+    ).rejects.toMatchObject({
+      code: 'PROJECT_MISMATCH',
+    });
+    // Wrong workspace -> WORKSPACE_MISMATCH
+    await expect(
+      rt.listApprovalRules({
+        projectId: 'proj-iso-a',
+        sessionId: 's-iso-a',
+        workspace: '/virtual/wrong-ws',
+      })
+    ).rejects.toMatchObject({
+      code: 'WORKSPACE_MISMATCH',
+    });
+    // Unknown session -> SESSION_NOT_FOUND
+    await expect(
+      rt.listApprovalRules({ projectId: 'proj-iso-a', sessionId: 's-does-not-exist' })
+    ).rejects.toMatchObject({
+      code: 'SESSION_NOT_FOUND',
+    });
+
+    // Authorized queries return only owned session's rules
+    const rulesA = await rt.listApprovalRules({
+      projectId: 'proj-iso-a',
+      sessionId: 's-iso-a',
+      workspace: '/virtual/iso-a',
+    });
+    expect(rulesA).toHaveLength(1);
+    expect(rulesA[0]?.projectId).toBe('proj-iso-a');
+    expect(rulesA[0]?.sessionId).toBe('s-iso-a');
+  });
+
+  for (const api of ['openai-completions', 'openai-responses'] as const) {
+    it(`(${api}) [Contract / Approval Classify Boundaries] blocks dynamic allowAlways without static opt-in and clamps oversized timeoutMs`, async () => {
+      const env = createIsolatedEnv(`mb-m32-classify-${api}-`);
+      cleanups.push(() => env.cleanup());
+      const fileA = join(env.root, 'probe.txt');
+      writeFileSync(fileA, 'PROBE_DATA', 'utf8');
+
+      const server = await startMockMagpieServer(async (ctx) => {
+        const outputs = getWireToolOutputsSinceLastUser(ctx, api);
+        if (outputs.length === 0) {
+          await sendWireToolCall(ctx, api, {
+            id: `call_cls_${ctx.request.id}`,
+            name: READ_TEXT_FILE_TOOL_NAME,
+            args: { path: fileA },
+          });
+          return;
+        }
+        await sendWireText(ctx, api, ['CLASSIFY_BOUNDED_OK']);
+      });
+      servers.push(server);
+
+      const rt = await createSessionRuntime({ dataDir: env.dataDir });
+      runtimes.push(rt);
+
+      const requestedEvents: Array<Extract<RuntimeEvent, { type: 'approval_requested' }>> = [];
+      let pendingAsk = createDeferred<Extract<RuntimeEvent, { type: 'approval_requested' }>>();
+      rt.subscribe({}, (e) => {
+        if (e.type === 'approval_requested') {
+          requestedEvents.push(e);
+          pendingAsk.resolve(e);
+        }
+      });
+
+      // Tool has NO static entry (only defaultMode: 'prompt'), yet classify tries to enable allowAlways: true
+      // and return an oversized timeoutMs exceeding both defaultTimeoutMs (5000) and Node 32-bit setTimeout limit!
+      const session = await rt.createSession({
+        sessionId: `s-cls-${api}`,
+        project: { projectId: 'proj-cls', workspace: '/virtual/cls' },
+        magpie: { baseUrl: server.baseUrl, api, modelId: 'mock-model', apiKey: 'mock-key' },
+        tools: [createReadTextFileTool({ scope: createReadResourceScope({ files: [fileA] }) })],
+        policy: { allowedTools: [READ_TEXT_FILE_TOOL_NAME] },
+        approval: {
+          defaultMode: 'prompt',
+          defaultTimeoutMs: 5_000,
+          classify: () => ({
+            allowAlways: true,
+            timeoutMs: 999_999_999_999,
+          }),
+        },
+      });
+
+      const run1 = session.send('Trigger classify without static opt-in');
+      const ev1 = await withTimeout(pendingAsk.promise, 5_000, 'ev1');
+      // Dynamic classify MUST NOT enable allowAlways without static opt-in
+      expect(ev1.allowAlwaysOptions).toEqual([]);
+      expect(ev1.allowedDecisions).not.toContain('allow_always');
+      // Dynamic classify MUST clamp oversized timeoutMs to static ceiling (5000ms)
+      expect(ev1.timeoutMs).toBe(5_000);
+      await expect(
+        session.resolveApproval({ approvalId: ev1.approvalId, decision: 'allow_always' })
+      ).rejects.toMatchObject({ code: 'APPROVAL_DECISION_FORBIDDEN' });
+      await session.resolveApproval({ approvalId: ev1.approvalId, decision: 'allow_once' });
+      const res1 = await run1;
+      expect(res1.text).toBe('CLASSIFY_BOUNDED_OK');
+      expect(requestedEvents).toHaveLength(1);
+    });
+  }
 });

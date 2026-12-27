@@ -1342,5 +1342,392 @@ describe('[Contract / M4.6.1] Follow-up delivery stale tracking, stage identity 
       ).toBe(true);
       expect(deliveries.length).toBeGreaterThanOrEqual(2);
     });
+
+    it(`(${api}) [Contract / Reopen Reconciliation] preserves externalWaitRequested & invalidatedReasonCode in reconcilePendingStagesOnOpen and settles pendingDispatch worker/review follow-ups without losing reviewer verdict`, async () => {
+      const env = createIsolatedEnv(`mb-sec-reconcile-${api}-`);
+      cleanups.push(() => env.cleanup());
+
+      let wWaitId = '';
+      let wStaleId = '';
+      let wPdWorkerId = '';
+      let wRevTargetId = '';
+      let fuPdReviewId = '';
+
+      const server = await startMockMagpieServer(async (ctx) => {
+        const model = ctx.request.body.model;
+        const userText = getLastWireUserText(ctx, api);
+        const toolOutputs = getWireToolOutputsSinceLastUser(ctx, api);
+
+        if (model === 'sec-rec') {
+          if (userText === 'SETUP_RECONCILE_WORKS') {
+            if (toolOutputs.length === 0) {
+              await sendWireToolCall(ctx, api, {
+                id: 'rec_d_wait',
+                name: 'delegate_work',
+                args: { title: 'Wait Work', taskBrief: 'REC_WAIT_TASK' },
+              });
+              return;
+            }
+            if (toolOutputs.length === 1) {
+              wWaitId = (JSON.parse(toolOutputs[0] ?? '{}') as { sessionId: string }).sessionId;
+              await sendWireToolCall(ctx, api, {
+                id: 'rec_d_stale',
+                name: 'delegate_work',
+                args: { title: 'Stale Work', taskBrief: 'REC_STALE_TASK' },
+              });
+              return;
+            }
+            if (toolOutputs.length === 2) {
+              wStaleId = (JSON.parse(toolOutputs[1] ?? '{}') as { sessionId: string }).sessionId;
+              await sendWireToolCall(ctx, api, {
+                id: 'rec_d_pdw',
+                name: 'delegate_work',
+                args: { title: 'PD Worker Work', taskBrief: 'REC_PD_WORKER_TASK' },
+              });
+              return;
+            }
+            if (toolOutputs.length === 3) {
+              wPdWorkerId = (JSON.parse(toolOutputs[2] ?? '{}') as { sessionId: string }).sessionId;
+              await sendWireToolCall(ctx, api, {
+                id: 'rec_d_revt',
+                name: 'delegate_work',
+                args: { title: 'Review Target Work', taskBrief: 'REC_REV_TARGET_TASK' },
+              });
+              return;
+            }
+            wRevTargetId = (JSON.parse(toolOutputs[3] ?? '{}') as { sessionId: string }).sessionId;
+            await sendWireText(ctx, api, ['SETUP_WORKS_OK']);
+            return;
+          }
+
+          if (userText === 'CREATE_REVIEW_FU') {
+            if (toolOutputs.length === 0) {
+              await sendWireToolCall(ctx, api, {
+                id: 'rec_fu_rev',
+                name: 'follow_up_create',
+                args: {
+                  title: 'Review Target Output',
+                  action: 'review_work',
+                  targetSessionId: wRevTargetId,
+                  dependsOn: [{ kind: 'work', sessionId: wRevTargetId }],
+                  review: { reviewerProfileRef: 'basic', criteria: 'Verify target output' },
+                },
+              });
+              return;
+            }
+            fuPdReviewId = (JSON.parse(toolOutputs[0] ?? '{}') as { followUpId: string })
+              .followUpId;
+            await sendWireText(ctx, api, ['REVIEW_FU_CREATED']);
+            return;
+          }
+
+          await sendWireText(ctx, api, ['OK']);
+          return;
+        }
+
+        // Workers & reviewers
+        if (userText.includes('REC_WAIT_TASK')) {
+          if (toolOutputs.length === 0) {
+            await sendWireToolCall(ctx, api, {
+              id: 'rec_ask_1',
+              name: 'ask_user',
+              args: { question: 'Need confirmation before finishing?' },
+            });
+            return;
+          }
+          await sendWireText(ctx, api, ['WAITING_FOR_ANSWER']);
+          return;
+        }
+
+        if (userText.includes('REC_STALE_TASK')) {
+          if (toolOutputs.length === 0) {
+            await sendWireToolCall(ctx, api, {
+              id: 'rec_stale_done',
+              name: 'goal_complete',
+              args: { summary: 'Stale output that must remain invalidated.' },
+            });
+            return;
+          }
+          await sendWireText(ctx, api, ['STALE_OUTPUT_TEXT']);
+          return;
+        }
+
+        if (userText.includes('REC_PD_WORKER_TASK')) {
+          if (toolOutputs.length === 0) {
+            await sendWireToolCall(ctx, api, {
+              id: 'rec_pdw_done',
+              name: 'goal_complete',
+              args: { summary: 'PD worker output completed in runtime.' },
+            });
+            return;
+          }
+          await sendWireText(ctx, api, ['PD_WORKER_DONE']);
+          return;
+        }
+
+        if (userText.includes('REC_REV_TARGET_TASK')) {
+          if (toolOutputs.length === 0) {
+            await sendWireToolCall(ctx, api, {
+              id: 'rec_revt_done',
+              name: 'goal_complete',
+              args: { summary: 'Target deliverable ready for review.' },
+            });
+            return;
+          }
+          await sendWireText(ctx, api, ['REV_TARGET_DONE']);
+          return;
+        }
+
+        // Reviewer session (identified by submit_review_verdict prompt)
+        if (userText.includes('Verify target output')) {
+          if (toolOutputs.length === 0) {
+            await sendWireToolCall(ctx, api, {
+              id: 'rec_rev_pass',
+              name: 'submit_review_verdict',
+              args: { verdict: 'pass', summary: 'Verified cleanly by reviewer.' },
+            });
+            return;
+          }
+          await sendWireText(ctx, api, ['REVIEW_PASS_DONE']);
+          return;
+        }
+
+        await sendWireText(ctx, api, ['OK']);
+      });
+      servers.push(server);
+
+      const profiles: WorkerProfileRegistry = {
+        basic: {
+          goalDeclarationTools: true,
+          buildSessionCapabilities: () => ({ tools: [], policy: { allowedTools: [] } }),
+        },
+      };
+
+      const app1 = await createSecretaryApp({
+        dataDir: env.dataDir,
+        project: { projectId: 'proj-reconcile', workspace: env.workspace },
+        magpie: { baseUrl: server.baseUrl, api, modelId: 'sec-rec', apiKey: 'k' },
+        workerMagpie: { baseUrl: server.baseUrl, api, modelId: 'worker-rec', apiKey: 'k' },
+        workerProfiles: profiles,
+        defaultWorkerProfileRef: 'basic',
+        questionRouting: true,
+        proactiveFeedback: false,
+        followUps: true,
+      });
+      apps.push(app1);
+
+      await app1.send('SETUP_RECONCILE_WORKS');
+      await waitUntil(async () => {
+        const dWait = await app1.getWorkDetail(wWaitId);
+        const dStale = await app1.getWorkDetail(wStaleId);
+        const dPdW = await app1.getWorkDetail(wPdWorkerId);
+        const dRevT = await app1.getWorkDetail(wRevTargetId);
+        return (
+          dWait.stages[0]?.settlement === 'settled' &&
+          dStale.stages[0]?.settlement === 'settled' &&
+          dPdW.stages[0]?.settlement === 'settled' &&
+          dRevT.stages[0]?.settlement === 'settled'
+        );
+      }, 'all four worker stages settled');
+
+      await app1.send('CREATE_REVIEW_FU');
+      await waitUntil(async () => {
+        const fu = await app1.getFollowUp(fuPdReviewId);
+        return fu?.status === 'completed' && fu.reviewState?.status === 'passed';
+      }, 'review follow-up completed with pass verdict');
+
+      await app1.close();
+
+      // Mutate secretary.json to simulate all 4 crash windows right before reopen!
+      const storePath = join(env.dataDir, SECRETARY_STORE_FILENAME);
+      const rawStore = JSON.parse(readFileSync(storePath, 'utf8')) as SecretaryStoreFile;
+      const nowIso = new Date().toISOString();
+
+      // 2A-1: wWait stage 1 crashed while pending (even without externalWaitRequested on stage, runtime trace has it!)
+      const waitWork = rawStore.workers[wWaitId];
+      const waitStage0 = waitWork?.stages[0];
+      if (!waitWork || !waitStage0) {
+        throw new Error('Expected waitWork stage 0 to exist');
+      }
+      const {
+        settledAt: _wSettledAt,
+        resultId: _wResultId,
+        externalWaitRequested: _wExternalWaitRequested,
+        ...waitStageBase
+      } = waitStage0;
+      const crashedWaitStage = {
+        ...waitStageBase,
+        settlement: 'pending' as const,
+        assistantEntryIds: [] as string[],
+        toolFailures: [],
+      };
+
+      // 2A-2: wStale stage 1 crashed while pending with invalidatedReasonCode already stamped
+      const staleWork = rawStore.workers[wStaleId];
+      const staleStage0 = staleWork?.stages[0];
+      if (!staleWork || !staleStage0) {
+        throw new Error('Expected staleWork stage 0 to exist');
+      }
+      const { settledAt: _sSettledAt, resultId: _sResultId, ...staleStageBase } = staleStage0;
+      const crashedStaleStage = {
+        ...staleStageBase,
+        settlement: 'pending' as const,
+        assistantEntryIds: [] as string[],
+        toolFailures: [],
+        invalidatedReasonCode: 'upstream_revised' as const,
+        invalidatedReason: 'Upstream revised to v2 while running',
+        invalidatedByFollowUpId: 'fu_upstream_inv',
+        invalidatedByFollowUpVersion: 2,
+        invalidatedAt: nowIso,
+      };
+
+      // 2B-1: wPdWorker stage 1 completed in Runtime, but secretary.json crashed right after writing pendingDispatch
+      const pdWorkerWork = rawStore.workers[wPdWorkerId];
+      const pdWorkerStage0 = pdWorkerWork?.stages[0];
+      if (!pdWorkerWork || !pdWorkerStage0) {
+        throw new Error('Expected pdWorkerWork stage 0 to exist');
+      }
+      const fuPdWorkerId = 'fu_pd_worker_reconcile';
+      const crashedFuPdWorker = {
+        followUpId: fuPdWorkerId,
+        seq: 99,
+        version: 1,
+        title: 'Pending Dispatch Worker FollowUp',
+        action: 'delegate_worker' as const,
+        status: 'waiting' as const,
+        useGoal: true,
+        sourceUserRequest: 'SETUP_RECONCILE_WORKS',
+        dependsOn: [{ kind: 'work' as const, sessionId: wRevTargetId, boundRequirementVersion: 1 }],
+        taskBrief: 'REC_PD_WORKER_TASK',
+        workerProfileRef: 'basic',
+        targetSessionId: wPdWorkerId,
+        pendingDispatch: {
+          kind: 'worker' as const,
+          sessionId: wPdWorkerId,
+          ...(pdWorkerStage0.executionId !== undefined
+            ? { executionId: pdWorkerStage0.executionId }
+            : {}),
+          stageVersion: 1,
+          deliveryId: pdWorkerStage0.deliveryId,
+          createdAt: nowIso,
+        },
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      // 2B-2: fuPdReview crashed with pendingDispatch(kind:'review') after reviewer ran & recorded pass verdict
+      const existingFollowUps = rawStore.followUps ?? [];
+      const origReviewFu = existingFollowUps.find((f) => f.followUpId === fuPdReviewId);
+      const origReviewState = origReviewFu?.reviewState;
+      const origAttempt0 = origReviewState?.attempts[0];
+      const activeRevSessionId = origReviewState?.activeReviewerSessionId;
+      const activeRevExecId = origReviewState?.activeReviewerExecutionId;
+      const activeRevDeliveryId = origReviewState?.activeReviewerDeliveryId;
+      if (
+        !origReviewFu ||
+        !origReviewState ||
+        !origAttempt0 ||
+        !activeRevSessionId ||
+        !activeRevExecId ||
+        !activeRevDeliveryId
+      ) {
+        throw new Error('Expected origReviewFu with completed reviewState and attempt');
+      }
+      const { completedAt: _origCompletedAt, ...origReviewFuBase } = origReviewFu;
+      const {
+        activeReviewerSessionId: _rsId,
+        activeReviewerExecutionId: _reId,
+        activeReviewerDeliveryId: _rdId,
+        ...origReviewStateBase
+      } = origReviewState;
+      const crashedReviewFu = {
+        ...origReviewFuBase,
+        status: 'dispatched' as const,
+        pendingDispatch: {
+          kind: 'review' as const,
+          sessionId: activeRevSessionId,
+          executionId: activeRevExecId,
+          deliveryId: activeRevDeliveryId,
+          createdAt: nowIso,
+        },
+        reviewState: {
+          ...origReviewStateBase,
+          status: 'reviewing' as const,
+          pendingVerdict: {
+            reviewerSessionId: activeRevSessionId,
+            reviewerExecutionId: activeRevExecId,
+            candidateId: origAttempt0.candidateId,
+            candidateFingerprint: origAttempt0.candidateFingerprint,
+            verdict: 'pass' as const,
+            summary: 'Verified cleanly by reviewer.',
+            recordedAt: nowIso,
+          },
+          attempts: [],
+        },
+      };
+
+      const mutatedStore: SecretaryStoreFile = {
+        ...rawStore,
+        nextFollowUpSeq: 100,
+        workers: {
+          ...rawStore.workers,
+          [wWaitId]: { ...waitWork, stages: [crashedWaitStage] },
+          [wStaleId]: { ...staleWork, stages: [crashedStaleStage] },
+          // Remove wPdWorker stage 1 so reconcileFollowUpsOnOpen must promote from pendingDispatch & resolve from Runtime!
+          [wPdWorkerId]: { ...pdWorkerWork, currentStageVersion: 0, stages: [] },
+        },
+        followUps: [
+          ...existingFollowUps.filter((f) => f.followUpId !== fuPdReviewId),
+          crashedFuPdWorker,
+          crashedReviewFu,
+        ],
+      };
+      writeJsonAtomically(storePath, mutatedStore);
+
+      // Reopen SecretaryApp -> triggers reconcilePendingStagesOnOpen & reconcileFollowUpsOnOpen!
+      const app2 = await openSecretaryApp({
+        dataDir: env.dataDir,
+        project: { projectId: 'proj-reconcile', workspace: env.workspace },
+        magpie: { baseUrl: server.baseUrl, api, modelId: 'sec-rec', apiKey: 'k' },
+        workerMagpie: { baseUrl: server.baseUrl, api, modelId: 'worker-rec', apiKey: 'k' },
+        workerProfiles: profiles,
+        defaultWorkerProfileRef: 'basic',
+        questionRouting: true,
+        proactiveFeedback: false,
+        followUps: true,
+      });
+      apps.push(app2);
+
+      // Verify 2A-1: wWait preserved externalWaitRequested and did NOT reopen as completed deliverable!
+      const reopenedWait = await app2.getWorkDetail(wWaitId);
+      expect(reopenedWait.stages[0]?.settlement).toBe('settled');
+      expect(reopenedWait.stages[0]?.externalWaitRequested).toBe(true);
+      expect(reopenedWait.result.verificationStatus).toBe('waiting_answer');
+      expect(reopenedWait.result.available).toBe(false);
+
+      // Verify 2A-2: wStale preserved invalidatedReasonCode and stayed stale_requirement!
+      const reopenedStale = await app2.getWorkDetail(wStaleId);
+      expect(reopenedStale.stages[0]?.settlement).toBe('settled');
+      expect(reopenedStale.stages[0]?.invalidatedReasonCode).toBe('upstream_revised');
+      expect(reopenedStale.stages[0]?.invalidatedByFollowUpId).toBe('fu_upstream_inv');
+      expect(reopenedStale.result.verificationStatus).toBe('stale_requirement');
+      expect(reopenedStale.result.available).toBe(false);
+
+      // Verify 2B-1: pendingDispatch worker stage settled from Runtime trace (not stranded in pending) & follow-up completed!
+      const reopenedPdWork = await app2.getWorkDetail(wPdWorkerId);
+      expect(reopenedPdWork.stages[0]?.settlement).toBe('settled');
+      expect(reopenedPdWork.stages[0]?.assistantEntryIds.length).toBeGreaterThan(0);
+      expect(reopenedPdWork.result.available).toBe(true);
+      const reopenedFuPdWorker = await app2.getFollowUp(fuPdWorkerId);
+      expect(reopenedFuPdWorker?.status).toBe('completed');
+      expect(reopenedFuPdWorker?.pendingDispatch).toBeUndefined();
+
+      // Verify 2B-2: pendingDispatch review promoted & completed with pass verdict (NOT reconciled_reviewer_lost)!
+      const reopenedFuReview = await app2.getFollowUp(fuPdReviewId);
+      expect(reopenedFuReview?.status).toBe('completed');
+      expect(reopenedFuReview?.reviewState?.status).toBe('passed');
+      expect(reopenedFuReview?.blockedReason).toBeUndefined();
+      expect(reopenedFuReview?.pendingDispatch).toBeUndefined();
+    });
   }
 });
