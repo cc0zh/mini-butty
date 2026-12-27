@@ -8,6 +8,7 @@ import type {
 import { DEFAULT_TRACE_MAX_BYTES, MAX_TRACE_MAX_BYTES, MIN_TRACE_MAX_BYTES } from './searchRead.js';
 import type {
   DeliveryWaitResult,
+  QuestionAnswerResult,
   SecretarySendMode,
   SecretaryWorkerSummary,
   SecretaryWorkProcessView,
@@ -218,6 +219,13 @@ export type SessionControlToolResult =
       readonly result: DeliveryWaitResult;
     };
 
+export interface SessionAnswerToolParams {
+  readonly sessionId: string;
+  readonly questionId: string;
+  readonly answer: string;
+  readonly source?: 'secretary' | 'user_relayed';
+}
+
 export interface SecretaryToolCoordinator {
   createSessionWork(params: SessionCreateToolParams): Promise<SessionCreateToolResult>;
   sendToSessionWork(params: SessionSendToolParams): Promise<SessionSendToolResult>;
@@ -233,6 +241,7 @@ export interface SecretaryToolCoordinator {
   readSession(params: SessionReadToolParams): Promise<SessionReadToolResult>;
   searchSessions(params: SessionSearchToolParams): Promise<SessionSearchResult>;
   controlSession(params: SessionControlToolParams): Promise<SessionControlToolResult>;
+  answerQuestion(params: SessionAnswerToolParams): Promise<QuestionAnswerResult>;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -1191,5 +1200,82 @@ export function createSecretaryTools(
     },
   };
 
-  return [createTool, sendTool, listTool, readTool, searchTool, controlTool];
+  const answerAllowed = new Set(['sessionId', 'questionId', 'answer', 'source']);
+  const validateAnswerArgs = (raw: unknown): SessionAnswerToolParams => {
+    const obj = assertAllowedKeys(raw, answerAllowed, 'session_answer');
+    const sessionId = readRequiredString(obj, 'sessionId', 'session_answer', 128);
+    const questionId = readRequiredString(obj, 'questionId', 'session_answer', 128);
+    const answer = readRequiredString(obj, 'answer', 'session_answer', 4_000);
+    const sourceRaw = readOptionalString(obj, 'source', 'session_answer', 32);
+    if (sourceRaw !== undefined && sourceRaw !== 'secretary' && sourceRaw !== 'user_relayed') {
+      throw new Error(
+        'Invalid session_answer arguments: "source" must be "secretary" or "user_relayed".'
+      );
+    }
+    return {
+      sessionId,
+      questionId,
+      answer,
+      ...(sourceRaw !== undefined ? { source: sourceRaw } : {}),
+    };
+  };
+
+  const answerTool: HostToolRegistration = {
+    observableArgs: ['sessionId', 'questionId', 'source'],
+    tool: {
+      name: 'session_answer',
+      label: 'Answer Worker Question',
+      description:
+        'Deliver a business answer to one specific open worker question (bound to questionId) so the original session continues once under its current requirement. Business answers never grant approvals or new permissions. Rejects stopped, expired, superseded, or already-answered questions; holds safely without waking if paused. In BACKGROUND_REVIEW, only source="secretary" is allowed for the target open question.',
+      parameters: {
+        type: 'object',
+        properties: {
+          sessionId: {
+            type: 'string',
+            minLength: 1,
+            maxLength: 128,
+            description: 'Target managed worker sessionId that raised the question.',
+          },
+          questionId: {
+            type: 'string',
+            minLength: 1,
+            maxLength: 128,
+            description: 'Exact open questionId from [secretary-work-index] or BACKGROUND_REVIEW.',
+          },
+          answer: {
+            type: 'string',
+            minLength: 1,
+            maxLength: 4000,
+            description: 'Clear business answer to forward to the worker.',
+          },
+          source: {
+            type: 'string',
+            enum: ['secretary', 'user_relayed'],
+            description:
+              'Answer source: "secretary" (resolved from existing requirement/history/routine judgment) or "user_relayed" (explicit user reply, USER_TURN only).',
+          },
+        },
+        required: ['sessionId', 'questionId', 'answer'],
+        additionalProperties: false,
+      } as unknown as HostToolDefinition['parameters'],
+      prepareArguments(rawArgs: unknown) {
+        return validateAnswerArgs(rawArgs);
+      },
+      async execute(_toolCallId, rawParams, signal) {
+        if (signal?.aborted) {
+          throw new Error('Tool "session_answer" aborted.');
+        }
+        const validated = validateAnswerArgs(rawParams);
+        const result = await coordinator.answerQuestion(validated);
+        return formatJsonResult(result, {
+          sessionId: result.sessionId,
+          questionId: result.questionId,
+          status: result.status,
+          source: result.source,
+        });
+      },
+    },
+  };
+
+  return [createTool, sendTool, listTool, readTool, searchTool, controlTool, answerTool];
 }

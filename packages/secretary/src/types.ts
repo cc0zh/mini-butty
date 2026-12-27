@@ -38,7 +38,8 @@ export type SecretaryToolName =
   | 'session_list'
   | 'session_read'
   | 'session_search'
-  | 'session_control';
+  | 'session_control'
+  | 'session_answer';
 
 export type SecretaryStageSettlementStatus =
   'pending' | 'settled' | 'cancelled_pre_exec' | 'interrupted' | 'unsettled_unknown' | 'stopped';
@@ -60,6 +61,43 @@ export type SecretaryVerificationStatus =
 export type SecretaryWorkStatus = 'active' | 'paused' | 'stopped';
 
 export type SecretarySendMode = 'followup' | 'supplement' | 'revise';
+
+export interface PersistedWorkerQuestion {
+  readonly questionId: string;
+  readonly sessionId: string;
+  readonly assignmentSeq: number;
+  readonly title: string;
+  readonly stageVersion: number;
+  readonly requirementRevision: number;
+  readonly executionId?: string;
+  readonly question: string;
+  readonly options?: readonly string[];
+  readonly reason?: string;
+  readonly status: 'open' | 'answered' | 'expired';
+  readonly answerText?: string;
+  readonly answerSource?: 'secretary' | 'user_relayed';
+  readonly answeredAt?: string;
+  readonly expiredReason?: string;
+  readonly askedAt: string;
+}
+
+export interface QuestionAnswerResult {
+  readonly questionId: string;
+  readonly sessionId: string;
+  readonly assignmentSeq: number;
+  readonly title: string;
+  readonly status: 'answered_dispatched' | 'held_paused';
+  readonly source: 'secretary' | 'user_relayed';
+  readonly stageVersion: number;
+  readonly requirementRevision: number;
+  readonly deliveryId?: string;
+  readonly executionId?: string;
+  readonly acceptedAt: string;
+}
+
+export interface GetOpenQuestionsOptions {
+  readonly sessionId?: string;
+}
 
 export interface PersistedRequirementHistoryEntry {
   readonly revision: number;
@@ -162,6 +200,20 @@ export type SecretaryEvent =
       readonly stageVersion: number;
       readonly executionId?: string;
       readonly reviewDeliveryId: string;
+    }
+  | {
+      readonly type: 'work_question_raised';
+      readonly timestamp: string;
+      readonly question: PersistedWorkerQuestion;
+    }
+  | {
+      readonly type: 'work_question_forwarded';
+      readonly timestamp: string;
+      readonly sessionId: string;
+      readonly assignmentSeq: number;
+      readonly title: string;
+      readonly questionId: string;
+      readonly summary: string;
     };
 
 export type SecretaryEventListener = (event: SecretaryEvent) => void;
@@ -227,6 +279,7 @@ export interface PersistedManagedWorkerRecord {
   readonly effectiveRequirement?: string;
   readonly scopedRequirement?: string;
   readonly requirementHistory?: readonly PersistedRequirementHistoryEntry[];
+  readonly questions?: readonly PersistedWorkerQuestion[];
   readonly pendingDispatch?: PersistedPendingDispatch;
   readonly workStatus?: SecretaryWorkStatus;
   readonly pausedAt?: string;
@@ -323,6 +376,7 @@ export interface SecretaryWorkerSummary {
   readonly hasPendingDispatch: boolean;
   readonly pendingRequirementRevision?: number;
   readonly waitBundleId?: string;
+  readonly openQuestion?: PersistedWorkerQuestion;
   readonly workStatus: SecretaryWorkStatus;
   readonly pausedAt?: string;
   readonly pausedReason?: string;
@@ -508,6 +562,7 @@ export interface SecretaryApp {
 
   subscribe(listener: SecretaryEventListener): () => void;
   getDeliveries(options?: GetDeliveriesOptions): readonly SecretaryDeliveryRecord[];
+  getOpenQuestions(options?: GetOpenQuestionsOptions): readonly PersistedWorkerQuestion[];
   stopWork(sessionId: string, options?: StopWorkOptions): Promise<StopWorkResult>;
   send(input: string, options?: RuntimeSendOptions): Promise<RuntimeSendResult>;
   deliver(input: string, options?: RuntimeSendOptions): Promise<RuntimeDeliveryReceipt>;

@@ -21,6 +21,7 @@ import type {
   PersistedManagedWorkerRecord,
   PersistedPendingDispatch,
   PersistedRequirementHistoryEntry,
+  PersistedWorkerQuestion,
   PersistedWorkerStageRecord,
   SecretaryDeliveryKind,
   SecretaryDeliveryRecord,
@@ -671,6 +672,61 @@ function validateRequirementHistoryEntry(
   };
 }
 
+function validateWorkerQuestion(raw: unknown, context: string): PersistedWorkerQuestion {
+  if (!isPlainObject(raw)) {
+    throw new SecretaryError('STORE_CORRUPT', `Invalid question entry in ${context}.`);
+  }
+  if (
+    !isNonEmptySafeString(raw.questionId) ||
+    !isNonEmptySafeString(raw.sessionId) ||
+    typeof raw.assignmentSeq !== 'number' ||
+    !Number.isSafeInteger(raw.assignmentSeq) ||
+    raw.assignmentSeq < 1 ||
+    !isNonEmptySafeString(raw.title) ||
+    typeof raw.stageVersion !== 'number' ||
+    !Number.isSafeInteger(raw.stageVersion) ||
+    raw.stageVersion < 1 ||
+    typeof raw.requirementRevision !== 'number' ||
+    !Number.isSafeInteger(raw.requirementRevision) ||
+    raw.requirementRevision < 1 ||
+    !isNonEmptySafeString(raw.question) ||
+    (raw.status !== 'open' && raw.status !== 'answered' && raw.status !== 'expired') ||
+    !isNonEmptySafeString(raw.askedAt)
+  ) {
+    throw new SecretaryError('STORE_CORRUPT', `Malformed question entry in ${context}.`);
+  }
+  const options =
+    raw.options !== undefined
+      ? Array.isArray(raw.options) && raw.options.every((o) => isNonEmptySafeString(o))
+        ? [...(raw.options as string[])]
+        : (() => {
+            throw new SecretaryError('STORE_CORRUPT', `Invalid question options in ${context}.`);
+          })()
+      : undefined;
+  return {
+    questionId: raw.questionId,
+    sessionId: validateSafeId('sessionId', raw.sessionId),
+    assignmentSeq: raw.assignmentSeq,
+    title: raw.title,
+    stageVersion: raw.stageVersion,
+    requirementRevision: raw.requirementRevision,
+    ...(isNonEmptySafeString(raw.executionId) ? { executionId: raw.executionId } : {}),
+    question: raw.question,
+    ...(options !== undefined ? { options } : {}),
+    ...(isNonEmptySafeString(raw.reason) ? { reason: raw.reason } : {}),
+    status: raw.status,
+    ...(typeof raw.answerText === 'string' && !raw.answerText.includes('\0')
+      ? { answerText: raw.answerText }
+      : {}),
+    ...(raw.answerSource === 'secretary' || raw.answerSource === 'user_relayed'
+      ? { answerSource: raw.answerSource }
+      : {}),
+    ...(isNonEmptySafeString(raw.answeredAt) ? { answeredAt: raw.answeredAt } : {}),
+    ...(isNonEmptySafeString(raw.expiredReason) ? { expiredReason: raw.expiredReason } : {}),
+    askedAt: raw.askedAt,
+  };
+}
+
 function validatePendingDispatch(raw: unknown, context: string): PersistedPendingDispatch {
   if (!isPlainObject(raw)) {
     throw new SecretaryError('STORE_CORRUPT', `Invalid pendingDispatch in ${context}.`);
@@ -802,6 +858,13 @@ function validateWorkerRecord(
               item,
               `worker "${sessionId}".requirementHistory[${idx}]`
             )
+          ),
+        }
+      : {}),
+    ...(Array.isArray(raw.questions)
+      ? {
+          questions: raw.questions.map((item, idx) =>
+            validateWorkerQuestion(item, `worker "${sessionId}".questions[${idx}]`)
           ),
         }
       : {}),

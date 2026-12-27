@@ -21,7 +21,10 @@ export type SecretaryErrorCode =
   | 'DISPATCH_FAILED'
   | 'FORBIDDEN_IN_BACKGROUND_TURN'
   | 'WORK_STOPPED'
-  | 'AUTO_FOLLOWUP_LIMIT_REACHED';
+  | 'AUTO_FOLLOWUP_LIMIT_REACHED'
+  | 'QUESTION_NOT_FOUND'
+  | 'QUESTION_ALREADY_ANSWERED'
+  | 'QUESTION_EXPIRED';
 
 export class SecretaryError extends Error {
   readonly code: SecretaryErrorCode;
