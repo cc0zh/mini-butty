@@ -3,6 +3,8 @@ import type { RuntimeHostSessionOptions } from '@mini-butty/runtime';
 import { SecretaryError } from './errors.js';
 import { getHostToolName, WORKER_ASK_USER_TOOL_NAME } from './questions.js';
 import type {
+  SecretaryMemoryToolName,
+  SecretarySkillToolName,
   SecretaryToolName,
   WorkerCapabilityProfile,
   WorkerSessionBuildContext,
@@ -18,10 +20,25 @@ export const SECRETARY_TOOL_NAMES: readonly SecretaryToolName[] = [
   'session_answer',
 ] as const;
 
+export const SECRETARY_MEMORY_TOOL_NAMES: readonly SecretaryMemoryToolName[] = [
+  'memory_search',
+  'memory_read',
+  'memory_write',
+] as const;
+
+export const SECRETARY_SKILL_TOOL_NAMES: readonly SecretarySkillToolName[] = [
+  'skill_read',
+] as const;
+
 export const SECRETARY_SILENT_REPLY_TOKEN = 'NO_REPLY';
 export const SECRETARY_SCOPED_PARTIAL_PREFIX = '[[SCOPED_PARTIAL]]';
 
 const SECRETARY_TOOL_NAME_SET: ReadonlySet<string> = new Set(SECRETARY_TOOL_NAMES);
+const FORBIDDEN_WORKER_TOOL_NAME_SET: ReadonlySet<string> = new Set([
+  ...SECRETARY_TOOL_NAMES,
+  ...SECRETARY_MEMORY_TOOL_NAMES,
+  ...SECRETARY_SKILL_TOOL_NAMES,
+]);
 
 export const SECRETARY_DEFAULT_ROLE_BASELINE = [
   'You are the single primary Secretary coordinating delegated worker sessions for the user. You have only coordination tools (no direct file, compute, shell, or approval tools).',
@@ -85,7 +102,7 @@ export function buildWorkerRuntimeHostOptions(params: {
   if (staticTools) {
     for (const entry of staticTools) {
       const name = getHostToolName(entry);
-      if (name && SECRETARY_TOOL_NAME_SET.has(name)) {
+      if (name && FORBIDDEN_WORKER_TOOL_NAME_SET.has(name)) {
         throw new SecretaryError(
           'FORBIDDEN_CAPABILITY',
           `Worker capability profile "${profileRef}" cannot grant secretary tool "${name}".`
@@ -102,7 +119,7 @@ export function buildWorkerRuntimeHostOptions(params: {
 
   if (capabilities.policy?.allowedTools) {
     for (const allowedName of capabilities.policy.allowedTools) {
-      if (SECRETARY_TOOL_NAME_SET.has(allowedName)) {
+      if (FORBIDDEN_WORKER_TOOL_NAME_SET.has(allowedName)) {
         throw new SecretaryError(
           'FORBIDDEN_CAPABILITY',
           `Worker capability profile "${profileRef}" cannot allowlist secretary tool "${allowedName}".`

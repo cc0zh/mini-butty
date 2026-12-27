@@ -32,6 +32,8 @@ import type {
   SessionQueueConfig,
 } from '@mini-butty/runtime';
 
+import type { SecretaryMemoryConfig, SecretaryMemoryHandle } from './memory/types.js';
+
 export type SecretaryToolName =
   | 'session_create'
   | 'session_send'
@@ -40,6 +42,52 @@ export type SecretaryToolName =
   | 'session_search'
   | 'session_control'
   | 'session_answer';
+
+export type SecretaryMemoryToolName = 'memory_search' | 'memory_read' | 'memory_write';
+
+export type SecretarySkillToolName = 'skill_read';
+
+export interface SecretarySkillDefinition {
+  readonly name: string;
+  readonly description: string;
+  readonly content: string;
+}
+
+export interface SecretarySkillCatalogBudget {
+  readonly maxItems?: number;
+  readonly maxChars?: number;
+}
+
+export interface SecretarySkillsConfig {
+  readonly enabled?: boolean;
+  readonly items?: readonly SecretarySkillDefinition[];
+  readonly catalogBudget?: SecretarySkillCatalogBudget;
+}
+
+export interface SecretarySkillSummary {
+  readonly name: string;
+  readonly description: string;
+  readonly contentCodePoints: number;
+  readonly contentBytes: number;
+}
+
+export interface SecretarySkillReadSegment {
+  readonly offset: number;
+  readonly limit: number;
+  readonly totalCodePoints: number;
+  readonly returnedCodePoints: number;
+  readonly hasMore: boolean;
+  readonly nextOffset?: number;
+}
+
+export interface SecretarySkillReadResult {
+  readonly name: string;
+  readonly description: string;
+  readonly content: string;
+  readonly contentCodePoints: number;
+  readonly contentBytes: number;
+  readonly segment: SecretarySkillReadSegment;
+}
 
 export type SecretaryStageSettlementStatus =
   'pending' | 'settled' | 'cancelled_pre_exec' | 'interrupted' | 'unsettled_unknown' | 'stopped';
@@ -365,6 +413,17 @@ export interface SecretaryAppOptionsBase {
    * combined autonomous background actions per revision are capped at `2 * maxAutoFollowUps`.
    */
   readonly maxAutoFollowUps?: number;
+  /**
+   * Optional independent personal memory store (`<dataDir>/memory.json`).
+   * Default disabled. `memory: true` enables host-only `app.memory` without exposing memory
+   * context or tools to the model; set `foregroundModel: true` (or config object) to opt in.
+   */
+  readonly memory?: boolean | SecretaryMemoryConfig;
+  /**
+   * Optional explicit host-registered foreground skills (default disabled).
+   * Pass `false` to disable, an array of definitions to enable with defaults, or a config object.
+   */
+  readonly skills?: false | readonly SecretarySkillDefinition[] | SecretarySkillsConfig;
 }
 
 export interface CreateSecretaryAppOptions extends SecretaryAppOptionsBase {
@@ -571,7 +630,9 @@ export interface SecretaryApp {
   readonly projectId: string;
   readonly workspace: string;
   readonly isClosed: boolean;
+  readonly memory: SecretaryMemoryHandle;
 
+  listSkills(): readonly SecretarySkillSummary[];
   subscribe(listener: SecretaryEventListener): () => void;
   getDeliveries(options?: GetDeliveriesOptions): readonly SecretaryDeliveryRecord[];
   getOpenQuestions(options?: GetOpenQuestionsOptions): readonly PersistedWorkerQuestion[];

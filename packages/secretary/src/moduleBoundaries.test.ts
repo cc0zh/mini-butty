@@ -35,13 +35,26 @@ function makeProfiles(): WorkerProfileRegistry {
 }
 
 describe('[Module Boundary] Secretary isolation from Pi internals, Runtime internals, and getMessages()', () => {
-  it('ensures packages/secretary/src has zero direct imports from Pi internals, package internals, or getMessages()', () => {
+  it('ensures packages/secretary/src (including subdirectories) has zero direct imports from Pi internals, package internals, @mini-butty/shared, or getMessages()', () => {
     const srcDir = dirname(fileURLToPath(import.meta.url));
-    const files = readdirSync(srcDir, { withFileTypes: true })
-      .filter(
-        (entry) => entry.isFile() && entry.name.endsWith('.ts') && !entry.name.endsWith('.test.ts')
-      )
-      .map((entry) => entry.name);
+    const collectSourceFiles = (dir: string, prefix = ''): string[] => {
+      const out: string[] = [];
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) {
+          out.push(...collectSourceFiles(join(dir, entry.name), rel));
+        } else if (
+          entry.isFile() &&
+          entry.name.endsWith('.ts') &&
+          !entry.name.endsWith('.test.ts')
+        ) {
+          out.push(rel);
+        }
+      }
+      return out;
+    };
+    const files = collectSourceFiles(srcDir);
+    expect(files.some((f) => f.startsWith('memory/'))).toBe(true);
 
     for (const fileName of files) {
       const content = readFileSync(join(srcDir, fileName), 'utf8');
@@ -50,6 +63,9 @@ describe('[Module Boundary] Secretary isolation from Pi internals, Runtime inter
       );
       expect(content, `${fileName} must not import runtime/engine internal paths`).not.toMatch(
         /packages\/(?:runtime|engine)\/src|\.\.\/\.\.\/(?:runtime|engine)/
+      );
+      expect(content, `${fileName} must not import @mini-butty/shared`).not.toMatch(
+        /@mini-butty\/shared/
       );
       expect(content, `${fileName} must not call .getMessages()`).not.toMatch(/\.getMessages\s*\(/);
     }

@@ -18,6 +18,8 @@ import {
   type SessionRuntime,
 } from '@mini-butty/runtime';
 import { SecretaryError } from './errors.js';
+import { MemoryStore, type ResolvedMemoryConfig, resolveMemoryConfig } from './memory/store.js';
+import type { SecretaryMemoryHandle } from './memory/types.js';
 import {
   buildSecretaryHostPrompt,
   buildWorkerRuntimeHostOptions,
@@ -41,6 +43,7 @@ import {
   readMessagesAroundEntry,
   scanSessionForSearch,
 } from './searchRead.js';
+import { type ResolvedSkillsConfig, resolveSkillsConfig } from './skills.js';
 import {
   acquireSecretaryLock,
   appendBoundedDelivery,
@@ -56,6 +59,7 @@ import {
   validateWorkspacePath,
   workspacesEqual,
 } from './storage.js';
+import { collectConfiguredSecrets } from './text.js';
 import {
   createSecretaryTools,
   type SecretaryToolCoordinator,
@@ -93,6 +97,7 @@ import type {
   SecretaryEvent,
   SecretaryEventListener,
   SecretaryInspectionScope,
+  SecretarySkillSummary,
   SecretaryStageSettlementStatus,
   SecretaryToolFailureSummary,
   SecretaryVerificationStatus,
@@ -560,6 +565,9 @@ function validateBaseOptions(options: SecretaryAppOptionsBase): {
   readonly workspace: string;
   readonly workerProfiles: WorkerProfileRegistry;
   readonly defaultWorkerProfileRef?: string;
+  readonly memoryConfig: ResolvedMemoryConfig;
+  readonly skillsConfig: ResolvedSkillsConfig;
+  readonly configuredSecrets: readonly string[];
 } {
   if (!isPlainObject(options)) {
     throw new SecretaryError('INVALID_CONFIG', 'Secretary app options object is required.');
@@ -587,12 +595,21 @@ function validateBaseOptions(options: SecretaryAppOptionsBase): {
       );
     }
   }
+  const configuredSecrets = collectConfiguredSecrets([
+    options.magpie.apiKey,
+    options.workerMagpie?.apiKey,
+  ]);
+  const memoryConfig = resolveMemoryConfig(options.memory);
+  const skillsConfig = resolveSkillsConfig(options.skills, configuredSecrets);
   return {
     dataDir,
     projectId,
     workspace,
     workerProfiles,
     ...(defaultWorkerProfileRef !== undefined ? { defaultWorkerProfileRef } : {}),
+    memoryConfig,
+    skillsConfig,
+    configuredSecrets,
   };
 }
 
@@ -892,6 +909,9 @@ class SecretaryAppImpl implements SecretaryApp {
   readonly #defaultWorkerProfileRef?: string;
   readonly #autoReview: boolean;
   readonly #maxAutoFollowUps: number;
+  readonly #memoryStore: MemoryStore;
+  readonly #memoryHandle: SecretaryMemoryHandle;
+  readonly #skillsConfig: ResolvedSkillsConfig;
 
   #mainSession: RuntimeSession;
   readonly #openWorkers = new Map<string, RuntimeSession>();
@@ -942,6 +962,8 @@ class SecretaryAppImpl implements SecretaryApp {
     readonly options: SecretaryAppOptionsBase;
     readonly workerProfiles: WorkerProfileRegistry;
     readonly defaultWorkerProfileRef?: string;
+    readonly memoryStore: MemoryStore;
+    readonly skillsConfig: ResolvedSkillsConfig;
     readonly subscribeFirst: (handler: (event: RuntimeEvent) => void) => () => void;
   }) {
     this.#dataDir = params.dataDir;
@@ -954,6 +976,9 @@ class SecretaryAppImpl implements SecretaryApp {
     this.#mainSession = params.mainSession;
     this.#options = params.options;
     this.#workerProfiles = params.workerProfiles;
+    this.#memoryStore = params.memoryStore;
+    this.#memoryHandle = params.memoryStore.createHostHandle();
+    this.#skillsConfig = params.skillsConfig;
     this.#autoReview = params.options.autoReview ?? true;
     this.#maxAutoFollowUps =
       typeof params.options.maxAutoFollowUps === 'number' &&
@@ -985,6 +1010,15 @@ class SecretaryAppImpl implements SecretaryApp {
 
   get isClosed(): boolean {
     return this.#closed;
+  }
+
+  get memory(): SecretaryMemoryHandle {
+    return this.#memoryHandle;
+  }
+
+  listSkills(): readonly SecretarySkillSummary[] {
+    this.#assertOpen();
+    return this.#skillsConfig.summaries;
   }
 
   #assertOpen(): void {
@@ -5835,6 +5869,7 @@ class SecretaryAppImpl implements SecretaryApp {
       return this.#closePromise;
     }
     this.#closed = true;
+    this.#memoryStore.beginClose();
 
     this.#closePromise = (async (): Promise<SecretaryCloseResult> => {
       try {
@@ -5842,6 +5877,7 @@ class SecretaryAppImpl implements SecretaryApp {
         if (this.#pendingResultPromises.size > 0) {
           await Promise.allSettled([...this.#pendingResultPromises]);
         }
+        await this.#memoryStore.close();
         await this.#store.flush();
         this.#store.close();
         this.#unsubscribe();
@@ -6337,33 +6373,42 @@ async function initializeSecretarySessionAndApp(params: {
       : {}),
   };
 
-  const mainSession =
-    mode === 'create'
-      ? await runtime.createSession(sessionOptions)
-      : await runtime.openSession(sessionOptions);
+  const memoryStore = MemoryStore.openOrCreate(base.dataDir, base.memoryConfig);
+  try {
+    const mainSession =
+      mode === 'create'
+        ? await runtime.createSession(sessionOptions)
+        : await runtime.openSession(sessionOptions);
 
-  appRef = new SecretaryAppImpl({
-    dataDir: base.dataDir,
-    projectId: base.projectId,
-    workspace: base.workspace,
-    secretarySessionId,
-    lock,
-    store,
-    runtime,
-    mainSession,
-    options,
-    workerProfiles: base.workerProfiles,
-    ...(base.defaultWorkerProfileRef !== undefined
-      ? { defaultWorkerProfileRef: base.defaultWorkerProfileRef }
-      : {}),
-    subscribeFirst: (handler) => {
-      pendingHandler = handler;
-      for (const ev of bufferedPreInitEvents.splice(0)) {
-        handler(ev);
-      }
-      return unsubscribe;
-    },
-  });
+    appRef = new SecretaryAppImpl({
+      dataDir: base.dataDir,
+      projectId: base.projectId,
+      workspace: base.workspace,
+      secretarySessionId,
+      lock,
+      store,
+      runtime,
+      mainSession,
+      options,
+      workerProfiles: base.workerProfiles,
+      ...(base.defaultWorkerProfileRef !== undefined
+        ? { defaultWorkerProfileRef: base.defaultWorkerProfileRef }
+        : {}),
+      memoryStore,
+      skillsConfig: base.skillsConfig,
+      subscribeFirst: (handler) => {
+        pendingHandler = handler;
+        for (const ev of bufferedPreInitEvents.splice(0)) {
+          handler(ev);
+        }
+        return unsubscribe;
+      },
+    });
+  } catch (error) {
+    memoryStore.beginClose();
+    await memoryStore.close().catch(() => undefined);
+    throw error;
+  }
 
   if (mode === 'open') {
     appRef.resumeReadyBundles();
