@@ -1,6 +1,11 @@
 import { writeFileSync } from 'node:fs';
-import { createCatalogLookupTool, type HostToolDefinition } from '@mini-butty/engine';
 import {
+  createCatalogLookupTool,
+  type HostToolDefinition,
+  type MagpieApi,
+} from '@mini-butty/engine';
+import {
+  getWireToolOutputsSinceLastUser,
   sendWireText,
   sendWireToolCall,
   startMockMagpieServer,
@@ -18,6 +23,7 @@ interface WorkerPayload {
     | 'seed-then-crash-during-tool'
     | 'seed-then-crash-during-continuation-tool'
     | 'crash-mid-stream';
+  readonly api?: MagpieApi;
   readonly dataDir: string;
   readonly projectId: string;
   readonly workspace: string;
@@ -31,15 +37,17 @@ async function main(): Promise<void> {
     throw new Error('Missing worker JSON payload argument.');
   }
   const payload = JSON.parse(rawPayload) as WorkerPayload;
+  const api: MagpieApi =
+    payload.api ??
+    (payload.mode === 'goal-result-subproc' ? 'openai-responses' : 'openai-completions');
 
   let turn = 0;
   const server = await startMockMagpieServer(async (ctx) => {
     turn += 1;
     if (payload.mode === 'goal-result-subproc') {
-      const bodyStr = JSON.stringify(ctx.request.body);
-      const hasToolOut = bodyStr.includes('function_call_output');
+      const hasToolOut = getWireToolOutputsSinceLastUser(ctx, api).length > 0;
       if (!hasToolOut) {
-        await sendWireToolCall(ctx, 'openai-responses', {
+        await sendWireToolCall(ctx, api, {
           id: 'call_sub_a',
           name: 'goal_complete',
           args: {
@@ -53,34 +61,34 @@ async function main(): Promise<void> {
         });
         return;
       }
-      await sendWireText(ctx, 'openai-responses', ['Subprocess A settled']);
+      await sendWireText(ctx, api, ['Subprocess A settled']);
       return;
     }
 
     if (payload.mode === 'goal-lifecycle') {
-      await sendWireText(ctx, 'openai-completions', ['子进程对话保留']);
+      await sendWireText(ctx, api, ['子进程对话保留']);
       return;
     }
 
     if (payload.mode === 'normal-turn') {
       if (turn === 1) {
-        await sendWireToolCall(ctx, 'openai-completions', {
+        await sendWireToolCall(ctx, api, {
           id: 'call_subproc_cat_1',
           name: 'lookup_catalog_entry',
           args: { id: 'MB-001' },
         });
         return;
       }
-      await sendWireText(ctx, 'openai-completions', ['子进程首轮完成']);
+      await sendWireText(ctx, api, ['子进程首轮完成']);
       return;
     }
 
     if (payload.mode === 'seed-then-crash-during-tool') {
       if (turn === 1) {
-        await sendWireText(ctx, 'openai-completions', ['SEED_TURN_1_COMPLETED']);
+        await sendWireText(ctx, api, ['SEED_TURN_1_COMPLETED']);
         return;
       }
-      await sendWireToolCall(ctx, 'openai-completions', {
+      await sendWireToolCall(ctx, api, {
         id: 'call_crash_tool_2',
         name: 'side_effect_op',
         args: { targetRef: 'ORDER-99', secretRef: 'SHOULD_NOT_REPLAY_2' },
@@ -90,10 +98,10 @@ async function main(): Promise<void> {
 
     if (payload.mode === 'seed-then-crash-during-continuation-tool') {
       if (turn === 1) {
-        await sendWireText(ctx, 'openai-completions', ['SEED_CONT_TURN_1_COMPLETED']);
+        await sendWireText(ctx, api, ['SEED_CONT_TURN_1_COMPLETED']);
         return;
       }
-      await sendWireToolCall(ctx, 'openai-completions', {
+      await sendWireToolCall(ctx, api, {
         id: 'call_crash_cont_2',
         name: 'side_effect_op',
         args: { targetRef: 'CONT-ORDER-88', secretRef: 'SHOULD_NOT_REPLAY_CONT' },
@@ -102,7 +110,7 @@ async function main(): Promise<void> {
     }
 
     if (payload.mode === 'crash-during-tool') {
-      await sendWireToolCall(ctx, 'openai-completions', {
+      await sendWireToolCall(ctx, api, {
         id: 'call_crash_tool_1',
         name: 'side_effect_op',
         args: { targetRef: 'ORDER-42', secretRef: 'SHOULD_NOT_REPLAY' },
@@ -142,7 +150,7 @@ async function main(): Promise<void> {
     project: { projectId: payload.projectId, workspace: payload.workspace },
     magpie: {
       baseUrl: server.baseUrl,
-      api: payload.mode === 'goal-result-subproc' ? 'openai-responses' : 'openai-completions',
+      api,
       modelId: 'mock-model',
       apiKey: 'mock-subproc-key',
     },
