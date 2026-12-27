@@ -1,9 +1,10 @@
 import type {
   HostToolDefinition,
   HostToolRegistration,
+  RuntimeActiveRunSnapshot,
+  RuntimeToolContext,
   TransientContextItem,
-} from '@mini-butty/engine';
-import type { RuntimeActiveRunSnapshot, RuntimeToolContext } from '@mini-butty/runtime';
+} from '@mini-butty/runtime';
 import {
   DATA_BEGIN_TAG,
   DATA_END_TAG,

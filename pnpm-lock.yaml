@@ -59,15 +59,16 @@ importers:
 
   packages/secretary:
     dependencies:
-      '@mini-butty/engine':
-        specifier: workspace:*
-        version: link:../engine
       '@mini-butty/runtime':
         specifier: workspace:*
         version: link:../runtime
       '@mini-butty/shared':
         specifier: workspace:*
         version: link:../shared
+    devDependencies:
+      '@mini-butty/engine':
+        specifier: workspace:*
+        version: link:../engine
 
   packages/shared: {}
 

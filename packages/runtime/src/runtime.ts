@@ -68,6 +68,8 @@ import type {
   ReadExecutionMessagesResult,
   ReadSessionMessageOptions,
   ReadSessionMessagesOptions,
+  ResolveExecutionChainOptions,
+  ResolveExecutionChainResult,
   RuntimeCloseResult,
   RuntimeEventListener,
   RuntimeQueuedDelivery,
@@ -125,7 +127,13 @@ export async function createSessionRuntime(
   const goalController = createGoalController({
     goalStore,
     getIndexSnapshot: () => indexStore.getSnapshot(),
-    registry,
+    verifySessionSlotOwnership: (sessionId, projectId, workspace) => {
+      const slot = registry.getSlot(sessionId);
+      if (slot) {
+        registry.verifySlotOwnership(slot, sessionId, projectId, workspace);
+      }
+      return { isOpening: slot?.kind === 'opening' };
+    },
     assertOpen,
     onSessionGoalCommitted: (sessionId, activeGoal) => {
       registry.getLoadedInstance(sessionId)?.onGoalCommitted(activeGoal);
@@ -901,6 +909,13 @@ export async function createSessionRuntime(
     ): Promise<ListExecutionTracesResult> {
       assertOpen();
       return traceStore.listExecutionTraces(options);
+    },
+
+    async resolveExecutionChain(
+      options: ResolveExecutionChainOptions
+    ): Promise<ResolveExecutionChainResult> {
+      assertOpen();
+      return traceStore.resolveExecutionChain(options);
     },
 
     async readExecutionMessages(

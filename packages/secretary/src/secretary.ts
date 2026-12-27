@@ -1,18 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import type {
-  EngineCompactOptions,
-  EngineCompactResult,
-  EngineEvent,
-  HostToolInput,
-  HostToolRegistration,
-  MagpieConfig,
-  ToolExecutionPolicyContext,
-  ToolPolicyDecision,
-  TransientContextItem,
-} from '@mini-butty/engine';
 import {
   createSessionRuntime,
+  type EngineCompactOptions,
+  type EngineCompactResult,
+  type EngineEvent,
+  type HostToolInput,
+  type HostToolRegistration,
+  type MagpieConfig,
   type PersistedSessionSummary,
   type RuntimeDeliveryReceipt,
   type RuntimeEvent,
@@ -27,6 +22,9 @@ import {
   type RuntimeWithdrawResult,
   type SessionGoal,
   type SessionRuntime,
+  type ToolExecutionPolicyContext,
+  type ToolPolicyDecision,
+  type TransientContextItem,
 } from '@mini-butty/runtime';
 import { collectSecretValues } from '@mini-butty/shared';
 import { createSkillsCapability } from './capabilities/skills.js';
@@ -186,6 +184,18 @@ import type {
   WorkerCapabilityProfile,
   WorkerProfileRegistry,
 } from './types.js';
+import {
+  createWorkerGoal,
+  ensureWorkerGoalForContinue,
+  getWorkerGoalSnapshot,
+  projectWorkerGoalForCancel,
+  projectWorkerGoalForPause,
+  syncWorkerGoalForAnswerResume,
+  syncWorkerGoalForResume,
+  syncWorkerGoalForRetry,
+  syncWorkerGoalForRevision,
+  type WorkerGoalProjectionContext,
+} from './workerGoals.js';
 import { buildBoundedWorkIndexWithIncluded, sortWorkerSummaries } from './workIndex.js';
 
 const BACKGROUND_FORBIDDEN_TOOLS = new Set<string>([
@@ -352,10 +362,6 @@ function validateBaseOptions(options: SecretaryAppOptionsBase): {
     skillsConfig,
     ...(defaultWorkerProfileRef !== undefined ? { defaultWorkerProfileRef } : {}),
   };
-}
-
-function isTerminalGoal(status: SessionGoal['status']): boolean {
-  return status === 'completed' || status === 'cancelled';
 }
 
 function collectWorkerKnownDeliveryIds(worker: PersistedManagedWorkerRecord): string[] {
@@ -582,12 +588,11 @@ class SecretaryAppImpl implements SecretaryApp {
         });
         this.#openWorkers.set(p.workerSessionId, session);
         if (p.useGoal) {
-          const goal = await this.#runtime.createGoal({
-            projectId: this.#projectId,
-            sessionId: p.workerSessionId,
-            workspace: this.#workspace,
-            text: p.goalText ?? 'Complete follow-up task',
-          });
+          const goal = await createWorkerGoal(
+            this.#getGoalProjectionContext(),
+            p.workerSessionId,
+            p.goalText ?? 'Complete follow-up task'
+          );
           return { session, goalId: goal.goalId };
         }
         return { session };
@@ -720,6 +725,14 @@ class SecretaryAppImpl implements SecretaryApp {
     if (this.#closed) {
       throw new SecretaryError('SECRETARY_CLOSED', 'SecretaryApp has been closed.');
     }
+  }
+
+  #getGoalProjectionContext(): WorkerGoalProjectionContext {
+    return {
+      runtime: this.#runtime,
+      projectId: this.#projectId,
+      workspace: this.#workspace,
+    };
   }
 
   async #withWorkerLock<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
@@ -2223,16 +2236,7 @@ class SecretaryAppImpl implements SecretaryApp {
 
     const storeSnap = this.#store.getSnapshot();
     const currentStage = getCurrentStage(worker);
-    let goal: SessionGoal | undefined;
-    if (worker.goalMode === 'goal' && worker.goalId) {
-      goal = await this.#runtime.getGoal({
-        projectId: this.#projectId,
-        sessionId: worker.sessionId,
-        workspace: this.#workspace,
-        goalId: worker.goalId,
-        includeTerminal: true,
-      });
-    }
+    const goal = await getWorkerGoalSnapshot(this.#getGoalProjectionContext(), worker);
 
     const loadedSession = this.#openWorkers.get(worker.sessionId);
     const queuedSnap =
@@ -2535,35 +2539,10 @@ class SecretaryAppImpl implements SecretaryApp {
         });
       }
 
-      // Pause active Goal FIRST so failed Goal transitions abort safely before stopping/mutating.
-      let goalStatus: SessionGoal['status'] | undefined;
-      if (worker.goalMode === 'goal' && worker.goalId) {
-        const goal = await this.#runtime.getGoal({
-          projectId: this.#projectId,
-          sessionId: worker.sessionId,
-          workspace: this.#workspace,
-          goalId: worker.goalId,
-          includeTerminal: true,
-        });
-        if (goal) {
-          if (goal.status === 'active') {
-            const pausedGoal = await this.#runtime.pauseGoal({
-              projectId: this.#projectId,
-              sessionId: worker.sessionId,
-              workspace: this.#workspace,
-              goalId: goal.goalId,
-              expectedRevision: goal.revision,
-            });
-            goalStatus = pausedGoal.status;
-          } else {
-            goalStatus = goal.status;
-          }
-        }
-      }
-
       const { stopResult, withdrawnDeliveryIds } = await this.#stopAndWithdrawOldWorkerWork(worker);
       const now = new Date().toISOString();
 
+      // Commit authoritative paused lifecycle to secretary.json first, then project to goals.json.
       await this.#store.mutate((draft) => {
         const latest = draft.workers[worker.sessionId];
         if (!latest) {
@@ -2578,6 +2557,8 @@ class SecretaryAppImpl implements SecretaryApp {
           updatedAt: now,
         };
       });
+
+      const goalStatus = await projectWorkerGoalForPause(this.#getGoalProjectionContext(), worker);
 
       const updated = this.#store.getSnapshot().workers[worker.sessionId];
       if (updated) {
@@ -2678,23 +2659,6 @@ class SecretaryAppImpl implements SecretaryApp {
         currentStage.executed !== true ||
         currentStage.outcome !== 'completed';
 
-      const existingGoal =
-        worker.goalMode === 'goal' && worker.goalId
-          ? await this.#runtime.getGoal({
-              projectId: this.#projectId,
-              sessionId: worker.sessionId,
-              workspace: this.#workspace,
-              goalId: worker.goalId,
-              includeTerminal: true,
-            })
-          : undefined;
-      if (existingGoal?.status === 'cancelled') {
-        throw new SecretaryError(
-          'WORK_CANCELLED',
-          `Goal "${existingGoal.goalId}" is cancelled; cannot resume.`
-        );
-      }
-
       // Verify worker session loadability and interruption state BEFORE any Goal mutation.
       let workerSession: RuntimeSession | undefined;
       if (needsDispatch) {
@@ -2707,36 +2671,11 @@ class SecretaryAppImpl implements SecretaryApp {
         }
       }
 
-      let goalStatus: SessionGoal['status'] | undefined;
-      let nextGoalId = worker.goalId;
-
-      if (existingGoal) {
-        if (
-          existingGoal.status === 'paused' ||
-          existingGoal.status === 'blocked' ||
-          existingGoal.status === 'waiting'
-        ) {
-          const resumedGoal = await this.#runtime.resumeGoal({
-            projectId: this.#projectId,
-            sessionId: worker.sessionId,
-            workspace: this.#workspace,
-            goalId: existingGoal.goalId,
-            expectedRevision: existingGoal.revision,
-          });
-          goalStatus = resumedGoal.status;
-        } else if (existingGoal.status === 'completed' && needsDispatch) {
-          const createdGoal = await this.#runtime.createGoal({
-            projectId: this.#projectId,
-            sessionId: worker.sessionId,
-            workspace: this.#workspace,
-            text: effectiveRequirement,
-          });
-          nextGoalId = createdGoal.goalId;
-          goalStatus = createdGoal.status;
-        } else {
-          goalStatus = existingGoal.status;
-        }
-      }
+      const { goalId: nextGoalId, goalStatus } = await syncWorkerGoalForResume(
+        this.#getGoalProjectionContext(),
+        worker,
+        { needsDispatch, effectiveRequirement }
+      );
 
       const now = new Date().toISOString();
 
@@ -2947,38 +2886,10 @@ class SecretaryAppImpl implements SecretaryApp {
         });
       }
 
-      // Cancel non-terminal Goal FIRST; if Goal transition fails, leave execution & store intact.
-      let goalStatus: SessionGoal['status'] | undefined;
-      let goalAlreadyTerminal: boolean | undefined;
-      if (worker.goalMode === 'goal' && worker.goalId) {
-        const goal = await this.#runtime.getGoal({
-          projectId: this.#projectId,
-          sessionId: worker.sessionId,
-          workspace: this.#workspace,
-          goalId: worker.goalId,
-          includeTerminal: true,
-        });
-        if (goal) {
-          if (!isTerminalGoal(goal.status)) {
-            const cancelledGoal = await this.#runtime.cancelGoal({
-              projectId: this.#projectId,
-              sessionId: worker.sessionId,
-              workspace: this.#workspace,
-              goalId: goal.goalId,
-              expectedRevision: goal.revision,
-            });
-            goalStatus = cancelledGoal.status;
-            goalAlreadyTerminal = false;
-          } else {
-            goalStatus = goal.status;
-            goalAlreadyTerminal = true;
-          }
-        }
-      }
-
       const { stopResult, withdrawnDeliveryIds } = await this.#stopAndWithdrawOldWorkerWork(worker);
       const now = new Date().toISOString();
 
+      // Commit authoritative cancelled lifecycle to secretary.json first, then project to goals.json.
       await this.#store.mutate((draft) => {
         const latest = draft.workers[worker.sessionId];
         if (!latest) {
@@ -3001,6 +2912,11 @@ class SecretaryAppImpl implements SecretaryApp {
         };
         this.#followUpManager.runSyncPropagation(draft, now);
       });
+
+      const { goalStatus, goalAlreadyTerminal } = await projectWorkerGoalForCancel(
+        this.#getGoalProjectionContext(),
+        worker
+      );
       this.#followUpManager.onWorkerOrStoreChanged();
 
       const updated = this.#store.getSnapshot().workers[worker.sessionId];
@@ -3294,12 +3210,11 @@ class SecretaryAppImpl implements SecretaryApp {
           const goalMode: 'none' | 'goal' = params.useGoal === true ? 'goal' : 'none';
           try {
             if (goalMode === 'goal') {
-              goal = await this.#runtime.createGoal({
-                projectId: this.#projectId,
-                sessionId: workerSessionId,
-                workspace: this.#workspace,
-                text: params.goalText ?? params.taskBrief,
-              });
+              goal = await createWorkerGoal(
+                this.#getGoalProjectionContext(),
+                workerSessionId,
+                params.goalText ?? params.taskBrief
+              );
             }
 
             // Preserve trusted in-turn tool call order for assignmentSeq without serializing worker execution.
@@ -3582,22 +3497,14 @@ class SecretaryAppImpl implements SecretaryApp {
           let nextGoalMode = worker.goalMode;
           let nextGoalId = worker.goalId;
           if (params.useGoal === true) {
-            const existingGoal = await this.#runtime.getGoal({
-              projectId: this.#projectId,
-              sessionId: worker.sessionId,
-              workspace: this.#workspace,
-              includeTerminal: false,
-            });
-            if (!existingGoal) {
-              createdGoal = await this.#runtime.createGoal({
-                projectId: this.#projectId,
-                sessionId: worker.sessionId,
-                workspace: this.#workspace,
-                text: params.goalText ?? params.instruction,
-              });
-              nextGoalMode = 'goal';
-              nextGoalId = createdGoal.goalId;
-            }
+            const ensured = await ensureWorkerGoalForContinue(
+              this.#getGoalProjectionContext(),
+              worker,
+              params.goalText ?? params.instruction
+            );
+            nextGoalMode = ensured.goalMode;
+            nextGoalId = ensured.goalId;
+            createdGoal = ensured.createdGoal;
           }
 
           const phaseMode = params.phaseMode ?? 'new_stage';
@@ -3767,23 +3674,6 @@ class SecretaryAppImpl implements SecretaryApp {
 
           const shouldDispatch = lifecycle === 'active' && params.dispatch !== false;
 
-          const existingGoal =
-            worker.goalMode === 'goal' && worker.goalId
-              ? await this.#runtime.getGoal({
-                  projectId: this.#projectId,
-                  sessionId: worker.sessionId,
-                  workspace: this.#workspace,
-                  goalId: worker.goalId,
-                  includeTerminal: true,
-                })
-              : undefined;
-          if (existingGoal?.status === 'cancelled') {
-            throw new SecretaryError(
-              'WORK_CANCELLED',
-              `Goal "${existingGoal.goalId}" is cancelled; cannot revise.`
-            );
-          }
-
           // When dispatching, load worker session and check interruption BEFORE any Goal mutation or stop/withdraw.
           let workerSession: RuntimeSession | undefined;
           if (shouldDispatch) {
@@ -3796,32 +3686,13 @@ class SecretaryAppImpl implements SecretaryApp {
             }
           }
 
-          // Update or create Goal BEFORE stopping old execution so Goal failures never damage running state.
-          let nextGoalId = worker.goalId;
-          let updatedGoalRevision: number | undefined;
-          if (existingGoal) {
-            const targetGoalText = params.goalText ?? nextEffective;
-            if (!isTerminalGoal(existingGoal.status)) {
-              const updatedGoal = await this.#runtime.updateGoal({
-                projectId: this.#projectId,
-                sessionId: worker.sessionId,
-                workspace: this.#workspace,
-                goalId: existingGoal.goalId,
-                expectedRevision: existingGoal.revision,
-                text: targetGoalText,
-              });
-              updatedGoalRevision = updatedGoal.revision;
-            } else if (shouldDispatch) {
-              const newGoal = await this.#runtime.createGoal({
-                projectId: this.#projectId,
-                sessionId: worker.sessionId,
-                workspace: this.#workspace,
-                text: targetGoalText,
-              });
-              nextGoalId = newGoal.goalId;
-              updatedGoalRevision = newGoal.revision;
-            }
-          }
+          // Update or create Goal projection BEFORE stopping old execution so Goal failures never damage running state.
+          const targetGoalText = params.goalText ?? nextEffective;
+          const { goalId: nextGoalId, updatedGoalRevision } = await syncWorkerGoalForRevision(
+            this.#getGoalProjectionContext(),
+            worker,
+            { shouldDispatch, targetGoalText }
+          );
 
           const { stopResult, withdrawnDeliveryIds } =
             await this.#stopAndWithdrawOldWorkerWork(worker);
@@ -4091,23 +3962,6 @@ class SecretaryAppImpl implements SecretaryApp {
             );
           }
 
-          const existingGoal =
-            worker.goalMode === 'goal' && worker.goalId
-              ? await this.#runtime.getGoal({
-                  projectId: this.#projectId,
-                  sessionId: worker.sessionId,
-                  workspace: this.#workspace,
-                  goalId: worker.goalId,
-                  includeTerminal: true,
-                })
-              : undefined;
-          if (existingGoal?.status === 'cancelled') {
-            throw new SecretaryError(
-              'WORK_CANCELLED',
-              `Goal "${existingGoal.goalId}" is cancelled; cannot retry.`
-            );
-          }
-
           // Load and verify worker session BEFORE any Goal transition or stop/withdraw side effect.
           const workerSession = await this.#ensureWorkerLoaded(worker);
           if (workerSession.status === 'interrupted') {
@@ -4120,26 +3974,11 @@ class SecretaryAppImpl implements SecretaryApp {
           const reqVer = getWorkerRequirementVersion(worker);
           const effectiveRequirement = getWorkerEffectiveRequirement(worker);
 
-          let nextGoalId = worker.goalId;
-          if (existingGoal) {
-            if (existingGoal.status === 'blocked' || existingGoal.status === 'waiting') {
-              await this.#runtime.resumeGoal({
-                projectId: this.#projectId,
-                sessionId: worker.sessionId,
-                workspace: this.#workspace,
-                goalId: existingGoal.goalId,
-                expectedRevision: existingGoal.revision,
-              });
-            } else if (existingGoal.status === 'completed') {
-              const newGoal = await this.#runtime.createGoal({
-                projectId: this.#projectId,
-                sessionId: worker.sessionId,
-                workspace: this.#workspace,
-                text: effectiveRequirement,
-              });
-              nextGoalId = newGoal.goalId;
-            }
-          }
+          const { goalId: nextGoalId } = await syncWorkerGoalForRetry(
+            this.#getGoalProjectionContext(),
+            worker,
+            effectiveRequirement
+          );
 
           let withdrawnDeliveryIds: string[] = [];
           if (params.replaceActive === true) {
@@ -4272,20 +4111,12 @@ class SecretaryAppImpl implements SecretaryApp {
 
         let goalId = worker.goalId;
         let goalRevision: number | undefined;
-        if (worker.goalMode === 'goal' && worker.goalId) {
-          const goal = await this.#runtime
-            .getGoal({
-              projectId: this.#projectId,
-              sessionId: worker.sessionId,
-              workspace: this.#workspace,
-              goalId: worker.goalId,
-              includeTerminal: true,
-            })
-            .catch(() => undefined);
-          if (goal) {
-            goalId = goal.goalId;
-            goalRevision = goal.revision;
-          }
+        const goal = await getWorkerGoalSnapshot(this.#getGoalProjectionContext(), worker).catch(
+          () => undefined
+        );
+        if (goal) {
+          goalId = goal.goalId;
+          goalRevision = goal.revision;
         }
 
         await this.#store.mutate((draft) => {
@@ -4907,29 +4738,7 @@ class SecretaryAppImpl implements SecretaryApp {
         );
       }
 
-      if (worker.goalMode === 'goal' && worker.goalId) {
-        const goal = await this.#runtime.getGoal({
-          projectId: this.#projectId,
-          sessionId: workerSessionId,
-          workspace: this.#workspace,
-          goalId: worker.goalId,
-          includeTerminal: true,
-        });
-        if (goal) {
-          if (goal.status === 'cancelled') {
-            throw new SecretaryError('WORK_CANCELLED', `Goal "${goal.goalId}" is cancelled.`);
-          }
-          if (goal.status === 'waiting' || goal.status === 'paused' || goal.status === 'blocked') {
-            await this.#runtime.resumeGoal({
-              projectId: this.#projectId,
-              sessionId: workerSessionId,
-              workspace: this.#workspace,
-              goalId: goal.goalId,
-              expectedRevision: goal.revision,
-            });
-          }
-        }
-      }
+      await syncWorkerGoalForAnswerResume(this.#getGoalProjectionContext(), worker);
 
       this.#pendingAutoContinuation.delete(workerSessionId);
       const deliveryId = randomUUID();
@@ -5408,16 +5217,7 @@ class SecretaryAppImpl implements SecretaryApp {
     const worker = await this.#requireOwnedWorker(sessionId);
     const summary = await this.#buildWorkerSummary(worker);
     const result = await this.#resolveWorkResult(worker, options);
-    const goal =
-      worker.goalMode === 'goal' && worker.goalId
-        ? await this.#runtime.getGoal({
-            projectId: this.#projectId,
-            sessionId: worker.sessionId,
-            workspace: this.#workspace,
-            goalId: worker.goalId,
-            includeTerminal: true,
-          })
-        : undefined;
+    const goal = await getWorkerGoalSnapshot(this.#getGoalProjectionContext(), worker);
     return Object.freeze({
       summary,
       result,
