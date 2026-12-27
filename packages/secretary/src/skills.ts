@@ -3,7 +3,6 @@ import type {
   HostToolRegistration,
   TransientContextItem,
 } from '@mini-butty/engine';
-import type { RuntimeRunOrigin } from '@mini-butty/runtime';
 import { SecretaryError } from './errors.js';
 import { countCodePoints, deepFreezeClone, truncateCodePoints } from './memory/shared.js';
 import { isPlainObject } from './storage.js';
@@ -75,7 +74,7 @@ export interface ResolvedSkillsConfig {
 }
 
 export interface SecretaryActiveRunSnapshot {
-  readonly origin?: RuntimeRunOrigin;
+  readonly origin?: 'user' | 'host_background' | 'internal_continuation';
   readonly deliveryId?: string;
   readonly runId?: string;
   readonly executionId?: string;

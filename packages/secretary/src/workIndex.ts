@@ -41,11 +41,14 @@ export function sortWorkerSummariesForIndex(
  * right before a Secretary turn runs. Never persisted across turns and never authoritative over
  * live `session_list` / `session_read` checks.
  */
-export function buildBoundedWorkIndexContext(params: {
+export function buildBoundedWorkIndexContextWithMeta(params: {
   readonly workers: readonly SecretaryWorkerSummary[];
   readonly availableProfileRefs: readonly string[];
   readonly profileDescriptions?: Readonly<Record<string, string | undefined>>;
-}): TransientContextItem {
+}): {
+  readonly item: TransientContextItem;
+  readonly hasRenderedOpenQuestion: boolean;
+} {
   const sorted = sortWorkerSummariesForIndex(params.workers);
   const profileEntries = params.availableProfileRefs.map((ref) => {
     const rawDesc = params.profileDescriptions?.[ref];
@@ -62,14 +65,18 @@ export function buildBoundedWorkIndexContext(params: {
   if (sorted.length === 0) {
     header.push('(none)');
     return {
-      label: WORK_INDEX_CONTEXT_LABEL,
-      content: header.join('\n'),
+      item: {
+        label: WORK_INDEX_CONTEXT_LABEL,
+        content: header.join('\n'),
+      },
+      hasRenderedOpenQuestion: false,
     };
   }
 
   const lines = [...header];
   let totalChars = header.join('\n').length;
   let included = 0;
+  let hasRenderedOpenQuestion = false;
 
   for (const worker of sorted) {
     if (included >= MAX_WORK_INDEX_ITEMS) {
@@ -116,6 +123,9 @@ export function buildBoundedWorkIndexContext(params: {
     if (totalChars + 1 + line.length > MAX_WORK_INDEX_CHARS) {
       break;
     }
+    if (worker.openQuestion) {
+      hasRenderedOpenQuestion = true;
+    }
     lines.push(line);
     totalChars += 1 + line.length;
     included += 1;
@@ -126,9 +136,20 @@ export function buildBoundedWorkIndexContext(params: {
   }
 
   return {
-    label: WORK_INDEX_CONTEXT_LABEL,
-    content: lines.join('\n'),
+    item: {
+      label: WORK_INDEX_CONTEXT_LABEL,
+      content: lines.join('\n'),
+    },
+    hasRenderedOpenQuestion,
   };
+}
+
+export function buildBoundedWorkIndexContext(params: {
+  readonly workers: readonly SecretaryWorkerSummary[];
+  readonly availableProfileRefs: readonly string[];
+  readonly profileDescriptions?: Readonly<Record<string, string | undefined>>;
+}): TransientContextItem {
+  return buildBoundedWorkIndexContextWithMeta(params).item;
 }
 
 export function buildTurnAuthorityContext(
