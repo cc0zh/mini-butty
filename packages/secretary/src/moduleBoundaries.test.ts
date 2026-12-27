@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -14,6 +14,34 @@ import {
 } from './index.js';
 import { writeJsonAtomically } from './storage.js';
 import { buildBoundedWorkIndexContext } from './workIndex.js';
+
+function collectProductionTsFiles(rootDir: string, currentDir = rootDir): string[] {
+  const results: string[] = [];
+  for (const entry of readdirSync(currentDir, { withFileTypes: true })) {
+    const fullPath = join(currentDir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectProductionTsFiles(rootDir, fullPath));
+    } else if (entry.isFile() && entry.name.endsWith('.ts') && !entry.name.endsWith('.test.ts')) {
+      results.push(relative(rootDir, fullPath).replaceAll('\\', '/'));
+    }
+  }
+  return results.sort();
+}
+
+function extractRelativeImportTargets(srcDir: string, relFile: string, content: string): string[] {
+  const targets: string[] = [];
+  const fileDir = dirname(join(srcDir, relFile));
+  const importRegex = /(?:import|export)\s+(?:type\s+)?[\s\S]*?\s+from\s+['"](\.[^'"]+)['"]/g;
+  for (const match of content.matchAll(importRegex)) {
+    const spec = match[1];
+    if (!spec) {
+      continue;
+    }
+    const resolved = resolve(fileDir, spec.replace(/\.js$/, '.ts'));
+    targets.push(relative(srcDir, resolved).replaceAll('\\', '/'));
+  }
+  return targets;
+}
 
 const DUMMY_MAGPIE = {
   baseUrl: 'http://127.0.0.1:1/v1',
@@ -35,26 +63,69 @@ function makeProfiles(): WorkerProfileRegistry {
 }
 
 describe('[Module Boundary] Secretary isolation from Pi internals, Runtime internals, and getMessages()', () => {
-  it('ensures packages/secretary/src has zero direct imports from Pi internals, package internals, or getMessages()', () => {
+  it('recursively ensures packages/secretary/src has zero direct imports from Pi internals, package internals, or getMessages()', () => {
     const srcDir = dirname(fileURLToPath(import.meta.url));
-    const files = readdirSync(srcDir, { withFileTypes: true })
-      .filter(
-        (entry) => entry.isFile() && entry.name.endsWith('.ts') && !entry.name.endsWith('.test.ts')
-      )
-      .map((entry) => entry.name);
+    const files = collectProductionTsFiles(srcDir);
 
-    for (const fileName of files) {
-      const content = readFileSync(join(srcDir, fileName), 'utf8');
-      expect(content, `${fileName} must not import @earendil-works/pi-*`).not.toMatch(
+    // Ensure subdirectories (memory/, capabilities/) are actually covered by the recursive scan.
+    expect(files).toContain('memory/capability.ts');
+    expect(files).toContain('capabilities/skills.ts');
+    expect(files).toContain('capabilities/types.ts');
+
+    for (const relPath of files) {
+      const content = readFileSync(join(srcDir, relPath), 'utf8');
+      expect(content, `${relPath} must not import @earendil-works/pi-*`).not.toMatch(
         /@earendil-works\/pi-/
       );
       expect(
         content,
-        `${fileName} must not import runtime/engine/shared internal paths`
+        `${relPath} must not import runtime/engine/shared internal paths`
       ).not.toMatch(
-        /packages\/(?:runtime|engine|shared)\/src|\.\.\/\.\.\/(?:runtime|engine|shared)/
+        /packages\/(?:runtime|engine|shared)\/src|(?:\.\.\/){2,}(?:runtime|engine|shared)/
       );
-      expect(content, `${fileName} must not call .getMessages()`).not.toMatch(/\.getMessages\s*\(/);
+      expect(content, `${relPath} must not call .getMessages()`).not.toMatch(/\.getMessages\s*\(/);
+    }
+  });
+
+  it('ensures packages/secretary/src production modules contain zero circular dependencies', () => {
+    const srcDir = dirname(fileURLToPath(import.meta.url));
+    const files = collectProductionTsFiles(srcDir);
+    const fileSet = new Set(files);
+    const graph = new Map<string, string[]>();
+
+    for (const relPath of files) {
+      const content = readFileSync(join(srcDir, relPath), 'utf8');
+      const deps = extractRelativeImportTargets(srcDir, relPath, content).filter((dep) =>
+        fileSet.has(dep)
+      );
+      graph.set(relPath, deps);
+    }
+
+    const visiting = new Set<string>();
+    const visited = new Set<string>();
+    const stack: string[] = [];
+
+    const visit = (node: string): void => {
+      if (visited.has(node)) {
+        return;
+      }
+      if (visiting.has(node)) {
+        const cycleStart = stack.indexOf(node);
+        const cycle = [...stack.slice(cycleStart), node].join(' -> ');
+        throw new Error(`Circular dependency detected: ${cycle}`);
+      }
+      visiting.add(node);
+      stack.push(node);
+      for (const dep of graph.get(node) ?? []) {
+        visit(dep);
+      }
+      stack.pop();
+      visiting.delete(node);
+      visited.add(node);
+    };
+
+    for (const relPath of files) {
+      visit(relPath);
     }
   });
 });
