@@ -144,7 +144,11 @@ export function resolveSystemDefaultTimeZone(): string {
 
 export function validateTimeZone(
   raw: unknown,
-  errorCode: 'INVALID_CONFIG' | 'TODO_INVALID_TIME' | 'STORE_CORRUPT' = 'TODO_INVALID_TIME'
+  errorCode:
+    | 'INVALID_CONFIG'
+    | 'TODO_INVALID_TIME'
+    | 'SCHEDULE_INVALID_TIME'
+    | 'STORE_CORRUPT' = 'TODO_INVALID_TIME'
 ): string {
   if (typeof raw !== 'string' || raw.includes('\0')) {
     throw new SecretaryError(errorCode, 'timeZone must be a valid non-empty string.');

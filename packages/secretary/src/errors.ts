@@ -41,7 +41,14 @@ export type SecretaryErrorCode =
   | 'TODO_INVALID_TIME'
   | 'TODO_NOT_FOUND'
   | 'TODO_CONFLICT'
-  | 'TODO_AUTHORITY_FORBIDDEN';
+  | 'TODO_AUTHORITY_FORBIDDEN'
+  | 'SCHEDULE_DISABLED'
+  | 'SCHEDULE_UNAVAILABLE'
+  | 'SCHEDULE_INVALID_INPUT'
+  | 'SCHEDULE_INVALID_TIME'
+  | 'SCHEDULE_NOT_FOUND'
+  | 'SCHEDULE_CONFLICT'
+  | 'SCHEDULE_AUTHORITY_FORBIDDEN';
 
 export class SecretaryError extends Error {
   readonly code: SecretaryErrorCode;

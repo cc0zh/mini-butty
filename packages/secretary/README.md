@@ -133,3 +133,18 @@ Independent from Memory and Skills, opt-in via `todos` on `createSecretaryApp` /
   - Queryable (`app.todos.listReminders()`): persisted in `todos.json` regardless of subscriber timing.
   - User read (`record.readAt` via `markReminderRead` / `markAllRemindersRead`): explicit acknowledgment persisted separately from event emission, listing, and todo completion.
 - **Provenance & taint**: Todo/reminder text returned by `todo_list` or rendered as unread reminders in `[secretary-todo-context]` marks the foreground turn untrusted for `user_explicit` memory writes, while leaving positive legitimate requests intact when no untrusted todo/reminder items are read.
+
+## Optional M6.2 Scheduled Plans & Recurring Execution (`<dataDir>/schedules.json`, Default Disabled)
+
+Independent from Memory, Skills, and Todos, opt-in via `schedules` on `createSecretaryApp` / `openSecretaryApp`:
+
+- **Host-only (`schedules: true`) vs foreground (`schedules: { enabled: true, foregroundModel: true | { enabled?, contextBudget?, authorizePlanWrite? }, defaultTimeZone?, graceWindowMs?, clock? }`)**: Exposes `app.schedules` (`status`, `list`, `get`, `create`, `update`, `listOccurrences`, `markOccurrenceRead`) and optionally registers `schedule_create`, `schedule_list`, and `schedule_update` on the primary Secretary session only (structurally barred from Workers and hard-denied in `BACKGROUND_REVIEW` / non-user / tainted foreground turns).
+- **Explainable calendar rules (no generic cron engine)**: `once` (future ISO 8601), `daily`, `weekdays` (explicitly Mon–Fri), and `weekly` (`daysOfWeek`: `1=Mon..7=Sun`) in an explicit IANA `timeZone`. DST spring-forward gaps skip the nonexistent day; fall-back overlaps fire once at the first (earlier) UTC instant. Single timer segments safely past Node's `2_147_483_647` ms cap.
+- **Plan vs Occurrence vs Execution**:
+  - Pure `reminder` actions call zero models/Workers.
+  - `run_work` actions dispatch a pre-authorized Worker session directly via the host bridge (framed `[SCHEDULED_TASK — HOST_DISPATCHED, NOT A NEW USER TURN]`) without calling `app.deliver()` / `app.send()`, never forging `USER_TURN`, and never loosening `BACKGROUND_REVIEW` permissions. Every trigger re-verifies live `workerProfiles` authorization (`skipped_unauthorized` if revoked) and prevents overlapping in-flight runs (`skipped_overlap`).
+  - Occurrences record `workerSessionId`, `stageVersion`, `deliveryId`, `executionId`, `verificationStatus`, `resultId`, and `reason` even when `autoReview: false`.
+- **Missed policy & cancellation**:
+  - `graceWindowMs` (default `60_000` ms) distinguishes normal timer jitter from offline/sleep.
+  - `run_work` mandates `missedPolicy: "skip"` (records `skipped_missed`, never silently executes stale work on reopen, resume, or after sleep). Pure reminders default to `notify_missed_once` (at most one unread `missed` record with `missedCount`, never piling up).
+  - Cancelling a plan stops all future occurrences immediately; existing in-flight Worker sessions stay inspectable and controllable via `app.stopWork()` unless `stopActiveWork: true` is explicitly passed.

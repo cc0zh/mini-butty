@@ -46,6 +46,7 @@ import {
   buildSecretaryHostPrompt,
   buildWorkerRuntimeHostOptions,
   SECRETARY_MEMORY_TOOL_NAMES,
+  SECRETARY_SCHEDULE_TOOL_NAMES,
   SECRETARY_SCOPED_PARTIAL_PREFIX,
   SECRETARY_SILENT_REPLY_TOKEN,
   SECRETARY_SKILL_TOOL_NAMES,
@@ -61,6 +62,25 @@ import {
   getOpenQuestion,
   isQuestionCompatibleWithRevision,
 } from './questions.js';
+import {
+  type ResolvedSchedulesConfig,
+  resolveSchedulesConfig,
+  type ScheduledWorkDispatchRequest,
+  type ScheduledWorkDispatchResult,
+  ScheduleStore,
+} from './schedules/store.js';
+import {
+  createSecretaryScheduleTools,
+  type ScheduleCreateToolParams,
+  type ScheduleListToolParams,
+  type ScheduleToolCoordinator,
+  type ScheduleUpdateToolParams,
+} from './schedules/tools.js';
+import type {
+  ScheduleOccurrenceRecord,
+  ScheduleUpdateInput,
+  SecretarySchedulesHandle,
+} from './schedules/types.js';
 import {
   BACKGROUND_EVENT_PREFIX,
   buildBoundedTracesPage,
@@ -637,6 +657,7 @@ function validateBaseOptions(options: SecretaryAppOptionsBase): {
   readonly memoryConfig: ResolvedMemoryConfig;
   readonly skillsConfig: ResolvedSkillsConfig;
   readonly todosConfig: ResolvedTodosConfig;
+  readonly schedulesConfig: ResolvedSchedulesConfig;
   readonly configuredSecrets: readonly string[];
 } {
   if (!isPlainObject(options)) {
@@ -672,6 +693,7 @@ function validateBaseOptions(options: SecretaryAppOptionsBase): {
   const memoryConfig = resolveMemoryConfig(options.memory);
   const skillsConfig = resolveSkillsConfig(options.skills, configuredSecrets);
   const todosConfig = resolveTodosConfig(options.todos);
+  const schedulesConfig = resolveSchedulesConfig(options.schedules);
   return {
     dataDir,
     projectId,
@@ -681,6 +703,7 @@ function validateBaseOptions(options: SecretaryAppOptionsBase): {
     memoryConfig,
     skillsConfig,
     todosConfig,
+    schedulesConfig,
     configuredSecrets,
   };
 }
@@ -990,6 +1013,10 @@ class SecretaryAppImpl implements SecretaryApp {
   readonly #todoStore: TodoStore;
   readonly #todosHandle: SecretaryTodosHandle;
   #pendingStartupReminders: TodoReminderRecord[] = [];
+  readonly #schedulesConfig: ResolvedSchedulesConfig;
+  readonly #scheduleStore: ScheduleStore;
+  readonly #schedulesHandle: SecretarySchedulesHandle;
+  #pendingStartupOccurrences: ScheduleOccurrenceRecord[] = [];
 
   #mainSession: RuntimeSession;
   readonly #openWorkers = new Map<string, RuntimeSession>();
@@ -1048,6 +1075,8 @@ class SecretaryAppImpl implements SecretaryApp {
     readonly skillsConfig: ResolvedSkillsConfig;
     readonly todosConfig: ResolvedTodosConfig;
     readonly todoStore: TodoStore;
+    readonly schedulesConfig: ResolvedSchedulesConfig;
+    readonly scheduleStore: ScheduleStore;
     readonly subscribeFirst: (handler: (event: RuntimeEvent) => void) => () => void;
   }) {
     this.#dataDir = params.dataDir;
@@ -1068,6 +1097,9 @@ class SecretaryAppImpl implements SecretaryApp {
     this.#todosConfig = params.todosConfig;
     this.#todoStore = params.todoStore;
     this.#todosHandle = params.todoStore.createHostHandle();
+    this.#schedulesConfig = params.schedulesConfig;
+    this.#scheduleStore = params.scheduleStore;
+    this.#schedulesHandle = params.scheduleStore.createHostHandle();
     this.#autoReview = params.options.autoReview ?? true;
     this.#maxAutoFollowUps =
       typeof params.options.maxAutoFollowUps === 'number' &&
@@ -1107,6 +1139,252 @@ class SecretaryAppImpl implements SecretaryApp {
 
   get todos(): SecretaryTodosHandle {
     return this.#todosHandle;
+  }
+
+  get schedules(): SecretarySchedulesHandle {
+    return this.#schedulesHandle;
+  }
+
+  handleScheduleOccurrenceFromStore(record: ScheduleOccurrenceRecord): void {
+    if (this.#closed) return;
+    this.#emitEvent({
+      type: 'schedule_occurrence_recorded',
+      timestamp: record.settledAt ?? record.createdAt,
+      occurrence: deepFreezeClone(record),
+    });
+  }
+
+  setPendingStartupOccurrences(records: readonly ScheduleOccurrenceRecord[]): void {
+    if (this.#closed || records.length === 0) return;
+    this.#pendingStartupOccurrences = [...records];
+  }
+
+  async dispatchScheduledWorkFromHost(
+    request: ScheduledWorkDispatchRequest
+  ): Promise<ScheduledWorkDispatchResult> {
+    if (this.#closed) {
+      return { ok: false, status: 'failed', reason: 'SecretaryApp is closed.' };
+    }
+    const { action } = request;
+    // Re-verify live capabilityProfileRef authorization on EVERY trigger (never reuse stale snapshots).
+    const profile = this.#workerProfiles[action.capabilityProfileRef];
+    if (!profile) {
+      return {
+        ok: false,
+        status: 'skipped_unauthorized',
+        reason: `PROFILE_NOT_AUTHORIZED: capabilityProfileRef "${action.capabilityProfileRef}" is not present in current workerProfiles.`,
+      };
+    }
+
+    const framedBrief = [
+      '[SCHEDULED_TASK — HOST_DISPATCHED, NOT A NEW USER TURN]',
+      `PlanRef: scheduleId=${request.scheduleId} rev=${request.scheduleRevision} occurrenceId=${request.occurrenceId}`,
+      'Execute only the pre-authorized scoped task below. This does not grant new approvals, permissions, or user_explicit memory authority.',
+      '---',
+      action.taskBrief,
+    ].join('\n');
+
+    // Reuse existing managed Worker session if explicitly bound; otherwise create a fresh managed Worker session.
+    if (action.targetSessionId) {
+      const existing = this.#store.getSnapshot().workers[action.targetSessionId];
+      if (!existing) {
+        return {
+          ok: false,
+          status: 'failed',
+          reason: `Bound worker session "${action.targetSessionId}" was not found.`,
+        };
+      }
+      if (existing.workStatus === 'stopped' || existing.workStatus === 'paused') {
+        return {
+          ok: false,
+          status: 'failed',
+          reason: `Bound worker session "${action.targetSessionId}" is "${existing.workStatus}".`,
+        };
+      }
+      if (existing.capabilityProfileRef !== action.capabilityProfileRef) {
+        return {
+          ok: false,
+          status: 'skipped_unauthorized',
+          reason: `Bound worker session "${action.targetSessionId}" profile "${existing.capabilityProfileRef}" does not match plan profile "${action.capabilityProfileRef}".`,
+        };
+      }
+      const workerSession = await this.#ensureWorkerLoaded(existing);
+      const deliveryId = randomUUID();
+      this.#getOrCreatePendingBuffer(existing.sessionId, deliveryId);
+      let receipt: RuntimeDeliveryReceipt;
+      try {
+        receipt = await workerSession.deliver(framedBrief, { deliveryId });
+      } catch (error) {
+        this.#pendingDeliveries.delete(deliveryId);
+        return {
+          ok: false,
+          status: 'failed',
+          reason: error instanceof Error ? error.message : String(error),
+        };
+      }
+      this.#trackDeliveryReceipt(existing.sessionId, receipt);
+      const stage = await this.#store.mutate((draft) => {
+        const w = draft.workers[existing.sessionId];
+        if (!w) {
+          throw new SecretaryError(
+            'SESSION_NOT_FOUND',
+            `Worker "${existing.sessionId}" disappeared.`
+          );
+        }
+        const stageVer = nextStageVersion(w);
+        const buf = this.#pendingDeliveries.get(deliveryId);
+        const built = buildStageFromBuffer({
+          stageVersion: stageVer,
+          deliveryId,
+          originalUserRequest: action.originalUserRequest,
+          taskBrief: framedBrief,
+          acceptedAt: receipt.acceptedAt,
+          requirementRevision: w.requirementRevision ?? 1,
+          effectiveRequirement: action.originalUserRequest,
+          triggerSource: 'background_review',
+          ...(receipt.executionId !== undefined ? { initialExecutionId: receipt.executionId } : {}),
+          initialRunId: receipt.runId,
+          ...(buf !== undefined ? { buffer: buf } : {}),
+        });
+        draft.workers[existing.sessionId] = {
+          ...w,
+          updatedAt: new Date().toISOString(),
+          currentStageVersion: stageVer,
+          stages: appendBoundedStage(w.stages, built),
+        };
+        return built;
+      });
+      return {
+        ok: true,
+        workerSessionId: existing.sessionId,
+        stageVersion: stage.stageVersion,
+        deliveryId,
+        ...(stage.executionId !== undefined ? { executionId: stage.executionId } : {}),
+      };
+    }
+
+    const workerSessionId = randomUUID();
+    const deliveryId = randomUUID();
+    const assignmentSeqPromise = this.#store.mutate((draft) => {
+      const seq = draft.nextAssignmentSeq;
+      draft.nextAssignmentSeq = seq + 1;
+      return seq;
+    });
+    let hostOpts: ReturnType<typeof buildWorkerRuntimeHostOptions>;
+    try {
+      hostOpts = buildWorkerRuntimeHostOptions({
+        profileRef: action.capabilityProfileRef,
+        profile,
+        context: {
+          projectId: this.#projectId,
+          workspace: this.#workspace,
+          sessionId: workerSessionId,
+          mode: 'create',
+        },
+        magpie: this.#options.workerMagpie ?? this.#options.magpie,
+        workerQuestionTool: this.#buildWorkerQuestionToolForSession(workerSessionId),
+      });
+    } catch (error) {
+      return {
+        ok: false,
+        status: 'skipped_unauthorized',
+        reason: error instanceof Error ? error.message : String(error),
+      };
+    }
+
+    const workerSession = await this.#runtime.createSession({
+      sessionId: workerSessionId,
+      project: { projectId: this.#projectId, workspace: this.#workspace },
+      ...hostOpts,
+    });
+    this.#openWorkers.set(workerSessionId, workerSession);
+
+    let goal: SessionGoal | undefined;
+    const goalMode: 'none' | 'goal' = action.useGoal === true ? 'goal' : 'none';
+    try {
+      if (goalMode === 'goal') {
+        goal = await this.#runtime.createGoal({
+          projectId: this.#projectId,
+          sessionId: workerSessionId,
+          workspace: this.#workspace,
+          text: action.goalText ?? action.taskBrief,
+        });
+      }
+      const assignmentSeq = await assignmentSeqPromise;
+      const now = new Date().toISOString();
+      await this.#store.mutate((draft) => {
+        draft.workers[workerSessionId] = {
+          sessionId: workerSessionId,
+          assignmentSeq,
+          title: action.workTitle,
+          capabilityProfileRef: action.capabilityProfileRef,
+          goalMode,
+          ...(goal !== undefined ? { goalId: goal.goalId } : {}),
+          createdAt: now,
+          updatedAt: now,
+          currentStageVersion: 0,
+          requirementRevision: 1,
+          effectiveRequirement: action.originalUserRequest,
+          scopedRequirement: framedBrief,
+          requirementHistory: [
+            {
+              revision: 1,
+              mode: 'create',
+              requirement: action.originalUserRequest,
+              originalUserRequest: action.originalUserRequest,
+              updatedAt: now,
+            },
+          ],
+          workStatus: 'active',
+          autoFollowUpCount: 0,
+          stages: [],
+        };
+      });
+      this.#getOrCreatePendingBuffer(workerSessionId, deliveryId);
+      const receipt = await workerSession.deliver(framedBrief, { deliveryId });
+      this.#trackDeliveryReceipt(workerSessionId, receipt);
+      const stage = await this.#store.mutate((draft) => {
+        const w = draft.workers[workerSessionId];
+        if (!w) {
+          throw new SecretaryError('STORE_CORRUPT', `Worker "${workerSessionId}" disappeared.`);
+        }
+        const buf = this.#pendingDeliveries.get(deliveryId);
+        const built = buildStageFromBuffer({
+          stageVersion: 1,
+          deliveryId,
+          originalUserRequest: action.originalUserRequest,
+          taskBrief: framedBrief,
+          acceptedAt: receipt.acceptedAt,
+          requirementRevision: 1,
+          effectiveRequirement: action.originalUserRequest,
+          triggerSource: 'background_review',
+          ...(receipt.executionId !== undefined ? { initialExecutionId: receipt.executionId } : {}),
+          initialRunId: receipt.runId,
+          ...(buf !== undefined ? { buffer: buf } : {}),
+        });
+        draft.workers[workerSessionId] = {
+          ...w,
+          updatedAt: new Date().toISOString(),
+          currentStageVersion: 1,
+          stages: appendBoundedStage(w.stages, built),
+        };
+        return built;
+      });
+      return {
+        ok: true,
+        workerSessionId,
+        stageVersion: stage.stageVersion,
+        deliveryId,
+        ...(stage.executionId !== undefined ? { executionId: stage.executionId } : {}),
+      };
+    } catch (error) {
+      this.#pendingDeliveries.delete(deliveryId);
+      return {
+        ok: false,
+        status: 'failed',
+        reason: error instanceof Error ? error.message : String(error),
+      };
+    }
   }
 
   handleReminderDueFromStore(record: TodoReminderRecord): void {
@@ -1214,12 +1492,17 @@ class SecretaryAppImpl implements SecretaryApp {
   #requireActiveForegroundTurnForCapability(params: {
     readonly activeRun?: SecretaryActiveRunSnapshot;
     readonly enabled: boolean;
-    readonly disabledCode: 'MEMORY_DISABLED' | 'SKILL_DISABLED' | 'TODO_DISABLED';
+    readonly disabledCode:
+      | 'MEMORY_DISABLED'
+      | 'SKILL_DISABLED'
+      | 'TODO_DISABLED'
+      | 'SCHEDULE_DISABLED';
     readonly disabledMessage: string;
     readonly authorityCode:
       | 'MEMORY_AUTHORITY_FORBIDDEN'
       | 'SKILL_AUTHORITY_FORBIDDEN'
-      | 'TODO_AUTHORITY_FORBIDDEN';
+      | 'TODO_AUTHORITY_FORBIDDEN'
+      | 'SCHEDULE_AUTHORITY_FORBIDDEN';
     readonly authorityMessage: string;
     readonly backgroundMessage: string;
     readonly preTurnCheck?: () => void;
@@ -1860,6 +2143,210 @@ class SecretaryAppImpl implements SecretaryApp {
     }
   }
 
+  createScheduleCoordinator(): ScheduleToolCoordinator {
+    const requireScheduleTurn = (activeRun?: SecretaryActiveRunSnapshot): ActiveMemoryTurnState =>
+      this.#requireActiveForegroundTurnForCapability({
+        ...(activeRun !== undefined ? { activeRun } : {}),
+        enabled: this.#schedulesConfig.enabled && this.#schedulesConfig.foregroundModel.enabled,
+        disabledCode: 'SCHEDULE_DISABLED',
+        disabledMessage: 'Foreground model schedule access is disabled.',
+        authorityCode: 'SCHEDULE_AUTHORITY_FORBIDDEN',
+        authorityMessage: 'Schedule tools require an active trusted foreground user turn.',
+        backgroundMessage: 'Background turns cannot access foreground schedule tools.',
+        preTurnCheck: () => {
+          if (!this.#scheduleStore.isAvailable()) {
+            throw new SecretaryError('SCHEDULE_UNAVAILABLE', 'Schedules store is unavailable.');
+          }
+        },
+      });
+
+    const authorizeRunWorkPlan = async (params: {
+      readonly turnState: ActiveMemoryTurnState;
+      readonly action: 'create' | 'edit';
+      readonly scheduleId?: string;
+      readonly expectedRevision?: number;
+      readonly title: string;
+      readonly rule: ScheduleCreateToolParams['rule'];
+      readonly targetAction: NonNullable<ScheduleCreateToolParams['action']>;
+      readonly signal?: AbortSignal;
+    }): Promise<void> => {
+      if (params.turnState.sawUntrustedContent) {
+        throw new SecretaryError(
+          'SCHEDULE_AUTHORITY_FORBIDDEN',
+          `Cannot register or modify a run_work schedule after observing untrusted content (${params.turnState.untrustedReason ?? 'untrusted_source'}) in the same foreground turn.`
+        );
+      }
+      const authorizer = this.#schedulesConfig.foregroundModel.authorizePlanWrite;
+      if (!authorizer) {
+        return;
+      }
+      const controller = new AbortController();
+      const onExt = () => controller.abort();
+      params.signal?.addEventListener('abort', onExt, { once: true });
+      try {
+        const decision = await authorizer(
+          {
+            requestId: randomUUID(),
+            action: params.action,
+            secretarySessionId: this.#secretarySessionId,
+            deliveryId: params.turnState.deliveryId,
+            runId: params.turnState.runId,
+            originalUserRequest: params.turnState.originalUserRequest,
+            ...(params.scheduleId !== undefined ? { scheduleId: params.scheduleId } : {}),
+            ...(params.expectedRevision !== undefined
+              ? { expectedRevision: params.expectedRevision }
+              : {}),
+            proposedTitle: params.title,
+            proposedRule:
+              params.rule as unknown as import('./schedules/types.js').NormalizedScheduleRule,
+            proposedAction: {
+              ...params.targetAction,
+              ...(params.targetAction.kind === 'run_work'
+                ? { originalUserRequest: params.turnState.originalUserRequest }
+                : {}),
+            } as import('./schedules/types.js').PersistedScheduleAction,
+          },
+          controller.signal
+        );
+        if (
+          this.#closed ||
+          controller.signal.aborted ||
+          this.#activeMainTurn?.kind !== 'user' ||
+          this.#activeMemoryTurn !== params.turnState ||
+          params.turnState.sawUntrustedContent
+        ) {
+          throw new SecretaryError(
+            'SCHEDULE_AUTHORITY_FORBIDDEN',
+            'Foreground turn changed or aborted while awaiting schedule plan approval.'
+          );
+        }
+        if (!decision?.approved) {
+          throw new SecretaryError(
+            'SCHEDULE_AUTHORITY_FORBIDDEN',
+            decision?.reason ?? 'Schedule plan write was denied by host authorizer.'
+          );
+        }
+      } finally {
+        params.signal?.removeEventListener('abort', onExt);
+      }
+    };
+
+    return {
+      createSchedule: async (params: ScheduleCreateToolParams, signal?: AbortSignal) => {
+        const turnState = requireScheduleTurn(params.activeRun);
+        if (params.action?.kind === 'run_work') {
+          if (!this.#workerProfiles[params.action.capabilityProfileRef]) {
+            throw new SecretaryError(
+              'PROFILE_NOT_AUTHORIZED',
+              `Unknown or unauthorized worker capability profile "${params.action.capabilityProfileRef}".`
+            );
+          }
+          await authorizeRunWorkPlan({
+            turnState,
+            action: 'create',
+            title: params.title,
+            rule: params.rule,
+            targetAction: params.action,
+            ...(signal !== undefined ? { signal } : {}),
+          });
+        } else if (turnState.sawUntrustedContent) {
+          throw new SecretaryError(
+            'SCHEDULE_AUTHORITY_FORBIDDEN',
+            `Cannot create schedule after observing untrusted content (${turnState.untrustedReason ?? 'untrusted_source'}) in the same foreground turn.`
+          );
+        }
+        return this.#scheduleStore.create({
+          title: params.title,
+          ...(params.description !== undefined ? { description: params.description } : {}),
+          rule: params.rule,
+          action: params.action,
+          ...(params.missedPolicy !== undefined ? { missedPolicy: params.missedPolicy } : {}),
+          originalUserRequest: turnState.originalUserRequest,
+        });
+      },
+      listSchedules: async (params: ScheduleListToolParams) => {
+        requireScheduleTurn(params.activeRun);
+        const plans = await this.#scheduleStore.list({
+          ...(params.status !== undefined ? { status: params.status } : {}),
+          ...(params.actionKind !== undefined ? { actionKind: params.actionKind } : {}),
+          ...(params.query !== undefined ? { query: params.query } : {}),
+          ...(params.limit !== undefined ? { limit: params.limit } : {}),
+        });
+        const includeOcc = params.includeOccurrences ?? true;
+        const occurrences = includeOcc
+          ? await this.#scheduleStore.listOccurrences({
+              ...(params.unreadOccurrencesOnly === true ? { unreadOnly: true } : {}),
+              limit: 20,
+            })
+          : undefined;
+        if (plans.items.length > 0 || (occurrences !== undefined && occurrences.items.length > 0)) {
+          this.#markCurrentTurnUntrusted('schedule_list:items');
+        }
+        return {
+          plans,
+          ...(occurrences !== undefined ? { occurrences } : {}),
+        };
+      },
+      updateSchedule: async (params: ScheduleUpdateToolParams, signal?: AbortSignal) => {
+        const turnState = requireScheduleTurn(params.activeRun);
+        if (params.action === 'edit') {
+          const existing = await this.#scheduleStore.get(params.scheduleId);
+          const nextAction = params.scheduleAction ?? existing?.action;
+          if (nextAction?.kind === 'run_work') {
+            if (!this.#workerProfiles[nextAction.capabilityProfileRef]) {
+              throw new SecretaryError(
+                'PROFILE_NOT_AUTHORIZED',
+                `Unknown or unauthorized worker capability profile "${nextAction.capabilityProfileRef}".`
+              );
+            }
+            await authorizeRunWorkPlan({
+              turnState,
+              action: 'edit',
+              scheduleId: params.scheduleId,
+              expectedRevision: params.expectedRevision,
+              title: params.title ?? existing?.title ?? params.scheduleId,
+              rule: params.rule ?? (existing?.rule as ScheduleCreateToolParams['rule']),
+              targetAction: nextAction,
+              ...(signal !== undefined ? { signal } : {}),
+            });
+          } else if (turnState.sawUntrustedContent) {
+            throw new SecretaryError(
+              'SCHEDULE_AUTHORITY_FORBIDDEN',
+              'Cannot edit schedule on a tainted foreground turn.'
+            );
+          }
+        }
+        const updateInput: ScheduleUpdateInput =
+          params.action === 'edit'
+            ? {
+                kind: 'edit',
+                scheduleId: params.scheduleId,
+                expectedRevision: params.expectedRevision,
+                ...(params.title !== undefined ? { title: params.title } : {}),
+                ...(params.description !== undefined ? { description: params.description } : {}),
+                ...(params.rule !== undefined ? { rule: params.rule } : {}),
+                ...(params.scheduleAction !== undefined ? { action: params.scheduleAction } : {}),
+                ...(params.missedPolicy !== undefined ? { missedPolicy: params.missedPolicy } : {}),
+              }
+            : params.action === 'cancel'
+              ? {
+                  kind: 'cancel',
+                  scheduleId: params.scheduleId,
+                  expectedRevision: params.expectedRevision,
+                  ...(params.stopActiveWork !== undefined
+                    ? { stopActiveWork: params.stopActiveWork }
+                    : {}),
+                }
+              : {
+                  kind: params.action,
+                  scheduleId: params.scheduleId,
+                  expectedRevision: params.expectedRevision,
+                };
+        return this.#scheduleStore.update(updateInput);
+      },
+    };
+  }
+
   subscribe(listener: SecretaryEventListener): () => void {
     this.#listeners.add(listener);
     if (!this.#closed && this.#pendingStartupReminders.length > 0) {
@@ -1870,6 +2357,20 @@ class SecretaryAppImpl implements SecretaryApp {
             type: 'todo_reminder_due',
             timestamp: record.triggeredAt,
             reminder: deepFreezeClone(record),
+          });
+        } catch {
+          // Isolate observer failures from subscription setup.
+        }
+      }
+    }
+    if (!this.#closed && this.#pendingStartupOccurrences.length > 0) {
+      const pendingOcc = this.#pendingStartupOccurrences.splice(0);
+      for (const occ of pendingOcc) {
+        try {
+          listener({
+            type: 'schedule_occurrence_recorded',
+            timestamp: occ.settledAt ?? occ.createdAt,
+            occurrence: deepFreezeClone(occ),
           });
         } catch {
           // Isolate observer failures from subscription setup.
@@ -2020,6 +2521,12 @@ class SecretaryAppImpl implements SecretaryApp {
     if (!buffer) {
       return Promise.resolve();
     }
+    let settledInfo:
+      | {
+          readonly workerSessionId: string;
+          readonly stage: PersistedWorkerStageRecord;
+        }
+      | undefined;
     return this.#store
       .mutate((draft) => {
         const worker = draft.workers[sessionId];
@@ -2042,6 +2549,44 @@ class SecretaryAppImpl implements SecretaryApp {
           updatedAt: new Date().toISOString(),
           stages: nextStages,
         };
+        if (updated.settlement !== 'pending') {
+          settledInfo = { workerSessionId: sessionId, stage: updated };
+        }
+      })
+      .then(async () => {
+        if (!settledInfo || this.#closed) return;
+        const { workerSessionId, stage } = settledInfo;
+        const runtimeStatus = await this.#runtime
+          .getSession({
+            projectId: this.#projectId,
+            sessionId: workerSessionId,
+            workspace: this.#workspace,
+          })
+          .catch(() => undefined);
+        const verificationStatus = runtimeStatus
+          ? deriveVerificationStatus(
+              stage,
+              runtimeStatus,
+              this.#unreconciledStageErrors.has(workerSessionId)
+            )
+          : stage.settlement === 'stopped'
+            ? 'stopped'
+            : stage.outcome === 'completed'
+              ? 'available_assistant_output'
+              : 'unverified_no_result';
+        await this.#scheduleStore.notifyWorkerStageSettled({
+          workerSessionId,
+          stageVersion: stage.stageVersion,
+          deliveryId: stage.deliveryId,
+          ...(stage.executionId !== undefined ? { executionId: stage.executionId } : {}),
+          ...(stage.resultId !== undefined ? { resultId: stage.resultId } : {}),
+          verificationStatus,
+          ...(stage.stopReason !== undefined
+            ? { reason: stage.stopReason }
+            : stage.errorCode !== undefined
+              ? { reason: stage.errorCode }
+              : {}),
+        });
       })
       .catch(() => {
         // Store closed or write error; surfaces on flush/query via reconciliation.
@@ -4862,6 +5407,16 @@ class SecretaryAppImpl implements SecretaryApp {
       settlement: curStage?.settlement ?? 'stopped',
       verificationStatus,
     });
+    if (curStage) {
+      void this.#scheduleStore.notifyWorkerStageSettled({
+        workerSessionId: worker.sessionId,
+        stageVersion: curStage.stageVersion,
+        deliveryId: curStage.deliveryId,
+        ...(curStage.executionId !== undefined ? { executionId: curStage.executionId } : {}),
+        verificationStatus: 'stopped',
+        ...(options?.reason !== undefined ? { reason: options.reason } : {}),
+      });
+    }
 
     const waitingBundle = this.#findWaitingBundleForSession(worker.sessionId);
     if (waitingBundle) {
@@ -6586,6 +7141,27 @@ class SecretaryAppImpl implements SecretaryApp {
       }
     }
 
+    const foregroundSchedulesActive =
+      this.#schedulesConfig.enabled &&
+      this.#schedulesConfig.foregroundModel.enabled &&
+      this.#scheduleStore.isAvailable();
+    if (foregroundSchedulesActive) {
+      try {
+        const schCtx = this.#scheduleStore.buildForegroundContext(
+          this.#schedulesConfig.foregroundModel.contextBudget
+        );
+        if (schCtx.hasRenderedUnreadOccurrence) {
+          if (this.#activeMemoryTurn?.deliveryId === context.deliveryId) {
+            this.#activeMemoryTurn.sawUntrustedContent = true;
+            this.#activeMemoryTurn.untrustedReason = 'schedule_context:unread_occurrence';
+          }
+        }
+        items.push(schCtx.item);
+      } catch {
+        // Isolate schedule context faults.
+      }
+    }
+
     return items;
   }
 
@@ -6839,6 +7415,8 @@ class SecretaryAppImpl implements SecretaryApp {
     this.#memoryStore.beginClose();
     this.#todoStore.beginClose();
     this.#pendingStartupReminders = [];
+    this.#scheduleStore.beginClose();
+    this.#pendingStartupOccurrences = [];
 
     this.#closePromise = (async (): Promise<SecretaryCloseResult> => {
       try {
@@ -6848,6 +7426,7 @@ class SecretaryAppImpl implements SecretaryApp {
         }
         await this.#memoryStore.close();
         await this.#todoStore.close();
+        await this.#scheduleStore.close();
         await this.#store.flush();
         this.#store.close();
         this.#unsubscribe();
@@ -7322,6 +7901,31 @@ async function initializeSecretarySessionAndApp(params: {
   });
   const foregroundTodosActive =
     base.todosConfig.enabled && base.todosConfig.foregroundModel.enabled && todoStore.isAvailable();
+  const scheduleStore = ScheduleStore.openOrCreate(base.dataDir, base.schedulesConfig, {
+    secretValues: base.configuredSecrets,
+  });
+  scheduleStore.setBridge({
+    dispatchWork: (req) => {
+      if (!appRef) {
+        return Promise.resolve({
+          ok: false,
+          status: 'failed',
+          reason: 'SecretaryApp not initialized.',
+        });
+      }
+      return appRef.dispatchScheduledWorkFromHost(req);
+    },
+    stopActiveWork: async (workerSessionId, reason) => {
+      if (appRef && !appRef.isClosed) {
+        await appRef.stopWork(workerSessionId, { reason });
+      }
+    },
+    onOccurrenceRecorded: (rec) => appRef?.handleScheduleOccurrenceFromStore(rec),
+  });
+  const foregroundSchedulesActive =
+    base.schedulesConfig.enabled &&
+    base.schedulesConfig.foregroundModel.enabled &&
+    scheduleStore.isAvailable();
   const skillsActive = base.skillsConfig.active;
 
   const getActiveRun = (): SecretaryActiveRunSnapshot | undefined => appRef?.getActiveRunForTools();
@@ -7374,18 +7978,39 @@ async function initializeSecretarySessionAndApp(params: {
         },
       })
     : [];
+  const scheduleTools = foregroundSchedulesActive
+    ? createSecretaryScheduleTools({
+        getActiveRun,
+        coordinator: {
+          createSchedule: (p, signal) => {
+            if (!appRef) throw new SecretaryError('SECRETARY_CLOSED', 'Secretary not initialized.');
+            return appRef.createScheduleCoordinator().createSchedule(p, signal);
+          },
+          listSchedules: (p) => {
+            if (!appRef) throw new SecretaryError('SECRETARY_CLOSED', 'Secretary not initialized.');
+            return appRef.createScheduleCoordinator().listSchedules(p);
+          },
+          updateSchedule: (p, signal) => {
+            if (!appRef) throw new SecretaryError('SECRETARY_CLOSED', 'Secretary not initialized.');
+            return appRef.createScheduleCoordinator().updateSchedule(p, signal);
+          },
+        },
+      })
+    : [];
 
   const secretaryTools = [
     ...createSecretaryTools(coordinatorProxy),
     ...memoryTools,
     ...skillTools,
     ...todoTools,
+    ...scheduleTools,
   ];
   const allowedTools = [
     ...SECRETARY_TOOL_NAMES,
     ...(foregroundMemoryActive ? SECRETARY_MEMORY_TOOL_NAMES : []),
     ...(skillsActive ? SECRETARY_SKILL_TOOL_NAMES : []),
     ...(foregroundTodosActive ? SECRETARY_TODO_TOOL_NAMES : []),
+    ...(foregroundSchedulesActive ? SECRETARY_SCHEDULE_TOOL_NAMES : []),
   ];
   const promptCfg = buildSecretaryHostPrompt({
     ...(options.secretaryPrompt !== undefined ? { prompt: options.secretaryPrompt } : {}),
@@ -7398,6 +8023,7 @@ async function initializeSecretarySessionAndApp(params: {
     enableForegroundMemory: foregroundMemoryActive,
     enableSkills: skillsActive,
     enableForegroundTodos: foregroundTodosActive,
+    enableForegroundSchedules: foregroundSchedulesActive,
   });
 
   const sessionOptions = {
@@ -7451,6 +8077,8 @@ async function initializeSecretarySessionAndApp(params: {
       skillsConfig: base.skillsConfig,
       todosConfig: base.todosConfig,
       todoStore,
+      schedulesConfig: base.schedulesConfig,
+      scheduleStore,
       subscribeFirst: (handler) => {
         pendingHandler = handler;
         for (const ev of bufferedPreInitEvents.splice(0)) {
@@ -7463,7 +8091,13 @@ async function initializeSecretarySessionAndApp(params: {
     if (catchUpReminders.length > 0) {
       appRef.setPendingStartupReminders(catchUpReminders);
     }
+    const startupOccurrences = await scheduleStore.start();
+    if (startupOccurrences.length > 0) {
+      appRef.setPendingStartupOccurrences(startupOccurrences);
+    }
   } catch (error) {
+    scheduleStore.beginClose();
+    await scheduleStore.close().catch(() => undefined);
     todoStore.beginClose();
     await todoStore.close().catch(() => undefined);
     memoryStore.beginClose();
