@@ -116,3 +116,20 @@ Both long-term personal memory and host-registered skills are independent, opt-i
 
 - **Tool visibility vs execution authority**: Because current `@mini-butty/runtime` has no dynamic hidden-tools hook, when `foregroundModel` or `skills` are enabled their tool schemas remain visible on the main Secretary session during `BACKGROUND_REVIEW` turns. Actual execution is **hard-denied at entry** (`FORBIDDEN_IN_BACKGROUND_TURN` for background reviews; `MEMORY_AUTHORITY_FORBIDDEN` / `SKILL_AUTHORITY_FORBIDDEN` for `internal_continuation`, no active turn, or mismatched run/delivery IDs), and `[secretary-memory-context]` / `[secretary-skills-catalog]` are never injected on non-user turns. Workers never mount or allowlist `memory_*` or `skill_read`.
 - **Forget vs native session history**: Calling `forget` permanently removes a note from `memory.json`, **not** from active conversation messages or Pi's native JSONL transcripts. Previously read memory or skill content may remain in session history.
+
+## Optional M6.1 Personal Todos & One-Shot Reminders (`<dataDir>/todos.json`, Default Disabled)
+
+Independent from Memory and Skills, opt-in via `todos` on `createSecretaryApp` / `openSecretaryApp`:
+
+- **Host-only mode (`todos: true`)**: Enables `app.todos` (`status`, `list`, `get`, `create`, `update`, `listReminders`, `markReminderRead`, `markAllRemindersRead`), backed by atomic `<dataDir>/todos.json` (`formatVersion: 1`, strict UTF-8 decoding, `storeVersion` / per-item `revision` CAS checks). Degrades safely on corrupt/unsupported files (`TODO_UNAVAILABLE`) without overwriting disk or affecting M4/M5.
+- **Foreground model mode (`todos: { enabled: true, foregroundModel: true | { enabled?, contextBudget? }, defaultTimeZone?, clock? }`)**: Registers `todo_create`, `todo_list`, and `todo_update` on the primary Secretary session only (structurally barred from Workers via static and dynamic profile checks, and hard-denied in `BACKGROUND_REVIEW` / non-user turns), and injects bounded `[secretary-todo-context]` with trusted host clock & timezone info on foreground user turns only.
+- **Time, single timer & semantics**:
+  - `remindAt` requires a future ISO 8601 datetime (explicit UTC offset/`Z`, or local datetime paired with IANA `timeZone` / `defaultTimeZone`). Rejects past, invalid calendar, bare-date, and DST gap/overlap times (`TODO_INVALID_TIME`). `dueAt` is informational only and never arms a timer.
+  - Runtime keeps at most one single-shot timer pointing to the earliest scheduled reminder, segmenting delays above Node's `2_147_483_647` ms limit, cancelling on reschedule/cancel/complete/`close()`, and executing with zero model/Worker/Goal calls.
+  - Editing title/note/dueAt never re-arms a triggered reminder; setting a new future reminder assigns a new `scheduleId`. Triggered reminders do **not** mark todos completed.
+  - Same-timestamp ties trigger together in deterministic order (`remindAtMs`, `createdAt`, `todoId`). Atomic write failures neither update memory nor emit events nor spin in a 0ms retry loop.
+- **Event emitted vs queryable vs user read**:
+  - `todo_reminder_due` via `app.subscribe()`: in-process live push. Missed due reminders detected during `openSecretaryApp()` are persisted immediately as `reopen_catchup` (unread) and buffered once until the first subscriber attaches (not duplicated on late subscribers or subsequent reopens).
+  - Queryable (`app.todos.listReminders()`): persisted in `todos.json` regardless of subscriber timing.
+  - User read (`record.readAt` via `markReminderRead` / `markAllRemindersRead`): explicit acknowledgment persisted separately from event emission, listing, and todo completion.
+- **Provenance & taint**: Todo/reminder text returned by `todo_list` or rendered as unread reminders in `[secretary-todo-context]` marks the foreground turn untrusted for `user_explicit` memory writes, while leaving positive legitimate requests intact when no untrusted todo/reminder items are read.

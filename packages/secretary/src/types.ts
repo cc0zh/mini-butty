@@ -33,6 +33,11 @@ import type {
 } from '@mini-butty/runtime';
 
 import type { SecretaryMemoryConfig, SecretaryMemoryHandle } from './memory/types.js';
+import type {
+  SecretaryTodosConfig,
+  SecretaryTodosHandle,
+  TodoReminderRecord,
+} from './todos/types.js';
 
 export type SecretaryToolName =
   | 'session_create'
@@ -46,6 +51,8 @@ export type SecretaryToolName =
 export type SecretaryMemoryToolName = 'memory_search' | 'memory_read' | 'memory_write';
 
 export type SecretarySkillToolName = 'skill_read';
+
+export type SecretaryTodoToolName = 'todo_create' | 'todo_list' | 'todo_update';
 
 export interface SecretarySkillDefinition {
   readonly name: string;
@@ -266,6 +273,11 @@ export type SecretaryEvent =
       readonly title: string;
       readonly questionId: string;
       readonly summary: string;
+    }
+  | {
+      readonly type: 'todo_reminder_due';
+      readonly timestamp: string;
+      readonly reminder: TodoReminderRecord;
     };
 
 export type SecretaryEventListener = (event: SecretaryEvent) => void;
@@ -424,6 +436,13 @@ export interface SecretaryAppOptionsBase {
    * Pass `false` to disable, an array of definitions to enable with defaults, or a config object.
    */
   readonly skills?: false | readonly SecretarySkillDefinition[] | SecretarySkillsConfig;
+  /**
+   * Optional independent personal todos & one-shot reminders store (`<dataDir>/todos.json`).
+   * Default disabled. `todos: true` enables host-only `app.todos`, single-timer scheduling, and
+   * `app.subscribe()` `todo_reminder_due` events without exposing `todo_*` tools to the model;
+   * set `foregroundModel: true` (or config object) to opt in to foreground `todo_*` tools.
+   */
+  readonly todos?: boolean | SecretaryTodosConfig;
 }
 
 export interface CreateSecretaryAppOptions extends SecretaryAppOptionsBase {
@@ -631,6 +650,7 @@ export interface SecretaryApp {
   readonly workspace: string;
   readonly isClosed: boolean;
   readonly memory: SecretaryMemoryHandle;
+  readonly todos: SecretaryTodosHandle;
 
   listSkills(): readonly SecretarySkillSummary[];
   subscribe(listener: SecretaryEventListener): () => void;

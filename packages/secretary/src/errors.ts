@@ -34,7 +34,14 @@ export type SecretaryErrorCode =
   | 'SKILL_DISABLED'
   | 'SKILL_INVALID_INPUT'
   | 'SKILL_NOT_FOUND'
-  | 'SKILL_AUTHORITY_FORBIDDEN';
+  | 'SKILL_AUTHORITY_FORBIDDEN'
+  | 'TODO_DISABLED'
+  | 'TODO_UNAVAILABLE'
+  | 'TODO_INVALID_INPUT'
+  | 'TODO_INVALID_TIME'
+  | 'TODO_NOT_FOUND'
+  | 'TODO_CONFLICT'
+  | 'TODO_AUTHORITY_FORBIDDEN';
 
 export class SecretaryError extends Error {
   readonly code: SecretaryErrorCode;

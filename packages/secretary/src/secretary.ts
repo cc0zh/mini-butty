@@ -49,6 +49,7 @@ import {
   SECRETARY_SCOPED_PARTIAL_PREFIX,
   SECRETARY_SILENT_REPLY_TOKEN,
   SECRETARY_SKILL_TOOL_NAMES,
+  SECRETARY_TODO_TOOL_NAMES,
   SECRETARY_TOOL_NAMES,
 } from './prompts.js';
 import {
@@ -93,6 +94,15 @@ import {
   workspacesEqual,
 } from './storage.js';
 import { collectConfiguredSecrets } from './text.js';
+import { type ResolvedTodosConfig, resolveTodosConfig, TodoStore } from './todos/store.js';
+import {
+  createSecretaryTodoTools,
+  type TodoCreateToolParams,
+  type TodoListToolParams,
+  type TodoToolCoordinator,
+  type TodoUpdateToolParams,
+} from './todos/tools.js';
+import type { SecretaryTodosHandle, TodoReminderRecord, TodoUpdateInput } from './todos/types.js';
 import {
   createSecretaryTools,
   type SecretaryToolCoordinator,
@@ -626,6 +636,7 @@ function validateBaseOptions(options: SecretaryAppOptionsBase): {
   readonly defaultWorkerProfileRef?: string;
   readonly memoryConfig: ResolvedMemoryConfig;
   readonly skillsConfig: ResolvedSkillsConfig;
+  readonly todosConfig: ResolvedTodosConfig;
   readonly configuredSecrets: readonly string[];
 } {
   if (!isPlainObject(options)) {
@@ -660,6 +671,7 @@ function validateBaseOptions(options: SecretaryAppOptionsBase): {
   ]);
   const memoryConfig = resolveMemoryConfig(options.memory);
   const skillsConfig = resolveSkillsConfig(options.skills, configuredSecrets);
+  const todosConfig = resolveTodosConfig(options.todos);
   return {
     dataDir,
     projectId,
@@ -668,6 +680,7 @@ function validateBaseOptions(options: SecretaryAppOptionsBase): {
     ...(defaultWorkerProfileRef !== undefined ? { defaultWorkerProfileRef } : {}),
     memoryConfig,
     skillsConfig,
+    todosConfig,
     configuredSecrets,
   };
 }
@@ -973,6 +986,10 @@ class SecretaryAppImpl implements SecretaryApp {
   readonly #memoryStore: MemoryStore;
   readonly #memoryHandle: SecretaryMemoryHandle;
   readonly #skillsConfig: ResolvedSkillsConfig;
+  readonly #todosConfig: ResolvedTodosConfig;
+  readonly #todoStore: TodoStore;
+  readonly #todosHandle: SecretaryTodosHandle;
+  #pendingStartupReminders: TodoReminderRecord[] = [];
 
   #mainSession: RuntimeSession;
   readonly #openWorkers = new Map<string, RuntimeSession>();
@@ -1029,6 +1046,8 @@ class SecretaryAppImpl implements SecretaryApp {
     readonly configuredSecrets: readonly string[];
     readonly memoryStore: MemoryStore;
     readonly skillsConfig: ResolvedSkillsConfig;
+    readonly todosConfig: ResolvedTodosConfig;
+    readonly todoStore: TodoStore;
     readonly subscribeFirst: (handler: (event: RuntimeEvent) => void) => () => void;
   }) {
     this.#dataDir = params.dataDir;
@@ -1046,6 +1065,9 @@ class SecretaryAppImpl implements SecretaryApp {
     this.#memoryStore = params.memoryStore;
     this.#memoryHandle = params.memoryStore.createHostHandle();
     this.#skillsConfig = params.skillsConfig;
+    this.#todosConfig = params.todosConfig;
+    this.#todoStore = params.todoStore;
+    this.#todosHandle = params.todoStore.createHostHandle();
     this.#autoReview = params.options.autoReview ?? true;
     this.#maxAutoFollowUps =
       typeof params.options.maxAutoFollowUps === 'number' &&
@@ -1081,6 +1103,28 @@ class SecretaryAppImpl implements SecretaryApp {
 
   get memory(): SecretaryMemoryHandle {
     return this.#memoryHandle;
+  }
+
+  get todos(): SecretaryTodosHandle {
+    return this.#todosHandle;
+  }
+
+  handleReminderDueFromStore(record: TodoReminderRecord): void {
+    if (this.#closed) {
+      return;
+    }
+    this.#emitEvent({
+      type: 'todo_reminder_due',
+      timestamp: record.triggeredAt,
+      reminder: deepFreezeClone(record),
+    });
+  }
+
+  setPendingStartupReminders(records: readonly TodoReminderRecord[]): void {
+    if (this.#closed || records.length === 0) {
+      return;
+    }
+    this.#pendingStartupReminders = [...records];
   }
 
   listSkills(): readonly SecretarySkillSummary[] {
@@ -1170,9 +1214,12 @@ class SecretaryAppImpl implements SecretaryApp {
   #requireActiveForegroundTurnForCapability(params: {
     readonly activeRun?: SecretaryActiveRunSnapshot;
     readonly enabled: boolean;
-    readonly disabledCode: 'MEMORY_DISABLED' | 'SKILL_DISABLED';
+    readonly disabledCode: 'MEMORY_DISABLED' | 'SKILL_DISABLED' | 'TODO_DISABLED';
     readonly disabledMessage: string;
-    readonly authorityCode: 'MEMORY_AUTHORITY_FORBIDDEN' | 'SKILL_AUTHORITY_FORBIDDEN';
+    readonly authorityCode:
+      | 'MEMORY_AUTHORITY_FORBIDDEN'
+      | 'SKILL_AUTHORITY_FORBIDDEN'
+      | 'TODO_AUTHORITY_FORBIDDEN';
     readonly authorityMessage: string;
     readonly backgroundMessage: string;
     readonly preTurnCheck?: () => void;
@@ -1699,6 +1746,104 @@ class SecretaryAppImpl implements SecretaryApp {
     };
   }
 
+  createTodoCoordinator(): TodoToolCoordinator {
+    const requireTodoTurn = (activeRun?: SecretaryActiveRunSnapshot): ActiveMemoryTurnState =>
+      this.#requireActiveForegroundTurnForCapability({
+        ...(activeRun !== undefined ? { activeRun } : {}),
+        enabled: this.#todosConfig.enabled && this.#todosConfig.foregroundModel.enabled,
+        disabledCode: 'TODO_DISABLED',
+        disabledMessage: 'Foreground model todo access is disabled.',
+        authorityCode: 'TODO_AUTHORITY_FORBIDDEN',
+        authorityMessage: 'Todo tools require an active trusted foreground user turn.',
+        backgroundMessage: 'Background turns cannot access foreground todo tools.',
+        preTurnCheck: () => {
+          if (!this.#todoStore.isAvailable()) {
+            throw new SecretaryError('TODO_UNAVAILABLE', 'Todos store is unavailable.');
+          }
+        },
+      });
+
+    return {
+      createTodo: async (params: TodoCreateToolParams) => {
+        requireTodoTurn(params.activeRun);
+        const item = await this.#todoStore.create({
+          title: params.title,
+          ...(params.note !== undefined ? { note: params.note } : {}),
+          ...(params.dueAt !== undefined ? { dueAt: params.dueAt } : {}),
+          ...(params.remindAt !== undefined ? { remindAt: params.remindAt } : {}),
+          ...(params.timeZone !== undefined ? { timeZone: params.timeZone } : {}),
+        });
+        return {
+          item,
+          hostClock: this.#todoStore.getHostClockInfo(),
+        };
+      },
+
+      listTodos: async (params: TodoListToolParams) => {
+        requireTodoTurn(params.activeRun);
+        const todos = await this.#todoStore.list({
+          ...(params.status !== undefined ? { status: params.status } : {}),
+          ...(params.query !== undefined ? { query: params.query } : {}),
+          ...(params.hasScheduledReminder !== undefined
+            ? { hasScheduledReminder: params.hasScheduledReminder }
+            : {}),
+          ...(params.limit !== undefined ? { limit: params.limit } : {}),
+          ...(params.offset !== undefined ? { offset: params.offset } : {}),
+        });
+        const includeReminders = params.includeReminders ?? true;
+        const reminders = includeReminders
+          ? await this.#todoStore.listReminders({
+              ...(params.unreadRemindersOnly === true ? { unreadOnly: true } : {}),
+              limit: 20,
+            })
+          : undefined;
+        if (todos.items.length > 0 || (reminders !== undefined && reminders.items.length > 0)) {
+          // Stored todo text and reminder payloads are untrusted data, never user_explicit memory authority.
+          this.#markCurrentTurnUntrusted('todo_list:items');
+        }
+        return {
+          todos,
+          ...(reminders !== undefined ? { reminders } : {}),
+        };
+      },
+
+      updateTodo: async (params: TodoUpdateToolParams) => {
+        requireTodoTurn(params.activeRun);
+        let input: TodoUpdateInput;
+        if (params.action === 'edit') {
+          input = {
+            kind: 'edit',
+            todoId: params.todoId,
+            expectedRevision: params.expectedRevision,
+            ...(params.title !== undefined ? { title: params.title } : {}),
+            ...(params.note !== undefined ? { note: params.note } : {}),
+            ...(params.dueAt !== undefined ? { dueAt: params.dueAt } : {}),
+            ...(params.timeZone !== undefined ? { timeZone: params.timeZone } : {}),
+          };
+        } else if (params.action === 'set_reminder') {
+          input = {
+            kind: 'set_reminder',
+            todoId: params.todoId,
+            expectedRevision: params.expectedRevision,
+            remindAt: params.remindAt,
+            ...(params.timeZone !== undefined ? { timeZone: params.timeZone } : {}),
+          };
+        } else {
+          input = {
+            kind: params.action,
+            todoId: params.todoId,
+            expectedRevision: params.expectedRevision,
+          };
+        }
+        const item = await this.#todoStore.update(input);
+        return {
+          item,
+          hostClock: this.#todoStore.getHostClockInfo(),
+        };
+      },
+    };
+  }
+
   #assertOpen(): void {
     if (this.#closed) {
       throw new SecretaryError('SECRETARY_CLOSED', 'SecretaryApp has been closed.');
@@ -1717,6 +1862,20 @@ class SecretaryAppImpl implements SecretaryApp {
 
   subscribe(listener: SecretaryEventListener): () => void {
     this.#listeners.add(listener);
+    if (!this.#closed && this.#pendingStartupReminders.length > 0) {
+      const pending = this.#pendingStartupReminders.splice(0);
+      for (const record of pending) {
+        try {
+          listener({
+            type: 'todo_reminder_due',
+            timestamp: record.triggeredAt,
+            reminder: deepFreezeClone(record),
+          });
+        } catch {
+          // Isolate observer failures from subscription setup.
+        }
+      }
+    }
     return () => {
       this.#listeners.delete(listener);
     };
@@ -6406,6 +6565,27 @@ class SecretaryAppImpl implements SecretaryApp {
       items.push(buildBoundedSkillsCatalogContext(this.#skillsConfig));
     }
 
+    const foregroundTodosActive =
+      this.#todosConfig.enabled &&
+      this.#todosConfig.foregroundModel.enabled &&
+      this.#todoStore.isAvailable();
+    if (foregroundTodosActive) {
+      try {
+        const todoCtx = this.#todoStore.buildForegroundContext(
+          this.#todosConfig.foregroundModel.contextBudget
+        );
+        if (todoCtx.hasRenderedUnreadReminder) {
+          if (this.#activeMemoryTurn?.deliveryId === context.deliveryId) {
+            this.#activeMemoryTurn.sawUntrustedContent = true;
+            this.#activeMemoryTurn.untrustedReason = 'todo_context:unread_reminder';
+          }
+        }
+        items.push(todoCtx.item);
+      } catch {
+        // Isolate todo context faults without disturbing M4/M5.
+      }
+    }
+
     return items;
   }
 
@@ -6657,6 +6837,8 @@ class SecretaryAppImpl implements SecretaryApp {
     this.#pendingMemoryApprovals.clear();
     this.#clearActiveMemoryTurn();
     this.#memoryStore.beginClose();
+    this.#todoStore.beginClose();
+    this.#pendingStartupReminders = [];
 
     this.#closePromise = (async (): Promise<SecretaryCloseResult> => {
       try {
@@ -6665,6 +6847,7 @@ class SecretaryAppImpl implements SecretaryApp {
           await Promise.allSettled([...this.#pendingResultPromises]);
         }
         await this.#memoryStore.close();
+        await this.#todoStore.close();
         await this.#store.flush();
         this.#store.close();
         this.#unsubscribe();
@@ -7133,6 +7316,12 @@ async function initializeSecretarySessionAndApp(params: {
     base.memoryConfig.enabled &&
     base.memoryConfig.foregroundModel?.enabled === true &&
     memoryStore.isAvailable();
+  const todoStore = TodoStore.openOrCreate(base.dataDir, base.todosConfig, {
+    secretValues: base.configuredSecrets,
+    onReminderDue: (record) => appRef?.handleReminderDueFromStore(record),
+  });
+  const foregroundTodosActive =
+    base.todosConfig.enabled && base.todosConfig.foregroundModel.enabled && todoStore.isAvailable();
   const skillsActive = base.skillsConfig.active;
 
   const getActiveRun = (): SecretaryActiveRunSnapshot | undefined => appRef?.getActiveRunForTools();
@@ -7166,12 +7355,37 @@ async function initializeSecretarySessionAndApp(params: {
         },
       })
     : [];
+  const todoTools = foregroundTodosActive
+    ? createSecretaryTodoTools({
+        getActiveRun,
+        coordinator: {
+          createTodo: (p) => {
+            if (!appRef) throw new SecretaryError('SECRETARY_CLOSED', 'Secretary not initialized.');
+            return appRef.createTodoCoordinator().createTodo(p);
+          },
+          listTodos: (p) => {
+            if (!appRef) throw new SecretaryError('SECRETARY_CLOSED', 'Secretary not initialized.');
+            return appRef.createTodoCoordinator().listTodos(p);
+          },
+          updateTodo: (p) => {
+            if (!appRef) throw new SecretaryError('SECRETARY_CLOSED', 'Secretary not initialized.');
+            return appRef.createTodoCoordinator().updateTodo(p);
+          },
+        },
+      })
+    : [];
 
-  const secretaryTools = [...createSecretaryTools(coordinatorProxy), ...memoryTools, ...skillTools];
+  const secretaryTools = [
+    ...createSecretaryTools(coordinatorProxy),
+    ...memoryTools,
+    ...skillTools,
+    ...todoTools,
+  ];
   const allowedTools = [
     ...SECRETARY_TOOL_NAMES,
     ...(foregroundMemoryActive ? SECRETARY_MEMORY_TOOL_NAMES : []),
     ...(skillsActive ? SECRETARY_SKILL_TOOL_NAMES : []),
+    ...(foregroundTodosActive ? SECRETARY_TODO_TOOL_NAMES : []),
   ];
   const promptCfg = buildSecretaryHostPrompt({
     ...(options.secretaryPrompt !== undefined ? { prompt: options.secretaryPrompt } : {}),
@@ -7183,6 +7397,7 @@ async function initializeSecretarySessionAndApp(params: {
       : {}),
     enableForegroundMemory: foregroundMemoryActive,
     enableSkills: skillsActive,
+    enableForegroundTodos: foregroundTodosActive,
   });
 
   const sessionOptions = {
@@ -7234,6 +7449,8 @@ async function initializeSecretarySessionAndApp(params: {
       configuredSecrets: base.configuredSecrets,
       memoryStore,
       skillsConfig: base.skillsConfig,
+      todosConfig: base.todosConfig,
+      todoStore,
       subscribeFirst: (handler) => {
         pendingHandler = handler;
         for (const ev of bufferedPreInitEvents.splice(0)) {
@@ -7242,7 +7459,13 @@ async function initializeSecretarySessionAndApp(params: {
         return unsubscribe;
       },
     });
+    const catchUpReminders = await todoStore.start();
+    if (catchUpReminders.length > 0) {
+      appRef.setPendingStartupReminders(catchUpReminders);
+    }
   } catch (error) {
+    todoStore.beginClose();
+    await todoStore.close().catch(() => undefined);
     memoryStore.beginClose();
     await memoryStore.close().catch(() => undefined);
     throw error;
