@@ -1,6 +1,7 @@
 import {
   createReadResourceScope,
   createReadTextFileTool,
+  type MagpieApi,
   READ_TEXT_FILE_TOOL_NAME,
 } from '@mini-butty/engine';
 import {
@@ -13,6 +14,7 @@ import { createSessionRuntime, type RuntimeEvent } from '../index.js';
 
 interface ApprovalWorkerPayload {
   readonly mode: 'seed-allow-always' | 'verify-after-restart';
+  readonly api?: MagpieApi;
   readonly dataDir: string;
   readonly projectId: string;
   readonly workspace: string;
@@ -30,21 +32,24 @@ async function main(): Promise<void> {
     throw new Error('Missing worker payload.');
   }
   const payload = JSON.parse(rawPayload) as ApprovalWorkerPayload;
+  const api: MagpieApi =
+    payload.api ??
+    (payload.mode === 'seed-allow-always' ? 'openai-completions' : 'openai-responses');
 
   let turn = 0;
   const server = await startMockMagpieServer(async (ctx) => {
     turn += 1;
     if (payload.mode === 'seed-allow-always') {
       if (turn === 1) {
-        await sendWireToolCall(ctx, 'openai-completions', {
+        await sendWireToolCall(ctx, api, {
           id: 'call_seed_1',
           name: READ_TEXT_FILE_TOOL_NAME,
           args: { path: payload.fileA },
         });
         return;
       }
-      const outputs = getWireToolOutputsSinceLastUser(ctx, 'openai-completions');
-      await sendWireText(ctx, 'openai-completions', [`SEED_OK:${outputs.at(-1) ?? ''}`]);
+      const outputs = getWireToolOutputsSinceLastUser(ctx, api);
+      await sendWireText(ctx, api, [`SEED_OK:${outputs.at(-1) ?? ''}`]);
       return;
     }
 
@@ -52,7 +57,7 @@ async function main(): Promise<void> {
     // turn 1: read fileA (should auto-approve via persisted allow_always rule)
     // turn 2: if scopeChoice === 'dir', read fileB inside dirA (should auto-approve), else read fileB without rule -> expect prompt/deny
     if (turn === 1) {
-      await sendWireToolCall(ctx, 'openai-responses', {
+      await sendWireToolCall(ctx, api, {
         id: 'call_restart_a',
         name: READ_TEXT_FILE_TOOL_NAME,
         args: { path: payload.fileA },
@@ -60,8 +65,8 @@ async function main(): Promise<void> {
       return;
     }
     if (turn === 2) {
-      const outA = getWireToolOutputsSinceLastUser(ctx, 'openai-responses').at(-1) ?? '';
-      await sendWireToolCall(ctx, 'openai-responses', {
+      const outA = getWireToolOutputsSinceLastUser(ctx, api).at(-1) ?? '';
+      await sendWireToolCall(ctx, api, {
         id: 'call_restart_b',
         name: READ_TEXT_FILE_TOOL_NAME,
         args: { path: payload.fileB },
@@ -71,8 +76,8 @@ async function main(): Promise<void> {
       }
       return;
     }
-    const outputs = getWireToolOutputsSinceLastUser(ctx, 'openai-responses');
-    await sendWireText(ctx, 'openai-responses', [`RESTART_OK:${outputs.join('|')}`]);
+    const outputs = getWireToolOutputsSinceLastUser(ctx, api);
+    await sendWireText(ctx, api, [`RESTART_OK:${outputs.join('|')}`]);
   });
 
   const runtime = await createSessionRuntime({ dataDir: payload.dataDir });
@@ -84,9 +89,7 @@ async function main(): Promise<void> {
   try {
     const magpie = {
       baseUrl: server.baseUrl,
-      api: (payload.mode === 'seed-allow-always' ? 'openai-completions' : 'openai-responses') as
-        | 'openai-completions'
-        | 'openai-responses',
+      api,
       modelId: 'mock-model',
       apiKey: 'mock-worker-key',
     };
