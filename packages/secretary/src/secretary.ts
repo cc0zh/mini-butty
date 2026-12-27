@@ -634,6 +634,8 @@ interface ActiveMemoryTurnState {
   readonly stagedMemoryNotes: Map<string, number>;
   sawUntrustedContent: boolean;
   untrustedReason?: string | undefined;
+  sawLocalItemList?: boolean | undefined;
+  localItemListReason?: string | undefined;
   readonly activeApprovalControllers: Set<AbortController>;
 }
 
@@ -1628,6 +1630,17 @@ class SecretaryAppImpl implements SecretaryApp {
     }
   }
 
+  #markCurrentTurnLocalItemList(reason: string): void {
+    const turn = this.#activeMemoryTurn;
+    if (!turn) {
+      return;
+    }
+    if (!turn.sawLocalItemList) {
+      turn.sawLocalItemList = true;
+      turn.localItemListReason = reason;
+    }
+  }
+
   #promoteStagedMemoryViews(deliveryId: string): void {
     const turn = this.#activeMemoryTurn;
     if (!turn || turn.deliveryId !== deliveryId) {
@@ -1737,10 +1750,12 @@ class SecretaryAppImpl implements SecretaryApp {
         'Model cannot grant host_user / user_explicit authority without a trusted host approval handler.'
       );
     }
-    if (turnState.sawUntrustedContent) {
+    if (turnState.sawUntrustedContent || turnState.sawLocalItemList) {
+      const reason =
+        turnState.untrustedReason ?? turnState.localItemListReason ?? 'untrusted_source';
       throw new SecretaryError(
         'MEMORY_AUTHORITY_FORBIDDEN',
-        `Cannot elevate memory write to user_explicit after observing untrusted content (${turnState.untrustedReason ?? 'untrusted_source'}) in the same foreground turn.`
+        `Cannot elevate memory write to user_explicit after observing untrusted content (${reason}) in the same foreground turn.`
       );
     }
     if (signal?.aborted) {
@@ -2261,16 +2276,20 @@ class SecretaryAppImpl implements SecretaryApp {
           ...(params.limit !== undefined ? { limit: params.limit } : {}),
           ...(params.offset !== undefined ? { offset: params.offset } : {}),
         });
-        const includeReminders = params.includeReminders ?? true;
+        const includeReminders = params.includeReminders ?? false;
         const reminders = includeReminders
           ? await this.#todoStore.listReminders({
               ...(params.unreadRemindersOnly === true ? { unreadOnly: true } : {}),
               limit: 20,
             })
           : undefined;
-        if (todos.items.length > 0 || (reminders !== undefined && reminders.items.length > 0)) {
-          // Stored todo text and reminder payloads are untrusted data, never user_explicit memory authority.
-          this.#markCurrentTurnUntrusted('todo_list:items');
+        if (reminders !== undefined && reminders.items.length > 0) {
+          // Reading reminder execution payloads exposes untrusted text.
+          this.#markCurrentTurnUntrusted('todo_list:reminders');
+        } else if (todos.items.length > 0) {
+          // Locate-only todo metadata blocks user_explicit memory elevation and unrelated run_work creation,
+          // while still allowing same-turn todo_update and trigger_create(todo_still_open_at).
+          this.#markCurrentTurnLocalItemList('todo_list:items');
         }
         return {
           todos,
@@ -2422,7 +2441,19 @@ class SecretaryAppImpl implements SecretaryApp {
     return {
       createSchedule: async (params: ScheduleCreateToolParams, signal?: AbortSignal) => {
         const turnState = requireScheduleTurn(params.activeRun);
+        if (turnState.sawUntrustedContent) {
+          throw new SecretaryError(
+            'SCHEDULE_AUTHORITY_FORBIDDEN',
+            `Cannot create schedule after observing untrusted content (${turnState.untrustedReason ?? 'untrusted_source'}) in the same foreground turn.`
+          );
+        }
         if (params.action?.kind === 'run_work') {
+          if (turnState.sawLocalItemList && turnState.localItemListReason === 'todo_list:items') {
+            throw new SecretaryError(
+              'SCHEDULE_AUTHORITY_FORBIDDEN',
+              'Cannot create a run_work schedule after reading todo items in the same foreground turn.'
+            );
+          }
           if (!this.#workerProfiles[params.action.capabilityProfileRef]) {
             throw new SecretaryError(
               'PROFILE_NOT_AUTHORIZED',
@@ -2437,11 +2468,6 @@ class SecretaryAppImpl implements SecretaryApp {
             targetAction: params.action,
             ...(signal !== undefined ? { signal } : {}),
           });
-        } else if (turnState.sawUntrustedContent) {
-          throw new SecretaryError(
-            'SCHEDULE_AUTHORITY_FORBIDDEN',
-            `Cannot create schedule after observing untrusted content (${turnState.untrustedReason ?? 'untrusted_source'}) in the same foreground turn.`
-          );
         }
         return this.#scheduleStore.create({
           title: params.title,
@@ -2460,15 +2486,19 @@ class SecretaryAppImpl implements SecretaryApp {
           ...(params.query !== undefined ? { query: params.query } : {}),
           ...(params.limit !== undefined ? { limit: params.limit } : {}),
         });
-        const includeOcc = params.includeOccurrences ?? true;
+        const includeOcc = params.includeOccurrences ?? false;
         const occurrences = includeOcc
           ? await this.#scheduleStore.listOccurrences({
               ...(params.unreadOccurrencesOnly === true ? { unreadOnly: true } : {}),
               limit: 20,
             })
           : undefined;
-        if (plans.items.length > 0 || (occurrences !== undefined && occurrences.items.length > 0)) {
-          this.#markCurrentTurnUntrusted('schedule_list:items');
+        if (occurrences !== undefined && occurrences.items.length > 0) {
+          this.#markCurrentTurnUntrusted('schedule_list:occurrences');
+        } else if (plans.items.length > 0) {
+          // Locate-only plan metadata blocks user_explicit memory elevation,
+          // while still allowing same-turn schedule_update(edit) with revision CAS & authorizePlanWrite.
+          this.#markCurrentTurnLocalItemList('schedule_list:plans');
         }
         return {
           plans,
@@ -2478,9 +2508,27 @@ class SecretaryAppImpl implements SecretaryApp {
       updateSchedule: async (params: ScheduleUpdateToolParams, signal?: AbortSignal) => {
         const turnState = requireScheduleTurn(params.activeRun);
         if (params.action === 'edit') {
+          if (turnState.sawUntrustedContent) {
+            throw new SecretaryError(
+              'SCHEDULE_AUTHORITY_FORBIDDEN',
+              `Cannot edit schedule after observing untrusted content (${turnState.untrustedReason ?? 'untrusted_source'}) in the same foreground turn.`
+            );
+          }
           const existing = await this.#scheduleStore.get(params.scheduleId);
-          const nextAction = params.scheduleAction ?? existing?.action;
-          if (nextAction?.kind === 'run_work') {
+          if (!existing) {
+            throw new SecretaryError(
+              'SCHEDULE_NOT_FOUND',
+              `Schedule "${params.scheduleId}" was not found.`
+            );
+          }
+          if (existing.revision !== params.expectedRevision) {
+            throw new SecretaryError(
+              'SCHEDULE_CONFLICT',
+              `Schedule "${params.scheduleId}" is at revision ${existing.revision}, expected ${params.expectedRevision}.`
+            );
+          }
+          const nextAction = params.scheduleAction ?? existing.action;
+          if (nextAction.kind === 'run_work') {
             if (!this.#workerProfiles[nextAction.capabilityProfileRef]) {
               throw new SecretaryError(
                 'PROFILE_NOT_AUTHORIZED',
@@ -2492,16 +2540,11 @@ class SecretaryAppImpl implements SecretaryApp {
               action: 'edit',
               scheduleId: params.scheduleId,
               expectedRevision: params.expectedRevision,
-              title: params.title ?? existing?.title ?? params.scheduleId,
-              rule: params.rule ?? (existing?.rule as ScheduleCreateToolParams['rule']),
+              title: params.title ?? existing.title,
+              rule: params.rule ?? (existing.rule as ScheduleCreateToolParams['rule']),
               targetAction: nextAction,
               ...(signal !== undefined ? { signal } : {}),
             });
-          } else if (turnState.sawUntrustedContent) {
-            throw new SecretaryError(
-              'SCHEDULE_AUTHORITY_FORBIDDEN',
-              'Cannot edit schedule on a tainted foreground turn.'
-            );
           }
         }
         const updateInput: ScheduleUpdateInput =
@@ -2583,25 +2626,54 @@ class SecretaryAppImpl implements SecretaryApp {
           ...(params.conditionKind !== undefined ? { conditionKind: params.conditionKind } : {}),
           ...(params.limit !== undefined ? { limit: params.limit } : {}),
         });
-        const includeRecords = params.includeRecords ?? true;
+        const includeRecords = params.includeRecords ?? false;
         const records = includeRecords
           ? await this.#triggerStore.listRecords({
               ...(params.unreadRecordsOnly === true ? { unreadOnly: true } : {}),
               limit: 20,
             })
           : undefined;
-        if (triggers.items.length > 0 || (records !== undefined && records.items.length > 0)) {
-          this.#markCurrentTurnUntrusted('trigger_list:items');
+        if (records !== undefined && records.items.length > 0) {
+          this.#markCurrentTurnUntrusted('trigger_list:records');
+        } else if (triggers.items.length > 0) {
+          // Locate-only trigger metadata blocks user_explicit memory elevation,
+          // while still allowing same-turn trigger_update(edit) with revision CAS.
+          this.#markCurrentTurnLocalItemList('trigger_list:triggers');
         }
         return { triggers, ...(records !== undefined ? { records } : {}) };
       },
       updateTrigger: async (params: TriggerUpdateToolParams) => {
         const turnState = requireTriggerTurn(params.activeRun);
-        if (params.action === 'edit' && turnState.sawUntrustedContent) {
-          throw new SecretaryError(
-            'TRIGGER_AUTHORITY_FORBIDDEN',
-            'Cannot edit trigger on a tainted foreground turn.'
-          );
+        if (params.action === 'edit') {
+          if (turnState.sawUntrustedContent) {
+            throw new SecretaryError(
+              'TRIGGER_AUTHORITY_FORBIDDEN',
+              `Cannot edit trigger after observing untrusted content (${turnState.untrustedReason ?? 'untrusted_source'}) in the same foreground turn.`
+            );
+          }
+          const existing = await this.#triggerStore.get(params.triggerId);
+          if (!existing) {
+            throw new SecretaryError(
+              'TRIGGER_NOT_FOUND',
+              `Trigger "${params.triggerId}" was not found.`
+            );
+          }
+          if (existing.revision !== params.expectedRevision) {
+            throw new SecretaryError(
+              'TRIGGER_CONFLICT',
+              `Trigger "${params.triggerId}" is at revision ${existing.revision}, expected ${params.expectedRevision}.`
+            );
+          }
+          const nextAction = params.triggerAction ?? existing.action;
+          if (
+            nextAction.kind === 'continue_work' &&
+            !this.#workerProfiles[nextAction.capabilityProfileRef]
+          ) {
+            throw new SecretaryError(
+              'PROFILE_NOT_AUTHORIZED',
+              `Unknown or unauthorized worker capability profile "${nextAction.capabilityProfileRef}".`
+            );
+          }
         }
         const updateInput: TriggerUpdateInput =
           params.action === 'cancel'
@@ -5943,12 +6015,34 @@ class SecretaryAppImpl implements SecretaryApp {
             )
           : sorted;
         const items = filtered.slice(0, limit);
+        if (params.view === 'locate') {
+          return {
+            totalManaged: summaries.length,
+            availableProfileRefs: Object.keys(this.#workerProfiles),
+            view: 'locate' as const,
+            items: items.map((item) => ({
+              sessionId: item.sessionId,
+              assignmentSeq: item.assignmentSeq,
+              title: item.title,
+              capabilityProfileRef: item.capabilityProfileRef,
+              workStatus: item.workStatus,
+              stageVersion: item.stageVersion,
+              requirementRevision: item.requirementRevision,
+              settlement: item.settlement,
+              verificationStatus: item.verificationStatus,
+              hasOpenQuestion: item.openQuestion !== undefined,
+              hasLastDelivery: item.lastDelivery !== undefined,
+              hasToolFailures: item.toolFailures.length > 0,
+            })),
+          };
+        }
         if (items.some(summaryHasUntrustedWorkerText)) {
           this.#markCurrentTurnUntrusted('session_list:worker_text');
         }
         return {
           totalManaged: summaries.length,
           availableProfileRefs: Object.keys(this.#workerProfiles),
+          view: 'summary' as const,
           items,
         };
       },

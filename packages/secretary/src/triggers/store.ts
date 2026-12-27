@@ -611,8 +611,7 @@ export class TriggerStore {
       if (tr.status !== 'watching' || tr.condition.kind !== 'todo_still_open_at') continue;
       if (this.#pausedTriggerIds.has(tr.triggerId)) continue;
       if (
-        !earliest ||
-        earliest.condition.kind !== 'todo_still_open_at' ||
+        earliest?.condition.kind !== 'todo_still_open_at' ||
         tr.condition.atMs < earliest.condition.atMs ||
         (tr.condition.atMs === earliest.condition.atMs && tr.triggerId < earliest.triggerId)
       ) {
@@ -626,7 +625,7 @@ export class TriggerStore {
     this.#clearActiveTimer();
     if (!this.isAvailable()) return;
     const earliest = this.#findNextTimedTrigger();
-    if (!earliest || earliest.condition.kind !== 'todo_still_open_at') return;
+    if (earliest?.condition.kind !== 'todo_still_open_at') return;
 
     const nowMs = this.#config.clock.now();
     const remainingMs = earliest.condition.atMs - nowMs;
@@ -1476,7 +1475,8 @@ export class TriggerStore {
       return true;
     };
     for (const r of unread) {
-      if (!tryPush(`- [TRIG:${r.kind}] "${escapeUntrustedSingleLine(r.triggerTitle, 60)}"`, true)) {
+      // Safe host metadata only (no trigger message/preview/reason/title prose auto-injected into unrelated turns).
+      if (!tryPush(`- [TRIG:${r.kind}] recordId=${r.recordId} triggerId=${r.triggerId}`, false)) {
         break;
       }
     }
@@ -1487,7 +1487,7 @@ export class TriggerStore {
           : `workReady(${tr.condition.sourceSessionId})`;
       if (
         !tryPush(
-          `- [WATCH rev=${tr.revision}] "${escapeUntrustedSingleLine(tr.title, 60)}" ${condLabel}`,
+          `- [WATCH id=${tr.triggerId} rev=${tr.revision}] "${escapeUntrustedSingleLine(tr.title, 60)}" ${condLabel}`,
           false
         )
       ) {

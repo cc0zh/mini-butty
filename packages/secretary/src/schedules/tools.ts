@@ -164,7 +164,11 @@ export function createSecretaryScheduleTools(params: {
           status: { type: 'string', enum: ['active', 'paused', 'completed', 'cancelled', 'all'] },
           actionKind: { type: 'string', enum: ['reminder', 'run_work'] },
           query: { type: 'string', maxLength: 200 },
-          includeOccurrences: { type: 'boolean' },
+          includeOccurrences: {
+            type: 'boolean',
+            description:
+              'Include execution/reminder occurrence records (default false: locate plans only; set true only when inspecting occurrence details, which taints the turn for sensitive writes).',
+          },
           unreadOccurrencesOnly: { type: 'boolean' },
           limit: { type: 'integer', minimum: 1, maximum: 100 },
         },

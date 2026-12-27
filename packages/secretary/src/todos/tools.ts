@@ -578,7 +578,8 @@ export function createSecretaryTodoTools(params: {
           },
           includeReminders: {
             type: 'boolean',
-            description: 'Include persisted reminder trigger records (default true).',
+            description:
+              'Include persisted reminder trigger records (default false: locate todos only; set true only when inspecting reminder payloads, which taints the turn for sensitive writes).',
           },
           unreadRemindersOnly: {
             type: 'boolean',

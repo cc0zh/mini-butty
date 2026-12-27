@@ -1924,8 +1924,13 @@ export class ScheduleStore {
     };
 
     for (const occ of unreadOcc) {
-      const safeTitle = escapeUntrustedSingleLine(occ.scheduleTitle, 60);
-      if (!tryPush(`- [OCC:${occ.status}] "${safeTitle}" for=${occ.scheduledForLocal}`, true)) {
+      // Safe host metadata only (no occurrence message/reason/title prose auto-injected into unrelated turns).
+      if (
+        !tryPush(
+          `- [OCC:${occ.status}] occurrenceId=${occ.occurrenceId} scheduleId=${occ.scheduleId} for=${occ.scheduledForLocal}`,
+          false
+        )
+      ) {
         break;
       }
     }
@@ -1933,7 +1938,7 @@ export class ScheduleStore {
       const safeTitle = escapeUntrustedSingleLine(plan.title, 60);
       if (
         !tryPush(
-          `- [PLAN:${plan.status} rev=${plan.revision} ${plan.action.kind}] "${safeTitle}" ${formatRuleSummary(plan.rule)} next=${plan.nextRunAtLocal ?? 'none'}`,
+          `- [PLAN:${plan.status} id=${plan.scheduleId} rev=${plan.revision} ${plan.action.kind}] "${safeTitle}" ${formatRuleSummary(plan.rule)} next=${plan.nextRunAtLocal ?? 'none'}`,
           false
         )
       ) {

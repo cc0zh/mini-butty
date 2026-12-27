@@ -236,10 +236,28 @@ export interface SecretaryToolCoordinator {
     readonly query?: string;
     readonly limit?: number;
     readonly orderBy?: 'assignment' | 'active';
+    readonly view?: 'summary' | 'locate';
   }): Promise<{
     readonly totalManaged: number;
     readonly availableProfileRefs: readonly string[];
-    readonly items: readonly SecretaryWorkerSummary[];
+    readonly view?: 'summary' | 'locate';
+    readonly items: readonly (
+      | SecretaryWorkerSummary
+      | {
+          readonly sessionId: string;
+          readonly assignmentSeq: number;
+          readonly title: string;
+          readonly capabilityProfileRef: string;
+          readonly workStatus: SecretaryWorkerSummary['workStatus'];
+          readonly stageVersion: number;
+          readonly requirementRevision: number;
+          readonly settlement: SecretaryWorkerSummary['settlement'];
+          readonly verificationStatus: SecretaryWorkerSummary['verificationStatus'];
+          readonly hasOpenQuestion: boolean;
+          readonly hasLastDelivery: boolean;
+          readonly hasToolFailures: boolean;
+        }
+    )[];
   }>;
   readSession(params: SessionReadToolParams): Promise<SessionReadToolResult>;
   searchSessions(params: SessionSearchToolParams): Promise<SessionSearchResult>;
@@ -376,7 +394,7 @@ export function createSecretaryTools(
     'useGoal',
     'goalText',
   ]);
-  const listAllowed = new Set(['query', 'limit', 'orderBy']);
+  const listAllowed = new Set(['query', 'limit', 'orderBy', 'view']);
   const readAllowed = new Set([
     'sessionId',
     'view',
@@ -482,7 +500,12 @@ export function createSecretaryTools(
 
   const validateListArgs = (
     raw: unknown
-  ): { query?: string; limit?: number; orderBy?: 'assignment' | 'active' } => {
+  ): {
+    query?: string;
+    limit?: number;
+    orderBy?: 'assignment' | 'active';
+    view?: 'summary' | 'locate';
+  } => {
     if (raw === undefined) {
       return {};
     }
@@ -493,10 +516,15 @@ export function createSecretaryTools(
     if (orderByRaw !== undefined && orderByRaw !== 'assignment' && orderByRaw !== 'active') {
       throw new Error('Invalid session_list arguments: "orderBy" must be assignment or active.');
     }
+    const viewRaw = readOptionalString(obj, 'view', 'session_list', 32);
+    if (viewRaw !== undefined && viewRaw !== 'summary' && viewRaw !== 'locate') {
+      throw new Error('Invalid session_list arguments: "view" must be summary or locate.');
+    }
     return {
       ...(query !== undefined ? { query } : {}),
       ...(limit !== undefined ? { limit } : {}),
       ...(orderByRaw !== undefined ? { orderBy: orderByRaw } : {}),
+      ...(viewRaw !== undefined ? { view: viewRaw } : {}),
     };
   };
 
@@ -857,12 +885,12 @@ export function createSecretaryTools(
   };
 
   const listTool: HostToolRegistration = {
-    observableArgs: ['query', 'limit', 'orderBy'],
+    observableArgs: ['query', 'limit', 'orderBy', 'view'],
     tool: {
       name: 'session_list',
       label: 'List Worker Sessions',
       description:
-        'Read-only lookup of delegated worker sessions managed by this secretary. Preserves original assignmentSeq order (#1, #2, ...). Never wakes unloaded workers or modifies goals.',
+        'Read-only lookup of delegated worker sessions managed by this secretary. Preserves original assignmentSeq order (#1, #2, ...). Use view="locate" for safe compact metadata (sessionId/title/status/stage) without pulling untrusted worker/delivery prose. Never wakes unloaded workers or modifies goals.',
       parameters: {
         type: 'object',
         properties: {
@@ -883,6 +911,12 @@ export function createSecretaryTools(
             enum: ['assignment', 'active'],
             description:
               'Ordering: "assignment" (default, original #1/#2 dispatch order) or "active" (active/paused first).',
+          },
+          view: {
+            type: 'string',
+            enum: ['summary', 'locate'],
+            description:
+              'Output view: "summary" (default, full worker summary) or "locate" (safe compact identity/status metadata without worker/delivery prose).',
           },
         },
         additionalProperties: false,

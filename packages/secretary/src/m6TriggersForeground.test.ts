@@ -54,12 +54,51 @@ function createIsolatedEnv(prefix: string) {
   };
 }
 
-function makeFakeClock(initialIso: string): TodoClock {
-  const nowMs = Date.parse(initialIso);
-  return {
+function createFakeClock(initialIso: string) {
+  let nowMs = Date.parse(initialIso);
+  let nextId = 1;
+  const timers: Array<{
+    id: number;
+    fireAtMs: number;
+    callback: () => void;
+    cancelled: boolean;
+    fired: boolean;
+  }> = [];
+  const clock: TodoClock = {
     now: () => nowMs,
-    setTimeout: (cb, ms) => setTimeout(cb, ms),
-    clearTimeout: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
+    setTimeout: (callback, delayMs) => {
+      const t = {
+        id: nextId++,
+        fireAtMs: nowMs + delayMs,
+        callback,
+        cancelled: false,
+        fired: false,
+      };
+      timers.push(t);
+      return t;
+    },
+    clearTimeout: (h) => {
+      if (h) (h as { cancelled: boolean }).cancelled = true;
+    },
+  };
+  return {
+    clock,
+    async advanceTo(iso: string) {
+      const target = Date.parse(iso);
+      while (true) {
+        const next = timers
+          .filter((t) => !t.cancelled && !t.fired && t.fireAtMs <= target)
+          .sort((a, b) => a.fireAtMs - b.fireAtMs || a.id - b.id)[0];
+        if (!next) break;
+        nowMs = Math.max(nowMs, next.fireAtMs);
+        next.fired = true;
+        next.callback();
+        for (let i = 0; i < 8; i += 1) await Promise.resolve();
+        await new Promise((r) => setTimeout(r, 0));
+      }
+      nowMs = Math.max(nowMs, target);
+      for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    },
   };
 }
 
@@ -168,7 +207,11 @@ describe('[M6.3 Integration] Foreground trigger tools, tainted turn block, and b
 
       if (userText.includes('TAINT_THEN_TRIG')) {
         if (toolOutputs.length === 0) {
-          await sendWireToolCall(ctx, api, { id: 'tc-t-todo', name: 'todo_list', args: {} });
+          await sendWireToolCall(ctx, api, {
+            id: 'tc-t-todo',
+            name: 'todo_list',
+            args: { includeReminders: true },
+          });
           return;
         }
         if (toolOutputs.length === 1) {
@@ -209,6 +252,7 @@ describe('[M6.3 Integration] Foreground trigger tools, tainted turn block, and b
     });
     servers.push(server);
 
+    const fc = createFakeClock('2027-01-01T00:00:00Z');
     const app = await createSecretaryApp({
       dataDir: env.dataDir,
       project: { projectId: 'proj-m63-fg', workspace: env.workspace },
@@ -220,19 +264,24 @@ describe('[M6.3 Integration] Foreground trigger tools, tainted turn block, and b
         enabled: true,
         foregroundModel: true,
         defaultTimeZone: 'Asia/Shanghai',
-        clock: makeFakeClock('2027-01-01T00:00:00Z'),
+        clock: fc.clock,
       },
       triggers: {
         enabled: true,
         foregroundModel: true,
         defaultTimeZone: 'Asia/Shanghai',
-        clock: makeFakeClock('2027-01-01T00:00:00Z'),
+        clock: fc.clock,
       },
     });
     apps.push(app);
 
-    const todo = await app.todos.create({ title: '报销审批' });
+    const todo = await app.todos.create({
+      title: '报销审批',
+      remindAt: '2027-01-01T00:00:01Z',
+    });
     targetTodoId = todo.todoId;
+    await fc.advanceTo('2027-01-01T00:00:02Z');
+    expect((await app.todos.listReminders()).total).toBe(1);
 
     await app.send('CREATE_AND_CANCEL_TRIG');
     expect(observedTools).toEqual(

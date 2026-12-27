@@ -963,7 +963,7 @@ export class TodoStore {
       return;
     }
     const earliest = this.#findNextScheduledItem(this.#snapshot);
-    if (!earliest || earliest.reminder.status !== 'scheduled') {
+    if (earliest?.reminder.status !== 'scheduled') {
       return;
     }
     const nowMs = this.#config.clock.now();
@@ -1953,9 +1953,14 @@ export class TodoStore {
     };
 
     for (const rem of unreadReminders) {
-      const safeTitle = escapeUntrustedSingleLine(rem.title, 80);
       const modeTag = rem.deliveryMode === 'reopen_catchup' ? 'missed_on_reopen' : 'due';
-      if (!tryPushLine(`- [REMINDER:${modeTag}] "${safeTitle}" at=${rem.remindAtLocal}`, true)) {
+      // Safe host metadata only (no reminder title/note prose auto-injected into unrelated turns).
+      if (
+        !tryPushLine(
+          `- [REMINDER:${modeTag}] recordId=${rem.recordId} todoId=${rem.todoId} at=${rem.remindAtLocal}`,
+          false
+        )
+      ) {
         break;
       }
     }
@@ -1969,7 +1974,12 @@ export class TodoStore {
             ? `remindedAt=${item.reminder.remindAtLocal}`
             : 'noReminder';
       const dueTag = item.dueAtLocal !== undefined ? ` dueAt=${item.dueAtLocal}` : '';
-      if (!tryPushLine(`- [TODO rev=${item.revision}] "${safeTitle}" ${remTag}${dueTag}`, false)) {
+      if (
+        !tryPushLine(
+          `- [TODO id=${item.todoId} rev=${item.revision}] "${safeTitle}" ${remTag}${dueTag}`,
+          false
+        )
+      ) {
         break;
       }
     }

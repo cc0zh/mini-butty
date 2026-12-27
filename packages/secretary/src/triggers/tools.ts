@@ -138,7 +138,11 @@ export function createSecretaryTriggerTools(params: {
         properties: {
           status: { type: 'string' },
           conditionKind: { type: 'string', enum: ['todo_still_open_at', 'work_outcome_ready'] },
-          includeRecords: { type: 'boolean' },
+          includeRecords: {
+            type: 'boolean',
+            description:
+              'Include trigger event records (default false: locate triggers only; set true only when inspecting trigger records, which taints the turn for sensitive writes).',
+          },
           unreadRecordsOnly: { type: 'boolean' },
           limit: { type: 'integer', minimum: 1, maximum: 100 },
         },
