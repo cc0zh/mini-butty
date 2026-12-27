@@ -67,6 +67,11 @@ describe('[Module Boundary] Runtime package isolation from Pi internals and circ
     expect(files).toContain('runtime.ts');
     expect(files).toContain('goals.ts');
     expect(files).toContain('trace.ts');
+    expect(files).toContain('session/hostManager.ts');
+    expect(files).toContain('session/deliveryQueue.ts');
+    expect(files).toContain('session/goalContinuation.ts');
+    expect(files).toContain('session/executionRunner.ts');
+    expect(files).toContain('session/lifecycleRecovery.ts');
 
     for (const relPath of files) {
       const content = readFileSync(join(srcDir, relPath), 'utf8');
@@ -76,6 +81,12 @@ describe('[Module Boundary] Runtime package isolation from Pi internals and circ
       expect(content, `${relPath} must not import engine/shared internal paths`).not.toMatch(
         /packages\/(?:engine|shared)\/src|(?:\.\.\/){2,}(?:engine|shared)/
       );
+      if (relPath.startsWith('session/')) {
+        expect(
+          content,
+          `${relPath} must not import sessionInstance or reference RuntimeSessionImpl`
+        ).not.toMatch(/sessionInstance|RuntimeSessionImpl/);
+      }
     }
   });
 
