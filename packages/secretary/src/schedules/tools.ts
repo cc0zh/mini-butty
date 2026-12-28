@@ -1,8 +1,7 @@
-import type { HostToolDefinition, HostToolRegistration } from '@mini-butty/engine';
+import type { HostToolDefinition, HostToolRegistration } from '@mini-butty/runtime';
+import { isPlainObject, serializeUntrustedJson } from '@mini-butty/shared';
 import { SecretaryError } from '../errors.js';
 import type { SecretaryActiveRunSnapshot } from '../skills.js';
-import { isPlainObject } from '../storage.js';
-import { serializeUntrustedJson } from '../text.js';
 import type {
   ScheduleAction,
   ScheduleListResult,

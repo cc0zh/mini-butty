@@ -1,6 +1,85 @@
-export const DATA_BEGIN_TAG = '<DATA_BEGIN>';
-export const DATA_END_TAG = '<DATA_END>';
-export const DEFAULT_MIN_SECRET_LENGTH = 3;
+function utf8BytesOfCodePoint(cp: number): number {
+  if (cp <= 0x7f) {
+    return 1;
+  }
+  if (cp <= 0x7ff) {
+    return 2;
+  }
+  if (cp <= 0xffff) {
+    return 3;
+  }
+  return 4;
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+/**
+ * Slices a UTF-8 byte-bounded prefix from `text` on Unicode code-point boundaries,
+ * never splitting multi-byte UTF-8 sequences or UTF-16 surrogate pairs.
+ */
+export function sliceHeadUtf8(text: string, maxBytes: number): string {
+  if (maxBytes <= 0 || text.length === 0) {
+    return '';
+  }
+  let usedBytes = 0;
+  let index = 0;
+  while (index < text.length) {
+    const code = text.charCodeAt(index);
+    let step = 1;
+    let bytes: number;
+    if (
+      isHighSurrogate(code) &&
+      index + 1 < text.length &&
+      isLowSurrogate(text.charCodeAt(index + 1))
+    ) {
+      step = 2;
+      bytes = 4;
+    } else {
+      bytes = utf8BytesOfCodePoint(code);
+    }
+    if (usedBytes + bytes > maxBytes) {
+      break;
+    }
+    usedBytes += bytes;
+    index += step;
+  }
+  return text.slice(0, index);
+}
+
+/**
+ * Slices a UTF-8 byte-bounded suffix from `text` on Unicode code-point boundaries,
+ * never splitting multi-byte UTF-8 sequences or UTF-16 surrogate pairs.
+ */
+export function sliceTailUtf8(text: string, maxBytes: number): string {
+  if (maxBytes <= 0 || text.length === 0) {
+    return '';
+  }
+  let usedBytes = 0;
+  let index = text.length;
+  while (index > 0) {
+    const prevCode = text.charCodeAt(index - 1);
+    let step = 1;
+    let bytes: number;
+    if (isLowSurrogate(prevCode) && index >= 2 && isHighSurrogate(text.charCodeAt(index - 2))) {
+      step = 2;
+      bytes = 4;
+    } else {
+      bytes = utf8BytesOfCodePoint(prevCode);
+    }
+    if (usedBytes + bytes > maxBytes) {
+      break;
+    }
+    usedBytes += bytes;
+    index -= step;
+  }
+  return text.slice(index);
+}
 
 /**
  * Counts Unicode code points in `text` without splitting UTF-16 surrogate pairs.
@@ -174,46 +253,4 @@ export function collapseControlWhitespace(raw: string): string {
     }
   }
   return prevSpace && out.endsWith(' ') ? out.slice(0, -1) : out;
-}
-
-/**
- * Sanitizes untrusted text for safe single-line rendering inside quoted fields and
- * `<DATA_BEGIN>..<DATA_END>` prompt envelopes.
- */
-export function escapeUntrustedSingleLine(raw: string, maxCodePoints: number): string {
-  const collapsed = collapseControlWhitespace(raw);
-  const truncated = truncateCodePoints(collapsed, maxCodePoints);
-  return truncated
-    .replace(/\\/gu, '\\\\')
-    .replace(/"/gu, '\\"')
-    .replace(/</gu, '\\u003c')
-    .replace(/>/gu, '\\u003e');
-}
-
-/**
- * Serializes an untrusted payload as pretty JSON with angle brackets and Unicode line
- * separators escaped so embedded content cannot break out of prompt delimiters.
- */
-export function serializeUntrustedJson(payload: unknown): string {
-  return JSON.stringify(payload, null, 2)
-    .replace(/</gu, '\\u003c')
-    .replace(/>/gu, '\\u003e')
-    .replace(/\u2028/gu, '\\u2028')
-    .replace(/\u2029/gu, '\\u2029');
-}
-
-/**
- * Collects unique non-empty secret strings meeting `minLength` (default `3`).
- */
-export function collectConfiguredSecrets(
-  sources: readonly (string | undefined)[],
-  minLength = DEFAULT_MIN_SECRET_LENGTH
-): string[] {
-  const out = new Set<string>();
-  for (const value of sources) {
-    if (typeof value === 'string' && value.length >= minLength) {
-      out.add(value);
-    }
-  }
-  return [...out].sort((a, b) => b.length - a.length);
 }

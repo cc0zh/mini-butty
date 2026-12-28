@@ -8,7 +8,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Type } from '@mini-butty/engine/testing';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -28,14 +28,61 @@ const DUMMY_MAGPIE = {
   apiKey: 'dummy-runtime-test-key',
 };
 
-describe('[Module Boundary] Runtime package isolation from Pi internals', () => {
+function collectProductionTsFiles(dir: string, prefix = ''): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      if (entry.name === 'testing' || entry.name === 'scripts') {
+        continue;
+      }
+      out.push(...collectProductionTsFiles(join(dir, entry.name), rel));
+    } else if (entry.isFile() && entry.name.endsWith('.ts') && !entry.name.endsWith('.test.ts')) {
+      out.push(rel);
+    }
+  }
+  return out.sort();
+}
+
+function stripCommentsAndStrings(code: string): string {
+  let out = '';
+  let i = 0;
+  while (i < code.length) {
+    const ch = code[i];
+    const next = code[i + 1];
+    if (ch === '/' && next === '/') {
+      while (i < code.length && code[i] !== '\n') i += 1;
+    } else if (ch === '/' && next === '*') {
+      i += 2;
+      while (i + 1 < code.length && !(code[i] === '*' && code[i + 1] === '/')) i += 1;
+      i += 2;
+    } else if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i += 1;
+      while (i < code.length) {
+        if (code[i] === '\\') {
+          i += 2;
+        } else if (code[i] === quote) {
+          i += 1;
+          break;
+        } else {
+          i += 1;
+        }
+      }
+      out += '""';
+    } else {
+      out += ch;
+      i += 1;
+    }
+  }
+  return out;
+}
+
+describe('[Module Boundary] Runtime package isolation, acyclicity, and determinism guardrails', () => {
+  const srcDir = dirname(fileURLToPath(import.meta.url));
+
   it('ensures packages/runtime/src has zero direct imports from @earendil-works/pi-*', () => {
-    const srcDir = dirname(fileURLToPath(import.meta.url));
-    const files = readdirSync(srcDir, { withFileTypes: true })
-      .filter(
-        (entry) => entry.isFile() && entry.name.endsWith('.ts') && !entry.name.endsWith('.test.ts')
-      )
-      .map((entry) => entry.name);
+    const files = collectProductionTsFiles(srcDir);
 
     for (const fileName of files) {
       const content = readFileSync(join(srcDir, fileName), 'utf8');
@@ -43,6 +90,123 @@ describe('[Module Boundary] Runtime package isolation from Pi internals', () => 
         /@earendil-works\/pi-/
       );
     }
+  });
+
+  it('enforces acyclic relative imports across packages/runtime/src production files', () => {
+    const files = collectProductionTsFiles(srcDir);
+    const fileSet = new Set(files);
+    const importRe = /(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"](\.[^'"]+)['"]/g;
+    const adj = new Map<string, string[]>();
+
+    for (const file of files) {
+      const raw = readFileSync(join(srcDir, file), 'utf8');
+      const stripped = raw.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*/g, '');
+      const edges: string[] = [];
+      for (const match of stripped.matchAll(importRe)) {
+        const spec = match[1];
+        if (!spec) continue;
+        let target = posix.normalize(posix.join(posix.dirname(file), spec));
+        if (target.endsWith('.js')) {
+          target = `${target.slice(0, -3)}.ts`;
+        } else if (!target.endsWith('.ts')) {
+          if (fileSet.has(`${target}.ts`)) target = `${target}.ts`;
+          else if (fileSet.has(`${target}/index.ts`)) target = `${target}/index.ts`;
+        }
+        if (fileSet.has(target)) {
+          edges.push(target);
+        }
+      }
+      adj.set(file, edges);
+    }
+
+    const color = new Map<string, 0 | 1 | 2>();
+    const stack: string[] = [];
+    const cycles: string[] = [];
+    const dfs = (u: string): void => {
+      color.set(u, 1);
+      stack.push(u);
+      for (const v of adj.get(u) ?? []) {
+        const c = color.get(v) ?? 0;
+        if (c === 1) {
+          cycles.push([...stack.slice(stack.indexOf(v)), v].join(' -> '));
+        } else if (c === 0) {
+          dfs(v);
+        }
+      }
+      stack.pop();
+      color.set(u, 2);
+    };
+
+    for (const file of files) {
+      if ((color.get(file) ?? 0) === 0) {
+        dfs(file);
+      }
+    }
+
+    expect(
+      cycles,
+      `Circular imports detected in packages/runtime/src: ${cycles.join('; ')}`
+    ).toEqual([]);
+  });
+
+  it('enforces a strict ratchet against new naked timers and uninjected wall-clock calls', () => {
+    /**
+     * Explicit 1d13740 baseline allowlist (strict ratchet: counts may decrease, never increase,
+     * and unlisted files must have 0 occurrences). Remove entries as modules migrate to an
+     * injected clock/scheduler.
+     */
+    const BASELINE_ALLOWLIST: Record<
+      string,
+      Partial<Record<'setTimeout' | 'setInterval' | 'Date.now' | 'new Date()', number>>
+    > = {
+      // Pre-existing approval timeout & timestamp bookkeeping (1d13740)
+      'approvals.ts': { setTimeout: 1, 'Date.now': 2, 'new Date()': 2 },
+      // Pre-existing event envelope timestamp (1d13740)
+      'events.ts': { 'new Date()': 1 },
+      // Pre-existing goal persistence updatedAt monotonicity (1d13740)
+      'goals.ts': { 'Date.now': 2, 'new Date()': 2 },
+      // Pre-existing crash-reconciliation timestamps (1d13740)
+      'reconcile.ts': { 'new Date()': 6 },
+      // Pre-existing session slot opening timestamp (1d13740)
+      'registry.ts': { 'new Date()': 1 },
+      // Pre-existing runtime session creation/update timestamps (1d13740)
+      'runtime.ts': { 'new Date()': 2 },
+      // Pre-existing run lifecycle & settlement timestamps (1d13740)
+      'sessionInstance.ts': { 'Date.now': 1, 'new Date()': 5 },
+      // Pre-existing lock acquisition, retry backoff, and index timestamps (1d13740)
+      'storage.ts': { 'Date.now': 2, 'new Date()': 4 },
+      // Pre-existing execution trace persistence timestamps (1d13740)
+      'trace.ts': { 'new Date()': 3 },
+    };
+
+    const patterns: ReadonlyArray<
+      readonly ['setTimeout' | 'setInterval' | 'Date.now' | 'new Date()', RegExp]
+    > = [
+      ['setTimeout', /(?<![.\w$])\bsetTimeout\s*\(/g],
+      ['setInterval', /(?<![.\w$])\bsetInterval\s*\(/g],
+      ['Date.now', /(?<![.\w$])\bDate\.now\s*\(/g],
+      ['new Date()', /\bnew\s+Date\s*\(\s*\)/g],
+    ];
+
+    const files = collectProductionTsFiles(srcDir);
+    const violations: string[] = [];
+
+    for (const file of files) {
+      const stripped = stripCommentsAndStrings(readFileSync(join(srcDir, file), 'utf8'));
+      const allowed = BASELINE_ALLOWLIST[file] ?? {};
+      for (const [kind, regex] of patterns) {
+        const count = [...stripped.matchAll(regex)].length;
+        const maxAllowed = allowed[kind] ?? 0;
+        if (count > maxAllowed) {
+          violations.push(`${file}: ${kind} count ${count} exceeds baseline ${maxAllowed}`);
+        }
+      }
+    }
+
+    expect(
+      violations,
+      `New naked timer or wall-clock calls detected in packages/runtime/src:\n${violations.join('\n')}`
+    ).toEqual([]);
   });
 });
 

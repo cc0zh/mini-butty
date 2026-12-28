@@ -16,19 +16,36 @@ import type {
   HostDisposeResult,
   HostPromptConfig,
   HostRedactionOptions,
+  HostToolDefinition,
   HostToolInput,
   HostToolOutputOptions,
   HostToolPolicy,
+  HostToolRegistration,
   MagpieConfig,
   PersistedTurnBaseline,
   RunInputCacheStats,
   ToolExecutionStage,
   TransientContextInput,
+  TransientContextItem,
   UnpairedToolCallInfo,
 } from '@mini-butty/engine';
 import type { RuntimeErrorCode } from './errors.js';
 
-export type { AgentMessage };
+export type {
+  AgentMessage,
+  EngineCompactionConfig,
+  EngineEvent,
+  EngineRunOutcome,
+  HostPromptConfig,
+  HostRedactionOptions,
+  HostToolDefinition,
+  HostToolInput,
+  HostToolOutputOptions,
+  HostToolPolicy,
+  HostToolRegistration,
+  MagpieConfig,
+  TransientContextItem,
+};
 
 export type RuntimeRunStage =
   | 'pre_host'

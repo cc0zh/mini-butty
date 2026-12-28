@@ -1,19 +1,17 @@
 import type {
   EngineCompactionConfig,
   EngineRunOutcome,
-  HostPromptConfig,
-  HostRedactionOptions,
-  HostToolOutputOptions,
-  HostToolPolicy,
-  MagpieConfig,
-} from '@mini-butty/engine';
-import type {
   GoalAutoContinuationConfig,
   GoalDeclarationToolName,
   GoalResult,
   GoalSettlementRejectionReason,
   GoalSettlementStatus,
+  HostPromptConfig,
+  HostRedactionOptions,
+  HostToolOutputOptions,
+  HostToolPolicy,
   InterruptionResolutionStrategy,
+  MagpieConfig,
   PersistedInterruptionInfo,
   PersistedSessionSummary,
   RuntimeApprovalConfig,
@@ -113,19 +111,9 @@ export interface SecretarySkillReadResult {
 export type SecretaryStageSettlementStatus =
   'pending' | 'settled' | 'cancelled_pre_exec' | 'interrupted' | 'unsettled_unknown' | 'stopped';
 
-export type SecretaryVerificationStatus =
-  | 'available_goal_result'
-  | 'available_assistant_output'
-  | 'pending'
-  | 'paused'
-  | 'aborted'
-  | 'failed'
-  | 'interrupted'
-  | 'unsettled_unknown'
-  | 'cancelled_pre_exec'
-  | 'stopped'
-  | 'unverified_no_result'
-  | 'not_dispatched';
+import type { SecretaryVerificationStatus } from './verificationTypes.js';
+
+export type { SecretaryVerificationStatus };
 
 export type SecretaryWorkStatus = 'active' | 'paused' | 'stopped';
 

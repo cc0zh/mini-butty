@@ -1,4 +1,5 @@
-import type { HostToolDefinition, HostToolInput, HostToolRegistration } from '@mini-butty/engine';
+import type { HostToolDefinition, HostToolInput, HostToolRegistration } from '@mini-butty/runtime';
+import { isPlainObject as isPlainRecord } from '@mini-butty/shared';
 import { SecretaryError } from './errors.js';
 import type { PersistedManagedWorkerRecord, PersistedWorkerQuestion } from './types.js';
 
@@ -21,14 +22,6 @@ export interface AskUserToolResult {
 
 export interface WorkerQuestionCallbacks {
   raiseQuestion(params: AskUserToolParams): Promise<AskUserToolResult>;
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return false;
-  }
-  const proto = Object.getPrototypeOf(value) as unknown;
-  return proto === Object.prototype || proto === null;
 }
 
 export function validateAskUserArgs(raw: unknown): AskUserToolParams {

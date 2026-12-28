@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -34,41 +34,192 @@ function makeProfiles(): WorkerProfileRegistry {
   };
 }
 
-describe('[Module Boundary] Secretary isolation from Pi internals, Runtime internals, and getMessages()', () => {
-  it('ensures packages/secretary/src (including subdirectories) has zero direct imports from Pi internals, package internals, @mini-butty/shared, or getMessages()', () => {
-    const srcDir = dirname(fileURLToPath(import.meta.url));
-    const collectSourceFiles = (dir: string, prefix = ''): string[] => {
-      const out: string[] = [];
-      for (const entry of readdirSync(dir, { withFileTypes: true })) {
-        const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
-        if (entry.isDirectory()) {
-          out.push(...collectSourceFiles(join(dir, entry.name), rel));
-        } else if (
-          entry.isFile() &&
-          entry.name.endsWith('.ts') &&
-          !entry.name.endsWith('.test.ts')
-        ) {
-          out.push(rel);
+function collectProductionTsFiles(dir: string, prefix = ''): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      out.push(...collectProductionTsFiles(join(dir, entry.name), rel));
+    } else if (entry.isFile() && entry.name.endsWith('.ts') && !entry.name.endsWith('.test.ts')) {
+      out.push(rel);
+    }
+  }
+  return out.sort();
+}
+
+function stripCommentsAndStrings(code: string): string {
+  let out = '';
+  let i = 0;
+  while (i < code.length) {
+    const ch = code[i];
+    const next = code[i + 1];
+    if (ch === '/' && next === '/') {
+      while (i < code.length && code[i] !== '\n') i += 1;
+    } else if (ch === '/' && next === '*') {
+      i += 2;
+      while (i + 1 < code.length && !(code[i] === '*' && code[i + 1] === '/')) i += 1;
+      i += 2;
+    } else if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i += 1;
+      while (i < code.length) {
+        if (code[i] === '\\') {
+          i += 2;
+        } else if (code[i] === quote) {
+          i += 1;
+          break;
+        } else {
+          i += 1;
         }
       }
-      return out;
-    };
-    const files = collectSourceFiles(srcDir);
+      out += '""';
+    } else {
+      out += ch;
+      i += 1;
+    }
+  }
+  return out;
+}
+
+describe('[Module Boundary] Secretary isolation, acyclicity, and determinism guardrails', () => {
+  const srcDir = dirname(fileURLToPath(import.meta.url));
+
+  it('ensures packages/secretary/src has zero direct imports from Pi internals, @mini-butty/engine, package internals, or getMessages()', () => {
+    const files = collectProductionTsFiles(srcDir);
     expect(files.some((f) => f.startsWith('memory/'))).toBe(true);
+    expect(files.some((f) => f.startsWith('todos/'))).toBe(true);
+    expect(files.some((f) => f.startsWith('schedules/'))).toBe(true);
+    expect(files.some((f) => f.startsWith('triggers/'))).toBe(true);
 
     for (const fileName of files) {
       const content = readFileSync(join(srcDir, fileName), 'utf8');
       expect(content, `${fileName} must not import @earendil-works/pi-*`).not.toMatch(
         /@earendil-works\/pi-/
       );
+      expect(content, `${fileName} must not import @mini-butty/engine directly`).not.toMatch(
+        /@mini-butty\/engine(?:\/|['"])/
+      );
       expect(content, `${fileName} must not import runtime/engine internal paths`).not.toMatch(
         /packages\/(?:runtime|engine)\/src|\.\.\/\.\.\/(?:runtime|engine)/
       );
-      expect(content, `${fileName} must not import @mini-butty/shared`).not.toMatch(
-        /@mini-butty\/shared/
-      );
       expect(content, `${fileName} must not call .getMessages()`).not.toMatch(/\.getMessages\s*\(/);
     }
+
+    const pkgJson = JSON.parse(readFileSync(join(srcDir, '..', 'package.json'), 'utf8')) as {
+      readonly dependencies?: Record<string, string>;
+    };
+    expect(Object.keys(pkgJson.dependencies ?? {})).not.toContain('@mini-butty/engine');
+  });
+
+  it('enforces acyclic relative imports across packages/secretary/src production files', () => {
+    const files = collectProductionTsFiles(srcDir);
+    const fileSet = new Set(files);
+    const importRe = /(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"](\.[^'"]+)['"]/g;
+    const adj = new Map<string, string[]>();
+
+    for (const file of files) {
+      const raw = readFileSync(join(srcDir, file), 'utf8');
+      const stripped = raw.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*/g, '');
+      const edges: string[] = [];
+      for (const match of stripped.matchAll(importRe)) {
+        const spec = match[1];
+        if (!spec) continue;
+        let target = posix.normalize(posix.join(posix.dirname(file), spec));
+        if (target.endsWith('.js')) {
+          target = `${target.slice(0, -3)}.ts`;
+        } else if (!target.endsWith('.ts')) {
+          if (fileSet.has(`${target}.ts`)) target = `${target}.ts`;
+          else if (fileSet.has(`${target}/index.ts`)) target = `${target}/index.ts`;
+        }
+        if (fileSet.has(target)) {
+          edges.push(target);
+        }
+      }
+      adj.set(file, edges);
+    }
+
+    const color = new Map<string, 0 | 1 | 2>();
+    const stack: string[] = [];
+    const cycles: string[] = [];
+    const dfs = (u: string): void => {
+      color.set(u, 1);
+      stack.push(u);
+      for (const v of adj.get(u) ?? []) {
+        const c = color.get(v) ?? 0;
+        if (c === 1) {
+          cycles.push([...stack.slice(stack.indexOf(v)), v].join(' -> '));
+        } else if (c === 0) {
+          dfs(v);
+        }
+      }
+      stack.pop();
+      color.set(u, 2);
+    };
+
+    for (const file of files) {
+      if ((color.get(file) ?? 0) === 0) {
+        dfs(file);
+      }
+    }
+
+    expect(
+      cycles,
+      `Circular imports detected in packages/secretary/src: ${cycles.join('; ')}`
+    ).toEqual([]);
+  });
+
+  it('enforces a strict ratchet against new naked timers and uninjected wall-clock calls', () => {
+    /**
+     * Explicit 1d13740 baseline allowlist (strict ratchet: counts may decrease, never increase,
+     * and unlisted files must have 0 occurrences). Remove entries as modules migrate to an
+     * injected clock/scheduler.
+     */
+    const BASELINE_ALLOWLIST: Record<
+      string,
+      Partial<Record<'setTimeout' | 'setInterval' | 'Date.now' | 'new Date()', number>>
+    > = {
+      // Pre-existing memory note create/update/deprecate timestamps (1d13740)
+      'memory/store.ts': { 'new Date()': 5 },
+      // Default system-clock adapter fallback for injected TodoClock (1d13740)
+      'schedules/store.ts': { setTimeout: 2, 'Date.now': 1 },
+      // Pre-existing secretary orchestration & worker state timestamps (1d13740)
+      'secretary.ts': { 'new Date()': 24 },
+      // Pre-existing lock acquisition & store update timestamps (1d13740)
+      'storage.ts': { 'new Date()': 3 },
+      // Default system-clock adapter fallback for injected TodoClock (1d13740)
+      'todos/store.ts': { setTimeout: 2, 'Date.now': 1 },
+      // Default system-clock adapter fallback for injected TodoClock (1d13740)
+      'triggers/store.ts': { setTimeout: 2, 'Date.now': 1 },
+    };
+
+    const patterns: ReadonlyArray<
+      readonly ['setTimeout' | 'setInterval' | 'Date.now' | 'new Date()', RegExp]
+    > = [
+      ['setTimeout', /(?<![.\w$])\bsetTimeout\s*\(/g],
+      ['setInterval', /(?<![.\w$])\bsetInterval\s*\(/g],
+      ['Date.now', /(?<![.\w$])\bDate\.now\s*\(/g],
+      ['new Date()', /\bnew\s+Date\s*\(\s*\)/g],
+    ];
+
+    const files = collectProductionTsFiles(srcDir);
+    const violations: string[] = [];
+
+    for (const file of files) {
+      const stripped = stripCommentsAndStrings(readFileSync(join(srcDir, file), 'utf8'));
+      const allowed = BASELINE_ALLOWLIST[file] ?? {};
+      for (const [kind, regex] of patterns) {
+        const count = [...stripped.matchAll(regex)].length;
+        const maxAllowed = allowed[kind] ?? 0;
+        if (count > maxAllowed) {
+          violations.push(`${file}: ${kind} count ${count} exceeds baseline ${maxAllowed}`);
+        }
+      }
+    }
+
+    expect(
+      violations,
+      `New naked timer or wall-clock calls detected in packages/secretary/src:\n${violations.join('\n')}`
+    ).toEqual([]);
   });
 });
 

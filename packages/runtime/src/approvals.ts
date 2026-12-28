@@ -7,6 +7,7 @@ import type {
   HostToolApprovalResult,
   HostToolTargetInspection,
 } from '@mini-butty/engine';
+import { truncateCodePoints as truncateCodePointsShared } from '@mini-butty/shared';
 import { RuntimeError } from './errors.js';
 import type { RuntimeEventPayload } from './events.js';
 import { parseStrictIsoTimestampMs } from './goalResults.js';
@@ -94,15 +95,6 @@ export interface NormalizedRuntimeApprovalConfig {
   readonly classify?: RuntimeApprovalConfig['classify'];
 }
 
-function truncateCodePoints(text: string, maxCodePoints: number): string {
-  const points = Array.from(text);
-  if (points.length <= maxCodePoints) {
-    return text;
-  }
-  const keep = Math.max(1, maxCodePoints - 3);
-  return `${points.slice(0, keep).join('')}...`;
-}
-
 function sanitizeDisplayText(
   raw: string,
   scrubText: (text: string) => string,
@@ -113,7 +105,7 @@ function sanitizeDisplayText(
   if (scrubbed.length === 0) {
     return '[REDACTED]';
   }
-  return truncateCodePoints(scrubbed, maxCodePoints);
+  return truncateCodePointsShared(scrubbed, maxCodePoints, { ellipsis: '...' });
 }
 
 function sanitizeBoundedArgsPreview(
@@ -135,7 +127,9 @@ function sanitizeBoundedArgsPreview(
     }
     return Object.freeze({
       _truncatedPreview: true,
-      preview: truncateCodePoints(scrubbed, MAX_ARGS_PREVIEW_CODE_POINTS),
+      preview: truncateCodePointsShared(scrubbed, MAX_ARGS_PREVIEW_CODE_POINTS, {
+        ellipsis: '...',
+      }),
     });
   } catch {
     return '[REDACTED]';

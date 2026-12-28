@@ -1,6 +1,5 @@
+import { countCodePoints, isPlainObject, truncateCodePoints } from '@mini-butty/shared';
 import { SecretaryError } from '../errors.js';
-import { isPlainObject } from '../storage.js';
-import { countCodePoints, truncateCodePoints } from '../text.js';
 import {
   MAX_MEMORY_TOPIC_CODE_POINTS,
   type MemoryNoteCategory,

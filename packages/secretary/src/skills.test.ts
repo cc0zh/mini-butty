@@ -1,6 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DATA_BEGIN_TAG, DATA_END_TAG } from '@mini-butty/shared';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   createSecretaryApp,
@@ -21,7 +22,6 @@ import {
   resolveSkillsConfig,
   SKILLS_CATALOG_CONTEXT_LABEL,
 } from './skills.js';
-import { DATA_BEGIN_TAG, DATA_END_TAG } from './text.js';
 
 const DUMMY_MAGPIE = {
   baseUrl: 'http://127.0.0.1:1/v1',

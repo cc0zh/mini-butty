@@ -10,7 +10,6 @@ import {
   validatePersistedGoalResultRecord,
 } from './goalResults.js';
 import { freezeGoalSettlement, isValidGoalDeclarationFinalText } from './goalTools.js';
-import type { SessionRegistry } from './registry.js';
 import {
   isPlainObject,
   validateIdentifier,
@@ -1006,10 +1005,19 @@ export interface GoalController {
   settleGoal(options: SettleSessionGoalOptions): Promise<RuntimeGoalSettlement>;
 }
 
-export function createGoalController(params: {
+export interface GoalSessionRegistry<
+  TSlot extends { readonly kind: string } = { readonly kind: string },
+> {
+  getSlot(sessionId: string): TSlot | undefined;
+  verifySlotOwnership(slot: TSlot, sessionId: string, projectId: string, workspace?: string): void;
+}
+
+export function createGoalController<
+  TSlot extends { readonly kind: string } = { readonly kind: string },
+>(params: {
   readonly goalStore: SerializedGoalStore;
   readonly getIndexSnapshot: () => RuntimeIndexFile;
-  readonly registry: SessionRegistry;
+  readonly registry: GoalSessionRegistry<TSlot>;
   readonly assertOpen: () => void;
   readonly onSessionGoalCommitted?: (
     sessionId: string,
