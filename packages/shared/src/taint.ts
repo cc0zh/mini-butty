@@ -120,40 +120,22 @@ export function escapeUntrustedBlockText(raw: UntrustedText | string): string {
 }
 
 /**
- * Frames untrusted content inside a `<DATA_BEGIN>..<DATA_END>` envelope preceded by a
- * `TrustedMetadata` preamble. Enforces at compile time that `UntrustedText` cannot be placed
- * into the trusted `preamble`.
- *
- * Callers whose `body` lines are not already angle-bracket escaped should prefer
- * `renderUntrustedBlock`, which escapes `<` / `>` / Unicode line separators automatically.
- */
-export function frameUntrustedDataBlock(input: UntrustedDataFrameInput): FencedPromptBlock {
-  if (Array.isArray(input.body)) {
-    return [...input.preamble, DATA_BEGIN_TAG, ...input.body, DATA_END_TAG].join(
-      '\n'
-    ) as FencedPromptBlock;
-  }
-  if (input.omitEmptyBody && input.body.length === 0) {
-    return [...input.preamble, DATA_BEGIN_TAG, DATA_END_TAG].join('\n') as FencedPromptBlock;
-  }
-  return [...input.preamble, DATA_BEGIN_TAG, input.body, DATA_END_TAG].join(
-    '\n'
-  ) as FencedPromptBlock;
-}
-
-/**
- * Centralized fencing helper that escapes angle brackets and Unicode line separators across
- * `input.body` before wrapping it in `<DATA_BEGIN>..<DATA_END>` with a `TrustedMetadata`
+ * Centralized fail-closed fencing helper that escapes angle brackets and Unicode line separators
+ * across `input.body` before wrapping it in `<DATA_BEGIN>..<DATA_END>` with a `TrustedMetadata`
  * preamble, returning a branded `FencedPromptBlock`.
  */
 export function renderUntrustedBlock(input: UntrustedDataFrameInput): FencedPromptBlock {
-  const escapedBody =
-    typeof input.body === 'string'
-      ? escapeUntrustedBlockText(input.body)
-      : input.body.map((line) => escapeUntrustedBlockText(line));
-  return frameUntrustedDataBlock({
-    preamble: input.preamble,
-    body: escapedBody,
-    ...(input.omitEmptyBody !== undefined ? { omitEmptyBody: input.omitEmptyBody } : {}),
-  });
+  if (typeof input.body === 'string') {
+    const escapedBody = escapeUntrustedBlockText(input.body);
+    if (input.omitEmptyBody && escapedBody.length === 0) {
+      return [...input.preamble, DATA_BEGIN_TAG, DATA_END_TAG].join('\n') as FencedPromptBlock;
+    }
+    return [...input.preamble, DATA_BEGIN_TAG, escapedBody, DATA_END_TAG].join(
+      '\n'
+    ) as FencedPromptBlock;
+  }
+  const escapedLines = input.body.map((line) => escapeUntrustedBlockText(line));
+  return [...input.preamble, DATA_BEGIN_TAG, ...escapedLines, DATA_END_TAG].join(
+    '\n'
+  ) as FencedPromptBlock;
 }

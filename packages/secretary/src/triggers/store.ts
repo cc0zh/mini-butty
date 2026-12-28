@@ -9,8 +9,8 @@ import {
   DATA_END_TAG,
   escapeUntrustedSingleLine,
   fitUtf16CharsCodePointSafe,
-  frameUntrustedDataBlock,
   isPlainObject,
+  renderUntrustedBlock,
   truncateCodePoints,
 } from '@mini-butty/shared';
 import { SecretaryError } from '../errors.js';
@@ -1507,7 +1507,7 @@ export class TriggerStore {
     return {
       item: {
         label: TRIGGER_CONTEXT_LABEL,
-        content: frameUntrustedDataBlock({
+        content: renderUntrustedBlock({
           preamble: preambleLines,
           body: bounded,
           omitEmptyBody: true,

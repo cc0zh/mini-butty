@@ -3,6 +3,7 @@ export {
   type BoundedStringValidationOptions,
   isPlainObject,
   validateBoundedString,
+  validateOptionalBoundedString,
 } from './guards.js';
 export {
   collectConfiguredSecrets,
@@ -19,7 +20,6 @@ export {
   escapeUntrustedBlockText,
   escapeUntrustedSingleLine,
   type FencedPromptBlock,
-  frameUntrustedDataBlock,
   renderUntrustedBlock,
   serializeUntrustedJson,
   type TrustedMetadata,

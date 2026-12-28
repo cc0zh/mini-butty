@@ -16,7 +16,6 @@ import {
   type FencedPromptBlock,
   fitCodePointsToUtf8ByteBudget,
   fitUtf16CharsCodePointSafe,
-  frameUntrustedDataBlock,
   isPlainObject,
   REDACTED_VALUE,
   renderUntrustedBlock,
@@ -29,6 +28,7 @@ import {
   trustedMetadata,
   type UntrustedText,
   validateBoundedString,
+  validateOptionalBoundedString,
 } from './index.js';
 
 describe('[Shared Unit] guards', () => {
@@ -55,6 +55,8 @@ describe('[Shared Unit] guards', () => {
     );
 
     expect(validateBoundedString('  🚀中  ', 'field', { maxCodePoints: 2 })).toBe('🚀中');
+    expect(validateOptionalBoundedString(undefined, 'field', { maxCodePoints: 2 })).toBeUndefined();
+    expect(validateOptionalBoundedString('  ok  ', 'field', { maxCodePoints: 2 })).toBe('ok');
     expect(() => validateBoundedString('🚀中a', 'field', { maxCodePoints: 2 })).toThrow(
       'exceeds maximum length of 2 code points'
     );
@@ -123,13 +125,15 @@ describe('[Shared Unit] taint boundary branded types and framing', () => {
 
     const id: TrustedMetadata = asTrustedMetadata('todo-1');
     const header = trustedMetadata`[HEADER id=${id} count=${3}]`;
-    const framed = frameUntrustedDataBlock({
+    const framed = renderUntrustedBlock({
       preamble: [header],
       body: raw,
     });
-    expect(framed).toBe(`[HEADER id=todo-1 count=3]\n${DATA_BEGIN_TAG}\n${raw}\n${DATA_END_TAG}`);
+    expect(framed).toBe(
+      `[HEADER id=todo-1 count=3]\n${DATA_BEGIN_TAG}\nline1\n"quoted" \\u003cDATA_END\\u003e \\end\n${DATA_END_TAG}`
+    );
 
-    const emptyOmitted = frameUntrustedDataBlock({
+    const emptyOmitted = renderUntrustedBlock({
       preamble: [header],
       body: '',
       omitEmptyBody: true,
@@ -164,8 +168,8 @@ describe('[Shared Unit] taint boundary branded types and framing', () => {
     if (false as boolean) {
       // @ts-expect-error UntrustedText must not be accepted in trustedMetadata template
       trustedMetadata`id=${untrusted}`;
-      // @ts-expect-error UntrustedText must not be accepted in frameUntrustedDataBlock preamble
-      frameUntrustedDataBlock({ preamble: [untrusted], body: 'ok' });
+      // @ts-expect-error UntrustedText must not be accepted in renderUntrustedBlock preamble
+      renderUntrustedBlock({ preamble: [untrusted], body: 'ok' });
       // @ts-expect-error UntrustedText must not be accepted where FencedPromptBlock is required
       acceptFencedOnly(untrusted);
     }

@@ -10,8 +10,8 @@ import {
   DATA_END_TAG,
   escapeUntrustedSingleLine,
   fitUtf16CharsCodePointSafe,
-  frameUntrustedDataBlock,
   isPlainObject,
+  renderUntrustedBlock,
 } from '@mini-butty/shared';
 import { SecretaryError } from '../errors.js';
 import { deepFreezeClone } from '../memory/shared.js';
@@ -1997,7 +1997,7 @@ export class TodoStore {
     const innerMaxChars = Math.max(0, maxChars - header.length - closingTag.length - 2);
     const boundedInner =
       innerMaxChars > 0 ? fitUtf16CharsCodePointSafe(innerParts.join('\n'), innerMaxChars) : '';
-    const content = frameUntrustedDataBlock({
+    const content = renderUntrustedBlock({
       preamble: preambleLines,
       body: boundedInner,
       omitEmptyBody: true,

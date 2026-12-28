@@ -63,3 +63,19 @@ export function validateBoundedString(
   }
   return normalized;
 }
+
+/**
+ * Convenience wrapper around `validateBoundedString` that returns `undefined` when `raw` is
+ * `undefined`, eliminating repetitive optional-string boilerplate across tool normalizers.
+ */
+export function validateOptionalBoundedString(
+  raw: unknown,
+  fieldLabel: string,
+  options: BoundedStringValidationOptions,
+  createError: (message: string) => Error = (message) => new Error(message)
+): string | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  return validateBoundedString(raw, fieldLabel, options, createError);
+}

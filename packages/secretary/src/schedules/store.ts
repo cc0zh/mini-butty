@@ -10,8 +10,8 @@ import {
   DATA_END_TAG,
   escapeUntrustedSingleLine,
   fitUtf16CharsCodePointSafe,
-  frameUntrustedDataBlock,
   isPlainObject,
+  renderUntrustedBlock,
 } from '@mini-butty/shared';
 import { SecretaryError } from '../errors.js';
 import { deepFreezeClone } from '../memory/shared.js';
@@ -1960,7 +1960,7 @@ export class ScheduleStore {
     return {
       item: {
         label: SCHEDULE_CONTEXT_LABEL,
-        content: frameUntrustedDataBlock({
+        content: renderUntrustedBlock({
           preamble: preambleLines,
           body: bounded,
           omitEmptyBody: true,
