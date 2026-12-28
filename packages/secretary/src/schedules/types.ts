@@ -1,5 +1,5 @@
 import type { TodoClock } from '../todos/types.js';
-import type { SecretaryVerificationStatus } from '../types.js';
+import type { SecretaryVerificationStatus } from '../verificationTypes.js';
 
 export const SCHEDULE_STORE_FILENAME = 'schedules.json';
 export const SCHEDULE_STORE_FORMAT_VERSION = 1 as const;

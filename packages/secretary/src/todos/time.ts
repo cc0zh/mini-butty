@@ -1,5 +1,5 @@
+import { countCodePoints } from '@mini-butty/shared';
 import { SecretaryError } from '../errors.js';
-import { countCodePoints } from '../text.js';
 import {
   MAX_TODO_INPUT_TIME_CODE_POINTS,
   MAX_TODO_TIMEZONE_CODE_POINTS,

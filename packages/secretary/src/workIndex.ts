@@ -1,5 +1,5 @@
-import type { TransientContextItem } from '@mini-butty/engine';
-import { truncateCodePoints as truncateCodePointsBase } from './text.js';
+import type { TransientContextItem } from '@mini-butty/runtime';
+import { truncateCodePoints as truncateCodePointsBase } from '@mini-butty/shared';
 import type { SecretaryWorkerSummary } from './types.js';
 
 export const WORK_INDEX_CONTEXT_LABEL = 'secretary-work-index';

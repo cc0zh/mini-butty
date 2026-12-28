@@ -1,10 +1,12 @@
-import type { HostToolDefinition, HostToolRegistration } from '@mini-butty/engine';
 import type {
+  HostToolDefinition,
+  HostToolRegistration,
   RuntimeSessionMessageChunk,
   RuntimeSessionMessagesPage,
   RuntimeStopExecutionResult,
   RuntimeWithdrawResult,
 } from '@mini-butty/runtime';
+import { isPlainObject as isPlainRecord } from '@mini-butty/shared';
 import { DEFAULT_TRACE_MAX_BYTES, MAX_TRACE_MAX_BYTES, MIN_TRACE_MAX_BYTES } from './searchRead.js';
 import type {
   DeliveryWaitResult,
@@ -263,14 +265,6 @@ export interface SecretaryToolCoordinator {
   searchSessions(params: SessionSearchToolParams): Promise<SessionSearchResult>;
   controlSession(params: SessionControlToolParams): Promise<SessionControlToolResult>;
   answerQuestion(params: SessionAnswerToolParams): Promise<QuestionAnswerResult>;
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return false;
-  }
-  const proto = Object.getPrototypeOf(value) as unknown;
-  return proto === Object.prototype || proto === null;
 }
 
 function assertAllowedKeys(

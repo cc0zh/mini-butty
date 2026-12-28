@@ -1,5 +1,12 @@
 import { createHash } from 'node:crypto';
 import { BlockList, isIP } from 'node:net';
+import {
+  isPlainObject as isPlainObjectRecord,
+  scrubSecretsFromText,
+  truncateCodePoints as truncateCodePointsShared,
+} from '@mini-butty/shared';
+
+export { isPlainObjectRecord, scrubSecretsFromText };
 
 export const MAX_WEB_URL_LENGTH = 2048;
 
@@ -209,15 +216,6 @@ export function validatePublicWebUrl(rawUrl: unknown, toolName: string): URL {
   return parsed;
 }
 
-function truncateCodePoints(text: string, maxCodePoints: number): string {
-  const points = Array.from(text);
-  if (points.length <= maxCodePoints) {
-    return text;
-  }
-  const keep = Math.max(1, maxCodePoints - 3);
-  return `${points.slice(0, keep).join('')}...`;
-}
-
 /**
  * Produces a safe bounded URL display string for approval prompts and summaries:
  * omits fragments and credentials, and replaces all query parameter values with `[REDACTED]`.
@@ -225,7 +223,7 @@ function truncateCodePoints(text: string, maxCodePoints: number): string {
 export function formatSafeUrlForDisplay(url: URL): string {
   const base = `${url.origin}${url.pathname}`;
   if (!url.search) {
-    return truncateCodePoints(base, 256);
+    return truncateCodePointsShared(base, 256, { ellipsis: '...' });
   }
   const keys: string[] = [];
   const seen = new Set<string>();
@@ -241,10 +239,10 @@ export function formatSafeUrlForDisplay(url: URL): string {
     }
   }
   if (keys.length === 0) {
-    return truncateCodePoints(`${base}?[REDACTED]`, 256);
+    return truncateCodePointsShared(`${base}?[REDACTED]`, 256, { ellipsis: '...' });
   }
   const queryPreview = keys.map((k) => `${k}=[REDACTED]`).join('&');
-  return truncateCodePoints(`${base}?${queryPreview}`, 256);
+  return truncateCodePointsShared(`${base}?${queryPreview}`, 256, { ellipsis: '...' });
 }
 
 /**
@@ -258,22 +256,6 @@ export function buildUrlTargetKey(url: URL): string {
   }
   const queryDigest = createHash('sha256').update(url.search).digest('hex').slice(0, 24);
   return `${base}?sha256=${queryDigest}`;
-}
-
-/**
- * Scrubs any known secret strings (longest-first) from text.
- */
-export function scrubSecretsFromText(text: string, secrets: Iterable<string>): string {
-  const ordered = [...new Set(secrets)]
-    .filter((item) => typeof item === 'string' && item.length >= 3)
-    .sort((a, b) => b.length - a.length);
-  let out = text;
-  for (const secret of ordered) {
-    if (out.includes(secret)) {
-      out = out.split(secret).join('[REDACTED]');
-    }
-  }
-  return out;
 }
 
 export function extractErrorCode(error: unknown): string | undefined {
@@ -393,14 +375,6 @@ export async function readResponseBytesCapped(
     offset += chunk.byteLength;
   }
   return { bytes: combined, cut };
-}
-
-export function isPlainObjectRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return false;
-  }
-  const proto = Object.getPrototypeOf(value) as unknown;
-  return proto === Object.prototype || proto === null;
 }
 
 export function validatePositiveIntOption(value: unknown, label: string): number {

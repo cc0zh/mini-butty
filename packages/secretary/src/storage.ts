@@ -15,6 +15,7 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve, sep, win32 } from 'node:path';
+import { isPlainObject } from '@mini-butty/shared';
 import { SecretaryError } from './errors.js';
 import type {
   PersistedDeliveryBundle,
@@ -68,13 +69,7 @@ const VALID_DELIVERY_KINDS = new Set<SecretaryDeliveryKind>([
 
 const VALID_DELIVERY_STATUSES = new Set<SecretaryDeliveryStatus>(['undelivered', 'delivered']);
 
-export function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return false;
-  }
-  const proto = Object.getPrototypeOf(value) as unknown;
-  return proto === Object.prototype || proto === null;
-}
+export { isPlainObject };
 
 function normalizePathKey(targetPath: string): string {
   const resolved = resolve(targetPath);

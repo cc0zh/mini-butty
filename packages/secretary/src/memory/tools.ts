@@ -1,9 +1,13 @@
-import type { HostToolDefinition, HostToolRegistration } from '@mini-butty/engine';
+import type { HostToolDefinition, HostToolRegistration } from '@mini-butty/runtime';
+import {
+  countCodePoints,
+  fitCodePointsToUtf8ByteBudget,
+  isPlainObject,
+  serializeUntrustedJson,
+  truncateCodePoints,
+} from '@mini-butty/shared';
 import { SecretaryError } from '../errors.js';
 import type { SecretaryActiveRunSnapshot } from '../skills.js';
-import { isPlainObject } from '../storage.js';
-import { fitCodePointsToUtf8ByteBudget, serializeUntrustedJson } from '../text.js';
-import { countCodePoints, truncateCodePoints } from './shared.js';
 import {
   MAX_MEMORY_APPLICABILITY_CODE_POINTS,
   MAX_MEMORY_CONTENT_CODE_POINTS,

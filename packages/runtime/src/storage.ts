@@ -16,6 +16,10 @@ import {
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep, win32 } from 'node:path';
 import { isPathWithinDirectory, validateSessionDirPath } from '@mini-butty/engine';
+import { isPlainObject } from '@mini-butty/shared';
+
+export { isPlainObject };
+
 import { RuntimeError } from './errors.js';
 import type { PersistedSessionRecord, PersistedSessionStatus, RuntimeIndexFile } from './types.js';
 
@@ -350,14 +354,6 @@ export function acquireDataDirLock(dataDir: string): DataDirLockHandle {
       }
     },
   };
-}
-
-export function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return false;
-  }
-  const proto = Object.getPrototypeOf(value) as unknown;
-  return proto === Object.prototype || proto === null;
 }
 
 const VALID_STATUSES = new Set<PersistedSessionStatus>(['idle', 'in_flight', 'interrupted']);

@@ -15,6 +15,7 @@
     "verify:runtime-soak": "node --expose-gc --import tsx src/scripts/verify-runtime-soak.ts"
   },
   "dependencies": {
-    "@mini-butty/engine": "workspace:*"
+    "@mini-butty/engine": "workspace:*",
+    "@mini-butty/shared": "workspace:*"
   }
 }

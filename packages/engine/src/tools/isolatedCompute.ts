@@ -21,6 +21,7 @@ import {
   parseCodemodeSource,
 } from '@earendil-works/pi-codemode';
 import { defineTool } from '@earendil-works/pi-coding-agent';
+import { isPlainObject as isPlainRecord } from '@mini-butty/shared';
 import { Type } from 'typebox';
 
 export const ISOLATED_COMPUTE_TOOL_NAME = 'isolated_compute';
@@ -128,14 +129,6 @@ function normalizeOptions(options: CreateIsolatedComputeToolOptions): Normalized
         ? assertPositiveSafeInteger(options.maxLogItems, 'maxLogItems')
         : DEFAULT_ISOLATED_COMPUTE_MAX_LOG_ITEMS,
   };
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return false;
-  }
-  const proto = Object.getPrototypeOf(value) as unknown;
-  return proto === Object.prototype || proto === null;
 }
 
 function validateJsonCompatibleValue(value: unknown, seen = new WeakSet<object>()): void {

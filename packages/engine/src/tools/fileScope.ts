@@ -1,7 +1,10 @@
 import { type Dirent, existsSync, constants as fsConstants, realpathSync, statSync } from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, posix, resolve, sep, win32 } from 'node:path';
+import { isPlainObject as isPlainRecord } from '@mini-butty/shared';
 import type { HostApprovalScopeOption } from '../host/types.js';
+
+export { isPlainRecord };
 
 export const DEFAULT_FILE_TOOL_MAX_BYTES = 1024 * 1024;
 const READ_CHUNK_SIZE = 64 * 1024;
@@ -35,14 +38,6 @@ export interface InternalResourceScope {
   isCanonicalPathOrDirAuthorized(canonicalPath: string): boolean;
   isLexicalPathOrDirCandidateAuthorized(lexicalPath: string): boolean;
   getSnapshot(): ResourceScopeSnapshot;
-}
-
-export function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return false;
-  }
-  const proto = Object.getPrototypeOf(value) as unknown;
-  return proto === Object.prototype || proto === null;
 }
 
 export function hasUnsafePathPrefix(rawPath: string): boolean {
