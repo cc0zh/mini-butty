@@ -1,4 +1,9 @@
-export { isPlainObject } from './guards.js';
+export {
+  assertAllowedKeys,
+  type BoundedStringValidationOptions,
+  isPlainObject,
+  validateBoundedString,
+} from './guards.js';
 export {
   collectConfiguredSecrets,
   DEFAULT_MIN_SECRET_LENGTH,
@@ -11,8 +16,11 @@ export {
   asUntrustedText,
   DATA_BEGIN_TAG,
   DATA_END_TAG,
+  escapeUntrustedBlockText,
   escapeUntrustedSingleLine,
+  type FencedPromptBlock,
   frameUntrustedDataBlock,
+  renderUntrustedBlock,
   serializeUntrustedJson,
   type TrustedMetadata,
   trustedMetadata,

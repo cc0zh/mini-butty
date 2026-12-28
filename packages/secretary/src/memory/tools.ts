@@ -1,4 +1,8 @@
-import type { HostToolDefinition, HostToolRegistration } from '@mini-butty/runtime';
+import {
+  defineTool,
+  type HostToolRegistration,
+  resolveUnifiedToolOutputBudgetBytes,
+} from '@mini-butty/runtime';
 import {
   countCodePoints,
   fitCodePointsToUtf8ByteBudget,
@@ -6,6 +10,7 @@ import {
   serializeUntrustedJson,
   truncateCodePoints,
 } from '@mini-butty/shared';
+import { Type } from 'typebox';
 import { SecretaryError } from '../errors.js';
 import type { SecretaryActiveRunSnapshot } from '../skills.js';
 import {
@@ -138,28 +143,6 @@ export interface MemoryToolCoordinator {
   searchOrBrowse(params: MemoryToolSearchParams): Promise<MemoryToolSearchOutcome>;
   readMemory(params: MemoryToolReadParams): Promise<MemoryReadResult>;
   writeMemory(params: MemoryToolWriteParams, signal?: AbortSignal): Promise<MemoryToolWriteOutcome>;
-}
-
-function assertAllowedKeys(
-  raw: unknown,
-  allowed: ReadonlySet<string>,
-  toolName: string
-): Record<string, unknown> {
-  if (!isPlainObject(raw)) {
-    throw new SecretaryError(
-      'MEMORY_INVALID_INPUT',
-      `Invalid ${toolName} arguments: expected a JSON object.`
-    );
-  }
-  for (const key of Object.keys(raw)) {
-    if (!allowed.has(key)) {
-      throw new SecretaryError(
-        'MEMORY_INVALID_INPUT',
-        `Invalid ${toolName} arguments: unexpected field "${key}".`
-      );
-    }
-  }
-  return raw;
 }
 
 function readRequiredText(
@@ -402,7 +385,10 @@ function toSearchDisplayItem(
   };
 }
 
-function fitSearchOutputToBudget(outcome: MemoryToolSearchOutcome): {
+function fitSearchOutputToBudget(
+  outcome: MemoryToolSearchOutcome,
+  maxOutputBytes: number
+): {
   readonly json: string;
   readonly payload: Record<string, unknown>;
 } {
@@ -440,16 +426,14 @@ function fitSearchOutputToBudget(outcome: MemoryToolSearchOutcome): {
 
   const fullPayload = buildPayload(rawItems, false);
   const fullJson = serializeUntrustedJson(fullPayload);
-  if (Buffer.byteLength(fullJson, 'utf8') <= MAX_MEMORY_TOOL_OUTPUT_BYTES) {
+  if (Buffer.byteLength(fullJson, 'utf8') <= maxOutputBytes) {
     return { json: fullJson, payload: fullPayload };
   }
 
   const fitted: Record<string, unknown>[] = [];
   for (let i = 0; i < rawItems.length; i += 1) {
     const candidate = buildPayload([...fitted, rawItems[i] as Record<string, unknown>], true);
-    if (
-      Buffer.byteLength(serializeUntrustedJson(candidate), 'utf8') <= MAX_MEMORY_TOOL_OUTPUT_BYTES
-    ) {
+    if (Buffer.byteLength(serializeUntrustedJson(candidate), 'utf8') <= maxOutputBytes) {
       fitted.push(rawItems[i] as Record<string, unknown>);
     } else {
       break;
@@ -476,8 +460,7 @@ function fitSearchOutputToBudget(outcome: MemoryToolSearchOutcome): {
         };
         const candidate = buildPayload([compactedItem], true);
         if (
-          Buffer.byteLength(serializeUntrustedJson(candidate), 'utf8') <=
-            MAX_MEMORY_TOOL_OUTPUT_BYTES ||
+          Buffer.byteLength(serializeUntrustedJson(candidate), 'utf8') <= maxOutputBytes ||
           textPoints === 12
         ) {
           fitted.push(compactedItem);
@@ -494,7 +477,10 @@ function fitSearchOutputToBudget(outcome: MemoryToolSearchOutcome): {
   };
 }
 
-function fitReadOutputToBudget(result: MemoryReadResult): {
+function fitReadOutputToBudget(
+  result: MemoryReadResult,
+  maxOutputBytes: number
+): {
   readonly json: string;
   readonly payload: Record<string, unknown>;
 } {
@@ -552,16 +538,13 @@ function fitReadOutputToBudget(result: MemoryReadResult): {
     false
   );
   const fullJson = serializeUntrustedJson(fullPayload);
-  if (Buffer.byteLength(fullJson, 'utf8') <= MAX_MEMORY_TOOL_OUTPUT_BYTES) {
+  if (Buffer.byteLength(fullJson, 'utf8') <= maxOutputBytes) {
     return { json: fullJson, payload: fullPayload };
   }
 
   // Ensure metadata doesn't starve content if title/summary/aliases use huge 4-byte UTF-8.
   const emptyContentPayload = buildPayload(header, '', 0, true);
-  if (
-    Buffer.byteLength(serializeUntrustedJson(emptyContentPayload), 'utf8') >
-    MAX_MEMORY_TOOL_OUTPUT_BYTES / 2
-  ) {
+  if (Buffer.byteLength(serializeUntrustedJson(emptyContentPayload), 'utf8') > maxOutputBytes / 2) {
     header = {
       ...compactSummaryForBudget(result, 80, true),
       storeVersion: result.storeVersion,
@@ -570,7 +553,7 @@ function fitReadOutputToBudget(result: MemoryReadResult): {
 
   const fitted = fitCodePointsToUtf8ByteBudget({
     content: result.content,
-    maxBytes: MAX_MEMORY_TOOL_OUTPUT_BYTES,
+    maxBytes: maxOutputBytes,
     buildPayload: (slice, returnedCodePoints, truncated) =>
       buildPayload(header, slice, returnedCodePoints, truncated),
     serialize: serializeUntrustedJson,
@@ -581,45 +564,181 @@ function fitReadOutputToBudget(result: MemoryReadResult): {
   };
 }
 
+const MemoryCategorySchema = Type.Union([
+  Type.Literal('profile'),
+  Type.Literal('preference'),
+  Type.Literal('rule'),
+  Type.Literal('decision'),
+  Type.Literal('experience'),
+]);
+
+const MemorySourceSchema = Type.Union([Type.Literal('user_explicit'), Type.Literal('observed')]);
+
+const MemoryScopeSchema = Type.Union([
+  Type.Object(
+    {
+      kind: Type.Literal('general'),
+    },
+    { additionalProperties: false }
+  ),
+  Type.Object(
+    {
+      kind: Type.Literal('topic'),
+      topic: Type.String({ minLength: 1, maxLength: MAX_MEMORY_TOPIC_CODE_POINTS }),
+    },
+    { additionalProperties: false }
+  ),
+]);
+
+const MemorySearchSchema = Type.Object(
+  {
+    query: Type.Optional(
+      Type.String({
+        minLength: 1,
+        maxLength: MAX_MEMORY_SEARCH_QUERY_CODE_POINTS,
+        description: 'Optional BM25 full-text query. Omit to browse catalog entries.',
+      })
+    ),
+    category: Type.Optional(MemoryCategorySchema),
+    scopeKind: Type.Optional(Type.Union([Type.Literal('general'), Type.Literal('topic')])),
+    topic: Type.Optional(Type.String({ minLength: 1, maxLength: MAX_MEMORY_TOPIC_CODE_POINTS })),
+    status: Type.Optional(
+      Type.Union([Type.Literal('active'), Type.Literal('deprecated'), Type.Literal('all')], {
+        description: 'Default: active.',
+      })
+    ),
+    source: Type.Optional(MemorySourceSchema),
+    limit: Type.Optional(
+      Type.Integer({
+        minimum: 1,
+        maximum: MAX_MEMORY_TOOL_SEARCH_LIMIT,
+        description: `Maximum items per page (default ${DEFAULT_MEMORY_TOOL_SEARCH_LIMIT}, max ${MAX_MEMORY_TOOL_SEARCH_LIMIT}).`,
+      })
+    ),
+    offset: Type.Optional(Type.Integer({ minimum: 0, maximum: 1_000_000 })),
+  },
+  { additionalProperties: false }
+);
+
+const MemoryReadSchema = Type.Object(
+  {
+    memoryId: Type.String({
+      minLength: 1,
+      maxLength: 128,
+      description: 'Exact memoryId from the memory snapshot or memory_search.',
+    }),
+    expectedRevision: Type.Optional(Type.Integer({ minimum: 1, maximum: 1_000_000 })),
+    offset: Type.Optional(
+      Type.Integer({
+        minimum: 0,
+        maximum: 1_000_000,
+        description: '0-based Unicode code-point offset into content (default 0).',
+      })
+    ),
+    limit: Type.Optional(
+      Type.Integer({
+        minimum: 1,
+        maximum: MAX_MEMORY_CONTENT_CODE_POINTS,
+        description: `Maximum Unicode code points to read (default ${DEFAULT_MEMORY_TOOL_READ_LIMIT}).`,
+      })
+    ),
+  },
+  { additionalProperties: false }
+);
+
+const MemoryWriteSchema = Type.Object(
+  {
+    action: Type.Union([
+      Type.Literal('create'),
+      Type.Literal('edit'),
+      Type.Literal('deprecate'),
+      Type.Literal('reactivate'),
+      Type.Literal('forget'),
+    ]),
+    memoryId: Type.Optional(
+      Type.String({
+        minLength: 1,
+        maxLength: 128,
+        description: 'Required for edit, deprecate, reactivate, and forget.',
+      })
+    ),
+    expectedRevision: Type.Optional(
+      Type.Integer({
+        minimum: 1,
+        maximum: 1_000_000,
+        description: 'Required observed revision for edit, deprecate, reactivate, and forget.',
+      })
+    ),
+    expectedStoreVersion: Type.Optional(
+      Type.Integer({
+        minimum: 0,
+        maximum: 100_000_000,
+        description: 'Optional observed storeVersion for create.',
+      })
+    ),
+    title: Type.Optional(Type.String({ minLength: 1, maxLength: MAX_MEMORY_TITLE_CODE_POINTS })),
+    summary: Type.Optional(
+      Type.String({ minLength: 1, maxLength: MAX_MEMORY_SUMMARY_CODE_POINTS })
+    ),
+    content: Type.Optional(
+      Type.String({ minLength: 1, maxLength: MAX_MEMORY_CONTENT_CODE_POINTS })
+    ),
+    category: Type.Optional(MemoryCategorySchema),
+    scope: Type.Optional(MemoryScopeSchema),
+    applicability: Type.Optional(
+      Type.Union(
+        [
+          Type.String({ minLength: 1, maxLength: MAX_MEMORY_APPLICABILITY_CODE_POINTS }),
+          Type.Null(),
+        ],
+        {
+          description: 'Optional condition text (pass null on edit to clear).',
+        }
+      )
+    ),
+    aliases: Type.Optional(
+      Type.Union(
+        [Type.Array(Type.String({ minLength: 1, maxLength: 80 }), { maxItems: 16 }), Type.Null()],
+        {
+          description: 'Optional search aliases (pass null on edit to clear).',
+        }
+      )
+    ),
+    clearEvidence: Type.Optional(
+      Type.Boolean({
+        description: 'Optional on edit: set true to clear prior evidence refs.',
+      })
+    ),
+    source: Type.Optional(
+      Type.Union([Type.Literal('observed'), Type.Literal('user_explicit')], {
+        description: 'Defaults to "observed" on create. "user_explicit" requires host approval.',
+      })
+    ),
+    reason: Type.Optional(
+      Type.String({
+        minLength: 1,
+        maxLength: MAX_MEMORY_DEPRECATION_REASON_CODE_POINTS,
+        description: 'Optional deprecation reason for action="deprecate".',
+      })
+    ),
+  },
+  { additionalProperties: false }
+);
+
 export function createSecretaryMemoryTools(params: {
   readonly getActiveRun: () => SecretaryActiveRunSnapshot | undefined;
   readonly coordinator: MemoryToolCoordinator;
+  readonly contextWindow?: number;
 }): readonly HostToolRegistration[] {
-  const { getActiveRun, coordinator } = params;
+  const { getActiveRun, coordinator, contextWindow } = params;
+  const maxOutputBytes = resolveUnifiedToolOutputBudgetBytes(
+    contextWindow,
+    MAX_MEMORY_TOOL_OUTPUT_BYTES
+  );
 
-  const searchAllowed = new Set([
-    'query',
-    'category',
-    'scopeKind',
-    'topic',
-    'status',
-    'source',
-    'limit',
-    'offset',
-  ]);
-  const readAllowed = new Set(['memoryId', 'expectedRevision', 'offset', 'limit']);
-  const writeAllowed = new Set([
-    'action',
-    'memoryId',
-    'expectedRevision',
-    'expectedStoreVersion',
-    'title',
-    'summary',
-    'content',
-    'category',
-    'scope',
-    'applicability',
-    'aliases',
-    'clearEvidence',
-    'source',
-    'reason',
-  ]);
-
-  const validateSearchArgs = (raw: unknown): Omit<MemoryToolSearchParams, 'activeRun'> => {
-    if (raw === undefined) {
-      return {};
-    }
-    const obj = assertAllowedKeys(raw, searchAllowed, 'memory_search');
+  const normalizeSearchArgs = (
+    obj: Record<string, unknown>
+  ): Omit<MemoryToolSearchParams, 'activeRun'> => {
     const query = readOptionalText(
       obj,
       'query',
@@ -657,8 +776,9 @@ export function createSecretaryMemoryTools(params: {
     };
   };
 
-  const validateReadArgs = (raw: unknown): Omit<MemoryToolReadParams, 'activeRun'> => {
-    const obj = assertAllowedKeys(raw, readAllowed, 'memory_read');
+  const normalizeReadArgs = (
+    obj: Record<string, unknown>
+  ): Omit<MemoryToolReadParams, 'activeRun'> => {
     const memoryId = readRequiredText(obj, 'memoryId', 'memory_read', 128);
     const expectedRevision = readOptionalBoundedInt(
       obj,
@@ -683,8 +803,7 @@ export function createSecretaryMemoryTools(params: {
     };
   };
 
-  const validateWriteArgs = (raw: unknown): MemoryToolWriteParams => {
-    const obj = assertAllowedKeys(raw, writeAllowed, 'memory_write');
+  const normalizeWriteArgs = (obj: Record<string, unknown>): MemoryToolWriteParams => {
     const action = readOptionalEnum(obj, 'action', 'memory_write', VALID_WRITE_ACTIONS);
     if (!action) {
       throw new SecretaryError(
@@ -909,7 +1028,14 @@ export function createSecretaryMemoryTools(params: {
     };
   };
 
-  const memorySearchTool: HostToolRegistration = {
+  const mapMemoryValidationError = ({ message }: { readonly message: string }) =>
+    new SecretaryError('MEMORY_INVALID_INPUT', message);
+
+  const memorySearchTool = defineTool({
+    name: 'memory_search',
+    label: 'Search or Browse Long-Term Memory',
+    description:
+      'Search personal long-term memory with BM25 (when query is provided) or browse the bounded catalog (when query is omitted). Supports category, scopeKind, topic, status, source, limit, and offset pagination. Returns bounded summaries only; use memory_read for full content.',
     observableArgs: [
       'query',
       'category',
@@ -920,166 +1046,80 @@ export function createSecretaryMemoryTools(params: {
       'limit',
       'offset',
     ],
-    tool: {
-      name: 'memory_search',
-      label: 'Search or Browse Long-Term Memory',
-      description:
-        'Search personal long-term memory with BM25 (when query is provided) or browse the bounded catalog (when query is omitted). Supports category, scopeKind, topic, status, source, limit, and offset pagination. Returns bounded summaries only; use memory_read for full content.',
-      parameters: {
-        type: 'object',
-        properties: {
-          query: {
-            type: 'string',
-            minLength: 1,
-            maxLength: MAX_MEMORY_SEARCH_QUERY_CODE_POINTS,
-            description: 'Optional BM25 full-text query. Omit to browse catalog entries.',
-          },
-          category: {
-            type: 'string',
-            enum: ['profile', 'preference', 'rule', 'decision', 'experience'],
-          },
-          scopeKind: {
-            type: 'string',
-            enum: ['general', 'topic'],
-          },
-          topic: {
-            type: 'string',
-            minLength: 1,
-            maxLength: MAX_MEMORY_TOPIC_CODE_POINTS,
-          },
-          status: {
-            type: 'string',
-            enum: ['active', 'deprecated', 'all'],
-            description: 'Default: active.',
-          },
-          source: {
-            type: 'string',
-            enum: ['user_explicit', 'observed'],
-          },
-          limit: {
-            type: 'integer',
-            minimum: 1,
-            maximum: MAX_MEMORY_TOOL_SEARCH_LIMIT,
-            description: `Maximum items per page (default ${DEFAULT_MEMORY_TOOL_SEARCH_LIMIT}, max ${MAX_MEMORY_TOOL_SEARCH_LIMIT}).`,
-          },
-          offset: {
-            type: 'integer',
-            minimum: 0,
-            maximum: 1_000_000,
-          },
+    parameters: MemorySearchSchema,
+    allowUndefinedInput: true,
+    mapValidationError: mapMemoryValidationError,
+    normalize: (parsed) => normalizeSearchArgs(parsed as Record<string, unknown>),
+    async execute(_toolCallId, validated) {
+      const activeRun = getActiveRun();
+      const outcome = await runCoordinatorCall(() =>
+        coordinator.searchOrBrowse({
+          ...validated,
+          limit: validated.limit ?? DEFAULT_MEMORY_TOOL_SEARCH_LIMIT,
+          ...(activeRun !== undefined ? { activeRun } : {}),
+        })
+      );
+      const { json, payload } = fitSearchOutputToBudget(outcome, maxOutputBytes);
+      return {
+        content: [{ type: 'text' as const, text: json }],
+        details: {
+          mode: outcome.mode,
+          storeVersion: outcome.result.storeVersion,
+          total: outcome.result.total,
+          returnedCount: payload.returnedCount,
+          hasMore: payload.hasMore,
+          ...(payload.nextOffset !== undefined ? { nextOffset: payload.nextOffset } : {}),
+          truncatedByOutputBudget: payload.truncatedByOutputBudget,
         },
-        additionalProperties: false,
-      } as unknown as HostToolDefinition['parameters'],
-      prepareArguments(rawArgs: unknown) {
-        return validateSearchArgs(rawArgs);
-      },
-      async execute(_toolCallId, rawParams, signal) {
-        if (signal?.aborted) {
-          throw new Error('Tool "memory_search" aborted.');
-        }
-        const validated = validateSearchArgs(rawParams);
-        const activeRun = getActiveRun();
-        const outcome = await runCoordinatorCall(() =>
-          coordinator.searchOrBrowse({
-            ...validated,
-            limit: validated.limit ?? DEFAULT_MEMORY_TOOL_SEARCH_LIMIT,
-            ...(activeRun !== undefined ? { activeRun } : {}),
-          })
-        );
-        const { json, payload } = fitSearchOutputToBudget(outcome);
-        return {
-          content: [{ type: 'text' as const, text: json }],
-          details: {
-            mode: outcome.mode,
-            storeVersion: outcome.result.storeVersion,
-            total: outcome.result.total,
-            returnedCount: payload.returnedCount,
-            hasMore: payload.hasMore,
-            ...(payload.nextOffset !== undefined ? { nextOffset: payload.nextOffset } : {}),
-            truncatedByOutputBudget: payload.truncatedByOutputBudget,
-          },
-        };
-      },
+      };
     },
-  };
+  });
 
-  const memoryReadTool: HostToolRegistration = {
+  const memoryReadTool = defineTool({
+    name: 'memory_read',
+    label: 'Read Long-Term Memory Note',
+    description:
+      'Read a specific memory note by memoryId (optionally pinned to expectedRevision) with Unicode code-point pagination (offset, limit) and accurate nextOffset.',
     observableArgs: ['memoryId', 'expectedRevision', 'offset', 'limit'],
-    tool: {
-      name: 'memory_read',
-      label: 'Read Long-Term Memory Note',
-      description:
-        'Read a specific memory note by memoryId (optionally pinned to expectedRevision) with Unicode code-point pagination (offset, limit) and accurate nextOffset.',
-      parameters: {
-        type: 'object',
-        properties: {
-          memoryId: {
-            type: 'string',
-            minLength: 1,
-            maxLength: 128,
-            description: 'Exact memoryId from the memory snapshot or memory_search.',
-          },
-          expectedRevision: {
-            type: 'integer',
-            minimum: 1,
-            maximum: 1_000_000,
-          },
-          offset: {
-            type: 'integer',
-            minimum: 0,
-            maximum: 1_000_000,
-            description: '0-based Unicode code-point offset into content (default 0).',
-          },
-          limit: {
-            type: 'integer',
-            minimum: 1,
-            maximum: MAX_MEMORY_CONTENT_CODE_POINTS,
-            description: `Maximum Unicode code points to read (default ${DEFAULT_MEMORY_TOOL_READ_LIMIT}).`,
-          },
+    parameters: MemoryReadSchema,
+    mapValidationError: mapMemoryValidationError,
+    normalize: (parsed) => normalizeReadArgs(parsed as Record<string, unknown>),
+    async execute(_toolCallId, validated) {
+      const activeRun = getActiveRun();
+      const result = await runCoordinatorCall(() =>
+        coordinator.readMemory({
+          ...validated,
+          limit: validated.limit ?? DEFAULT_MEMORY_TOOL_READ_LIMIT,
+          ...(activeRun !== undefined ? { activeRun } : {}),
+        })
+      );
+      const { json, payload } = fitReadOutputToBudget(result, maxOutputBytes);
+      const segment = payload.segment as {
+        readonly revision: number;
+        readonly returnedCodePoints: number;
+        readonly hasMore: boolean;
+        readonly nextOffset?: number;
+      };
+      return {
+        content: [{ type: 'text' as const, text: json }],
+        details: {
+          memoryId: result.memoryId,
+          revision: segment.revision,
+          storeVersion: result.storeVersion,
+          returnedCodePoints: segment.returnedCodePoints,
+          hasMore: segment.hasMore,
+          ...(segment.nextOffset !== undefined ? { nextOffset: segment.nextOffset } : {}),
+          truncatedByOutputBudget: payload.truncatedByOutputBudget,
         },
-        required: ['memoryId'],
-        additionalProperties: false,
-      } as unknown as HostToolDefinition['parameters'],
-      prepareArguments(rawArgs: unknown) {
-        return validateReadArgs(rawArgs);
-      },
-      async execute(_toolCallId, rawParams, signal) {
-        if (signal?.aborted) {
-          throw new Error('Tool "memory_read" aborted.');
-        }
-        const validated = validateReadArgs(rawParams);
-        const activeRun = getActiveRun();
-        const result = await runCoordinatorCall(() =>
-          coordinator.readMemory({
-            ...validated,
-            limit: validated.limit ?? DEFAULT_MEMORY_TOOL_READ_LIMIT,
-            ...(activeRun !== undefined ? { activeRun } : {}),
-          })
-        );
-        const { json, payload } = fitReadOutputToBudget(result);
-        const segment = payload.segment as {
-          readonly revision: number;
-          readonly returnedCodePoints: number;
-          readonly hasMore: boolean;
-          readonly nextOffset?: number;
-        };
-        return {
-          content: [{ type: 'text' as const, text: json }],
-          details: {
-            memoryId: result.memoryId,
-            revision: segment.revision,
-            storeVersion: result.storeVersion,
-            returnedCodePoints: segment.returnedCodePoints,
-            hasMore: segment.hasMore,
-            ...(segment.nextOffset !== undefined ? { nextOffset: segment.nextOffset } : {}),
-            truncatedByOutputBudget: payload.truncatedByOutputBudget,
-          },
-        };
-      },
+      };
     },
-  };
+  });
 
-  const memoryWriteTool: HostToolRegistration = {
+  const memoryWriteTool = defineTool<typeof MemoryWriteSchema, MemoryToolWriteParams>({
+    name: 'memory_write',
+    label: 'Write Long-Term Memory Note',
+    description:
+      'Explicitly create, edit (in-place or partial forget), deprecate, reactivate, or forget a personal memory note with CAS version checks. Default writes use source="observed"; creating or modifying user_explicit notes requires trusted host approval.',
     observableArgs: [
       'action',
       'memoryId',
@@ -1089,178 +1129,82 @@ export function createSecretaryMemoryTools(params: {
       'scope',
       'source',
     ],
-    tool: {
-      name: 'memory_write',
-      label: 'Write Long-Term Memory Note',
-      description:
-        'Explicitly create, edit (in-place or partial forget), deprecate, reactivate, or forget a personal memory note with CAS version checks. Default writes use source="observed"; creating or modifying user_explicit notes requires trusted host approval.',
-      parameters: {
-        type: 'object',
-        properties: {
-          action: {
-            type: 'string',
-            enum: ['create', 'edit', 'deprecate', 'reactivate', 'forget'],
+    parameters: MemoryWriteSchema,
+    mapValidationError: mapMemoryValidationError,
+    normalize: (parsed) => normalizeWriteArgs(parsed as Record<string, unknown>),
+    async execute(_toolCallId, validated, signal) {
+      const activeRun = getActiveRun();
+      const outcome = await runCoordinatorCall(() =>
+        coordinator.writeMemory(
+          {
+            ...validated,
+            ...(activeRun !== undefined ? { activeRun } : {}),
           },
-          memoryId: {
-            type: 'string',
-            minLength: 1,
-            maxLength: 128,
-            description: 'Required for edit, deprecate, reactivate, and forget.',
-          },
-          expectedRevision: {
-            type: 'integer',
-            minimum: 1,
-            maximum: 1_000_000,
-            description: 'Required observed revision for edit, deprecate, reactivate, and forget.',
-          },
-          expectedStoreVersion: {
-            type: 'integer',
-            minimum: 0,
-            maximum: 100_000_000,
-            description: 'Optional observed storeVersion for create.',
-          },
-          title: {
-            type: 'string',
-            minLength: 1,
-            maxLength: MAX_MEMORY_TITLE_CODE_POINTS,
-          },
-          summary: {
-            type: 'string',
-            minLength: 1,
-            maxLength: MAX_MEMORY_SUMMARY_CODE_POINTS,
-          },
-          content: {
-            type: 'string',
-            minLength: 1,
-            maxLength: MAX_MEMORY_CONTENT_CODE_POINTS,
-          },
-          category: {
-            type: 'string',
-            enum: ['profile', 'preference', 'rule', 'decision', 'experience'],
-          },
-          scope: {
-            type: 'object',
-            properties: {
-              kind: { type: 'string', enum: ['general', 'topic'] },
-              topic: {
-                type: 'string',
-                minLength: 1,
-                maxLength: MAX_MEMORY_TOPIC_CODE_POINTS,
-              },
-            },
-            required: ['kind'],
-            additionalProperties: false,
-          },
-          applicability: {
-            type: ['string', 'null'],
-            description: 'Optional condition text (pass null on edit to clear).',
-          },
-          aliases: {
-            type: ['array', 'null'],
-            items: { type: 'string', minLength: 1, maxLength: 80 },
-            description: 'Optional search aliases (pass null on edit to clear).',
-          },
-          clearEvidence: {
-            type: 'boolean',
-            description: 'Optional on edit: set true to clear prior evidence refs.',
-          },
-          source: {
-            type: 'string',
-            enum: ['observed', 'user_explicit'],
-            description:
-              'Defaults to "observed" on create. "user_explicit" requires host approval.',
-          },
-          reason: {
-            type: 'string',
-            minLength: 1,
-            maxLength: MAX_MEMORY_DEPRECATION_REASON_CODE_POINTS,
-            description: 'Optional deprecation reason for action="deprecate".',
-          },
-        },
-        required: ['action'],
-        additionalProperties: false,
-      } as unknown as HostToolDefinition['parameters'],
-      prepareArguments(rawArgs: unknown) {
-        return validateWriteArgs(rawArgs);
-      },
-      async execute(_toolCallId, rawParams, signal) {
-        if (signal?.aborted) {
-          throw new Error('Tool "memory_write" aborted.');
-        }
-        const validated = validateWriteArgs(rawParams);
-        const activeRun = getActiveRun();
-        const outcome = await runCoordinatorCall(() =>
-          coordinator.writeMemory(
-            {
-              ...validated,
-              ...(activeRun !== undefined ? { activeRun } : {}),
-            },
-            signal
-          )
-        );
-        if (outcome.action === 'forget') {
-          const payload = {
-            action: 'forget',
-            authorityUsed: outcome.authorityUsed,
-            memoryId: outcome.result.memoryId,
-            forgottenRevision: outcome.result.forgottenRevision,
-            storeVersion: outcome.result.storeVersion,
-            forgottenAt: outcome.result.forgottenAt,
-            historyBoundaryNotice:
-              'Note permanently removed from memory.json; active session conversation history and Pi JSONL transcripts are not retroactively erased.',
-          };
-          return {
-            content: [{ type: 'text' as const, text: serializeUntrustedJson(payload) }],
-            details: {
-              action: 'forget',
-              authorityUsed: outcome.authorityUsed,
-              memoryId: outcome.result.memoryId,
-              storeVersion: outcome.result.storeVersion,
-            },
-          };
-        }
+          signal
+        )
+      );
+      if (outcome.action === 'forget') {
         const payload = {
-          action: outcome.action,
+          action: 'forget',
           authorityUsed: outcome.authorityUsed,
-          storeVersion: outcome.note.storeVersion,
-          note: {
-            memoryId: outcome.note.memoryId,
-            revision: outcome.note.revision,
-            status: outcome.note.status,
-            title: outcome.note.title,
-            summary: outcome.note.summary,
-            category: outcome.note.category,
-            scope: outcome.note.scope,
-            ...(outcome.note.applicability !== undefined
-              ? { applicability: outcome.note.applicability }
-              : {}),
-            aliases: outcome.note.aliases,
-            source: outcome.note.source,
-            evidenceCount: outcome.note.evidence.length,
-            contentCodePoints: outcome.note.contentCodePoints,
-            createdAt: outcome.note.createdAt,
-            updatedAt: outcome.note.updatedAt,
-            ...(outcome.note.deprecatedAt !== undefined
-              ? { deprecatedAt: outcome.note.deprecatedAt }
-              : {}),
-            ...(outcome.note.deprecationReason !== undefined
-              ? { deprecationReason: outcome.note.deprecationReason }
-              : {}),
-          },
+          memoryId: outcome.result.memoryId,
+          forgottenRevision: outcome.result.forgottenRevision,
+          storeVersion: outcome.result.storeVersion,
+          forgottenAt: outcome.result.forgottenAt,
+          historyBoundaryNotice:
+            'Note permanently removed from memory.json; active session conversation history and Pi JSONL transcripts are not retroactively erased.',
         };
         return {
           content: [{ type: 'text' as const, text: serializeUntrustedJson(payload) }],
           details: {
-            action: outcome.action,
+            action: 'forget',
             authorityUsed: outcome.authorityUsed,
-            memoryId: outcome.note.memoryId,
-            revision: outcome.note.revision,
-            storeVersion: outcome.note.storeVersion,
+            memoryId: outcome.result.memoryId,
+            storeVersion: outcome.result.storeVersion,
           },
         };
-      },
+      }
+      const payload = {
+        action: outcome.action,
+        authorityUsed: outcome.authorityUsed,
+        storeVersion: outcome.note.storeVersion,
+        note: {
+          memoryId: outcome.note.memoryId,
+          revision: outcome.note.revision,
+          status: outcome.note.status,
+          title: outcome.note.title,
+          summary: outcome.note.summary,
+          category: outcome.note.category,
+          scope: outcome.note.scope,
+          ...(outcome.note.applicability !== undefined
+            ? { applicability: outcome.note.applicability }
+            : {}),
+          aliases: outcome.note.aliases,
+          source: outcome.note.source,
+          evidenceCount: outcome.note.evidence.length,
+          contentCodePoints: outcome.note.contentCodePoints,
+          createdAt: outcome.note.createdAt,
+          updatedAt: outcome.note.updatedAt,
+          ...(outcome.note.deprecatedAt !== undefined
+            ? { deprecatedAt: outcome.note.deprecatedAt }
+            : {}),
+          ...(outcome.note.deprecationReason !== undefined
+            ? { deprecationReason: outcome.note.deprecationReason }
+            : {}),
+        },
+      };
+      return {
+        content: [{ type: 'text' as const, text: serializeUntrustedJson(payload) }],
+        details: {
+          action: outcome.action,
+          authorityUsed: outcome.authorityUsed,
+          memoryId: outcome.note.memoryId,
+          revision: outcome.note.revision,
+          storeVersion: outcome.note.storeVersion,
+        },
+      };
     },
-  };
+  });
 
   return [memorySearchTool, memoryReadTool, memoryWriteTool];
 }

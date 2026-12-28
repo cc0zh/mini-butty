@@ -1,4 +1,9 @@
-import { countCodePoints, isPlainObject, truncateCodePoints } from '@mini-butty/shared';
+import {
+  assertAllowedKeys as assertAllowedKeysShared,
+  countCodePoints,
+  isPlainObject,
+  truncateCodePoints,
+} from '@mini-butty/shared';
 import { SecretaryError } from '../errors.js';
 import {
   MAX_MEMORY_TOPIC_CODE_POINTS,
@@ -29,11 +34,7 @@ export function assertAllowedKeys(
   label: string,
   errorCode: 'MEMORY_INVALID_INPUT' | 'STORE_CORRUPT' = 'MEMORY_INVALID_INPUT'
 ): void {
-  for (const key of Object.keys(obj)) {
-    if (!allowed.has(key)) {
-      throw new SecretaryError(errorCode, `Unexpected field "${key}" in ${label}.`);
-    }
-  }
+  assertAllowedKeysShared(obj, allowed, label, (message) => new SecretaryError(errorCode, message));
 }
 
 export function validateBoundedTrimmedText(

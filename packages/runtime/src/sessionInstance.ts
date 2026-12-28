@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import {
   type AgentMessage,
+  assembleHostSystemPrompt,
   createExecutionHostSession,
   type EngineCompactOptions,
   type EngineCompactResult,
@@ -29,6 +30,11 @@ import {
   type SerializedApprovalRuleStore,
   SessionApprovalCoordinator,
 } from './approvals.js';
+import {
+  allocateContextBudget,
+  type ContextBudgetSlotInput,
+  DEFAULT_MODEL_CONTEXT_WINDOW,
+} from './contextBudget.js';
 import {
   buildQueueSnapshot,
   computeDeliveryPayloadDigest,
@@ -2383,6 +2389,11 @@ export class RuntimeSessionImpl implements RuntimeSession {
             boundGoal !== undefined && boundGoal.status === 'active'
           );
 
+          const resolvedContextWindow =
+            active.hostInstance.getContextUsage()?.contextWindow ??
+            this.#hostOptions.magpie.contextWindow ??
+            DEFAULT_MODEL_CONTEXT_WINDOW;
+
           const resolvedDynamic = this.#hostOptions.resolveTransientContext
             ? snapshotTransientContext(
                 await this.#hostOptions.resolveTransientContext({
@@ -2394,37 +2405,79 @@ export class RuntimeSessionImpl implements RuntimeSession {
                   deliveryId: item.deliveryId,
                   origin: active.origin ?? 'user',
                   signal: active.abortController.signal,
+                  contextWindow: resolvedContextWindow,
                 })
               )
             : undefined;
 
-          const contextItems: TransientContextItem[] = [];
+          const contextSlots: ContextBudgetSlotInput[] = [];
           if (boundGoal !== undefined) {
-            contextItems.push(buildGoalTransientContextItem(boundGoal));
+            contextSlots.push({
+              ...buildGoalTransientContextItem(boundGoal),
+              priority: 'required',
+            });
             const usableDeclarationTools = GOAL_DECLARATION_TOOL_NAMES.filter(
               (name) =>
                 this.#enabledDeclarationTools.has(name) && this.#instanceGrantedTools.has(name)
             );
             if (usableDeclarationTools.length > 0) {
-              contextItems.push({
+              contextSlots.push({
                 label: 'goal-declaration-rules',
                 content: buildGoalDeclarationRulesContent(usableDeclarationTools),
+                priority: 'required',
               });
             }
             if (active.noProgressCorrection === true) {
-              contextItems.push({
+              contextSlots.push({
                 label: NO_PROGRESS_CORRECTION_LABEL,
                 content: NO_PROGRESS_CORRECTION_CONTENT,
+                priority: 'required',
               });
             }
           }
           if (resolvedDynamic !== undefined) {
-            contextItems.push(...resolvedDynamic);
+            contextSlots.push(...resolvedDynamic);
           }
           if (item.transientContext !== undefined) {
-            contextItems.push(...item.transientContext);
+            contextSlots.push(...item.transientContext);
           }
-          return contextItems.length > 0 ? contextItems : undefined;
+          if (contextSlots.length === 0) {
+            return undefined;
+          }
+
+          const assembledPrompt = assembleHostSystemPrompt({
+            ...(this.#hostOptions.systemPrompt !== undefined
+              ? { systemPrompt: this.#hostOptions.systemPrompt }
+              : {}),
+            ...(this.#hostOptions.appendSystemPrompt !== undefined
+              ? { appendSystemPrompt: this.#hostOptions.appendSystemPrompt }
+              : {}),
+            ...(this.#hostOptions.prompt !== undefined ? { prompt: this.#hostOptions.prompt } : {}),
+          });
+          let systemPromptBytes = Buffer.byteLength(assembledPrompt.systemPrompt, 'utf8');
+          for (const part of assembledPrompt.appendSystemPrompt) {
+            systemPromptBytes += Buffer.byteLength(part, 'utf8');
+          }
+
+          const allocation = allocateContextBudget(contextSlots, {
+            contextWindow: resolvedContextWindow,
+            systemPromptBytes,
+          });
+          if (allocation.truncations.length > 0) {
+            this.#emitEvent({
+              type: 'context_budget_truncated',
+              projectId: this.projectId,
+              sessionId: this.sessionId,
+              ...(active.executionId !== undefined ? { executionId: active.executionId } : {}),
+              runId: active.runId,
+              deliveryId: item.deliveryId,
+              totalBudgetBytes: allocation.totalBudgetBytes,
+              estimatedTokenCeiling: allocation.estimatedTokenCeiling,
+              usedBytes: allocation.usedBytes,
+              truncations: allocation.truncations,
+            });
+          }
+          return allocation.items.length > 0 ? allocation.items : undefined;
         },
         runOnHost: (transientContext) => {
           const runOptions = {

@@ -1,5 +1,6 @@
 import type { EngineEvent, EngineRunOutcome, HostToolRegistration } from '@mini-butty/engine';
-import { isPlainObject as isPlainRecord } from '@mini-butty/shared';
+import { Type } from 'typebox';
+import { defineTool } from './defineTool.js';
 import { RuntimeError } from './errors.js';
 import {
   isValidBoundedText,
@@ -107,36 +108,96 @@ export function normalizeGoalDeclarationTools(
   return out;
 }
 
-function validateDeclarationArgsShape(
-  toolName: 'goal_blocked' | 'goal_wait',
-  fieldName: 'reason',
-  rawArgs: unknown
-): string {
-  if (!isPlainRecord(rawArgs)) {
-    throw new Error(
-      `Invalid ${toolName} arguments: expected an object with a single "${fieldName}" string field.`
-    );
-  }
-  const keys = Object.keys(rawArgs);
-  if (keys.length !== 1 || keys[0] !== fieldName) {
-    throw new Error(
-      `Invalid ${toolName} arguments: only "${fieldName}" is allowed (extra fields are forbidden).`
-    );
-  }
-  const rawValue = rawArgs[fieldName];
-  if (typeof rawValue !== 'string') {
-    throw new Error(`Invalid ${toolName} arguments: "${fieldName}" must be a string.`);
-  }
-  return rawValue;
+const GoalCompleteParamsSchema = Type.Object(
+  {
+    summary: Type.String({
+      minLength: 1,
+      maxLength: MAX_GOAL_RESULT_SUMMARY_LENGTH,
+      description: 'Concise non-empty completion summary for the active session goal.',
+    }),
+    artifacts: Type.Optional(
+      Type.Array(
+        Type.Object(
+          {
+            kind: Type.Union([
+              Type.Literal('file'),
+              Type.Literal('url'),
+              Type.Literal('note'),
+              Type.Literal('commit'),
+              Type.Literal('other'),
+            ]),
+            ref: Type.String({
+              minLength: 1,
+              maxLength: MAX_GOAL_RESULT_ARTIFACT_REF_LENGTH,
+            }),
+            label: Type.Optional(
+              Type.String({
+                minLength: 1,
+                maxLength: MAX_GOAL_RESULT_ARTIFACT_LABEL_LENGTH,
+              })
+            ),
+          },
+          { additionalProperties: false }
+        ),
+        {
+          maxItems: MAX_GOAL_RESULT_ARTIFACTS,
+          description:
+            'Optional self-reported artifacts (at most 8) produced or referenced for this goal.',
+        }
+      )
+    ),
+    checks: Type.Optional(
+      Type.Array(
+        Type.Object(
+          {
+            name: Type.String({
+              minLength: 1,
+              maxLength: MAX_GOAL_RESULT_CHECK_NAME_LENGTH,
+            }),
+            outcome: Type.Union([
+              Type.Literal('passed'),
+              Type.Literal('failed'),
+              Type.Literal('skipped'),
+            ]),
+            detail: Type.Optional(
+              Type.String({
+                minLength: 1,
+                maxLength: MAX_GOAL_RESULT_CHECK_DETAIL_LENGTH,
+              })
+            ),
+          },
+          { additionalProperties: false }
+        ),
+        {
+          maxItems: MAX_GOAL_RESULT_CHECKS,
+          description:
+            'Optional self-reported verification checks (at most 8) observed for this goal.',
+        }
+      )
+    ),
+  },
+  { additionalProperties: false }
+);
+
+function buildGoalReasonParamsSchema(fieldDescription: string) {
+  return Type.Object(
+    {
+      reason: Type.String({
+        minLength: 1,
+        maxLength: MAX_GOAL_DECLARATION_TEXT_LENGTH,
+        description: fieldDescription,
+      }),
+    },
+    { additionalProperties: false }
+  );
 }
 
 function validateAndScrubDeclarationText(
   toolName: 'goal_blocked' | 'goal_wait',
   fieldName: 'reason',
-  rawParams: unknown,
+  rawValue: string,
   getSecretValues?: () => Iterable<string>
 ): string {
-  const rawValue = validateDeclarationArgsShape(toolName, fieldName, rawParams);
   if (!isValidGoalDeclarationFinalText(rawValue)) {
     throw new Error(
       `Invalid ${toolName} arguments: "${fieldName}" must be a non-empty, non-whitespace string without NUL bytes and at most ${MAX_GOAL_DECLARATION_TEXT_LENGTH} UTF-16 code units.`
@@ -156,115 +217,43 @@ function buildGoalCompleteToolRegistration(params: {
   readonly getSecretValues?: () => Iterable<string>;
 }): HostToolRegistration {
   const { sink, getSecretValues } = params;
-  return {
-    tool: {
-      name: 'goal_complete',
-      label: 'Goal Complete',
-      description:
-        'Declare that the active session goal is completed. Takes { summary, artifacts?, checks? } and applies at end-of-run settlement.',
-      parameters: {
-        type: 'object',
-        properties: {
-          summary: {
-            type: 'string',
-            minLength: 1,
-            maxLength: MAX_GOAL_RESULT_SUMMARY_LENGTH,
-            description: 'Concise non-empty completion summary for the active session goal.',
-          },
-          artifacts: {
-            type: 'array',
-            maxItems: MAX_GOAL_RESULT_ARTIFACTS,
-            description:
-              'Optional self-reported artifacts (at most 8) produced or referenced for this goal.',
-            items: {
-              type: 'object',
-              properties: {
-                kind: {
-                  type: 'string',
-                  enum: ['file', 'url', 'note', 'commit', 'other'],
-                },
-                ref: {
-                  type: 'string',
-                  minLength: 1,
-                  maxLength: MAX_GOAL_RESULT_ARTIFACT_REF_LENGTH,
-                },
-                label: {
-                  type: 'string',
-                  minLength: 1,
-                  maxLength: MAX_GOAL_RESULT_ARTIFACT_LABEL_LENGTH,
-                },
-              },
-              required: ['kind', 'ref'],
-              additionalProperties: false,
-            },
-          },
-          checks: {
-            type: 'array',
-            maxItems: MAX_GOAL_RESULT_CHECKS,
-            description:
-              'Optional self-reported verification checks (at most 8) observed for this goal.',
-            items: {
-              type: 'object',
-              properties: {
-                name: {
-                  type: 'string',
-                  minLength: 1,
-                  maxLength: MAX_GOAL_RESULT_CHECK_NAME_LENGTH,
-                },
-                outcome: {
-                  type: 'string',
-                  enum: ['passed', 'failed', 'skipped'],
-                },
-                detail: {
-                  type: 'string',
-                  minLength: 1,
-                  maxLength: MAX_GOAL_RESULT_CHECK_DETAIL_LENGTH,
-                },
-              },
-              required: ['name', 'outcome'],
-              additionalProperties: false,
-            },
-          },
-        },
-        required: ['summary'],
-        additionalProperties: false,
-      },
-      prepareArguments(rawArgs: unknown) {
-        return validateGoalCompleteClaimArgs(rawArgs);
-      },
-      async execute(toolCallId, rawParams, signal) {
-        if (signal?.aborted) {
-          throw new Error('Tool "goal_complete" execution aborted.');
-        }
-        const claim = validateAndScrubGoalCompleteClaim(rawParams, getSecretValues);
-        if (signal?.aborted) {
-          throw new Error('Tool "goal_complete" execution aborted.');
-        }
-        const recorded = sink.onDeclare?.({
-          toolCallId,
+  return defineTool({
+    name: 'goal_complete',
+    label: 'Goal Complete',
+    description:
+      'Declare that the active session goal is completed. Takes { summary, artifacts?, checks? } and applies at end-of-run settlement.',
+    parameters: GoalCompleteParamsSchema,
+    abortMessage: 'Tool "goal_complete" execution aborted.',
+    normalize: (parsed) => validateGoalCompleteClaimArgs(parsed),
+    async execute(toolCallId, validatedClaim, signal) {
+      const claim = validateAndScrubGoalCompleteClaim(validatedClaim, getSecretValues);
+      if (signal?.aborted) {
+        throw new Error('Tool "goal_complete" execution aborted.');
+      }
+      const recorded = sink.onDeclare?.({
+        toolCallId,
+        toolName: 'goal_complete',
+        proposal: {
+          targetStatus: 'completed',
           toolName: 'goal_complete',
-          proposal: {
-            targetStatus: 'completed',
-            toolName: 'goal_complete',
-            text: claim.summary,
-            claim,
+          text: claim.summary,
+          claim,
+        },
+      });
+      if (recorded !== true) {
+        throw new Error('Goal declaration "goal_complete" cannot be recorded for this run.');
+      }
+      return {
+        content: [
+          {
+            type: 'text',
+            text: 'Declaration "goal_complete" recorded for end-of-run goal settlement. State transitions apply only after the run completes cleanly.',
           },
-        });
-        if (recorded !== true) {
-          throw new Error('Goal declaration "goal_complete" cannot be recorded for this run.');
-        }
-        return {
-          content: [
-            {
-              type: 'text',
-              text: 'Declaration "goal_complete" recorded for end-of-run goal settlement. State transitions apply only after the run completes cleanly.',
-            },
-          ],
-          details: { recorded: true, tool: 'goal_complete' },
-        };
-      },
+        ],
+        details: { recorded: true, tool: 'goal_complete' },
+      };
     },
-  };
+  });
 }
 
 function buildReasonDeclarationToolRegistration(params: {
@@ -279,65 +268,45 @@ function buildReasonDeclarationToolRegistration(params: {
   const fieldName = 'reason';
   const targetStatus = GOAL_TOOL_TARGET_STATUS[toolName];
 
-  return {
-    tool: {
-      name: toolName,
-      label,
-      description,
-      parameters: {
-        type: 'object',
-        properties: {
-          [fieldName]: {
-            type: 'string',
-            minLength: 1,
-            maxLength: MAX_GOAL_DECLARATION_TEXT_LENGTH,
-            description: fieldDescription,
-          },
+  return defineTool({
+    name: toolName,
+    label,
+    description,
+    parameters: buildGoalReasonParamsSchema(fieldDescription),
+    abortMessage: `Tool "${toolName}" execution aborted.`,
+    async execute(toolCallId, parsed, signal) {
+      const validatedText = validateAndScrubDeclarationText(
+        toolName,
+        fieldName,
+        parsed.reason,
+        getSecretValues
+      );
+      if (signal?.aborted) {
+        throw new Error(`Tool "${toolName}" execution aborted.`);
+      }
+      const recorded = sink.onDeclare?.({
+        toolCallId,
+        toolName,
+        proposal: {
+          targetStatus,
+          toolName,
+          text: validatedText,
         },
-        required: [fieldName],
-        additionalProperties: false,
-      },
-      prepareArguments(rawArgs: unknown) {
-        validateDeclarationArgsShape(toolName, fieldName, rawArgs);
-        return rawArgs;
-      },
-      async execute(toolCallId, rawParams, signal) {
-        if (signal?.aborted) {
-          throw new Error(`Tool "${toolName}" execution aborted.`);
-        }
-        const validatedText = validateAndScrubDeclarationText(
-          toolName,
-          fieldName,
-          rawParams,
-          getSecretValues
-        );
-        if (signal?.aborted) {
-          throw new Error(`Tool "${toolName}" execution aborted.`);
-        }
-        const recorded = sink.onDeclare?.({
-          toolCallId,
-          toolName,
-          proposal: {
-            targetStatus,
-            toolName,
-            text: validatedText,
+      });
+      if (recorded !== true) {
+        throw new Error(`Goal declaration "${toolName}" cannot be recorded for this run.`);
+      }
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Declaration "${toolName}" recorded for end-of-run goal settlement. State transitions apply only after the run completes cleanly.`,
           },
-        });
-        if (recorded !== true) {
-          throw new Error(`Goal declaration "${toolName}" cannot be recorded for this run.`);
-        }
-        return {
-          content: [
-            {
-              type: 'text',
-              text: `Declaration "${toolName}" recorded for end-of-run goal settlement. State transitions apply only after the run completes cleanly.`,
-            },
-          ],
-          details: { recorded: true, tool: toolName },
-        };
-      },
+        ],
+        details: { recorded: true, tool: toolName },
+      };
     },
-  };
+  });
 }
 
 /**

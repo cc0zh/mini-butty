@@ -29,6 +29,7 @@ import type {
   TransientContextItem,
   UnpairedToolCallInfo,
 } from '@mini-butty/engine';
+import type { ContextBudgetTruncationRecord } from './contextBudget.js';
 import type { RuntimeErrorCode } from './errors.js';
 
 export type {
@@ -139,6 +140,8 @@ export interface ReadSessionMessagesOptions extends RuntimeSessionLookup {
   readonly previewMaxChars?: number;
   /** Total Unicode code-point budget across previews in one page. Default: `16000`, hard max: `64000`. */
   readonly pageMaxChars?: number;
+  /** Optional UTF-8 byte cap for page text payload (e.g. aligned with tool output budget). */
+  readonly maxOutputBytes?: number;
 }
 
 export interface RuntimeSessionMessageItem {
@@ -168,6 +171,8 @@ export interface ReadSessionMessageOptions extends RuntimeSessionLookup {
   readonly offset?: number;
   /** Maximum Unicode code points to return in this segment. Default: `20000`, hard max: `30000`. */
   readonly maxChars?: number;
+  /** Optional UTF-8 byte cap for the returned text segment (e.g. aligned with tool output budget). */
+  readonly maxOutputBytes?: number;
 }
 
 export interface RuntimeSessionMessageChunk {
@@ -518,6 +523,8 @@ export interface RuntimeTransientContextResolveContext {
   readonly deliveryId: string;
   readonly origin: RuntimeRunOrigin;
   readonly signal: AbortSignal;
+  /** Resolved model context window in tokens for ContextBudget & tool-output coordination. */
+  readonly contextWindow?: number;
 }
 
 export interface RuntimeHostSessionOptions {
@@ -753,7 +760,11 @@ export type RuntimeStatusEventType =
   | 'approval_resolved';
 
 export type RuntimeExecutionDetailEventType =
-  'tool_started' | 'tool_finished' | 'compaction_started' | 'compaction_finished';
+  | 'tool_started'
+  | 'tool_finished'
+  | 'compaction_started'
+  | 'compaction_finished'
+  | 'context_budget_truncated';
 
 export type RuntimeEventType = RuntimeStatusEventType | RuntimeExecutionDetailEventType;
 
@@ -969,6 +980,16 @@ export type RuntimeEvent =
       readonly willRetry: boolean;
       readonly tokensBefore?: number;
       readonly estimatedTokensAfter?: number;
+    })
+  | (RuntimeEventBase & {
+      readonly type: 'context_budget_truncated';
+      readonly executionId?: string;
+      readonly runId: string;
+      readonly deliveryId?: string;
+      readonly totalBudgetBytes: number;
+      readonly estimatedTokenCeiling: number;
+      readonly usedBytes: number;
+      readonly truncations: readonly ContextBudgetTruncationRecord[];
     });
 
 export type RuntimeEventListener = (event: RuntimeEvent) => void;
@@ -1187,6 +1208,8 @@ export interface ReadExecutionMessagesOptions extends RuntimeSessionLookup {
   readonly previewMaxChars?: number;
   /** Total Unicode code-point budget across previews. Default: `16000`, hard max: `64000`. */
   readonly pageMaxChars?: number;
+  /** Optional UTF-8 byte cap for page text payload (e.g. aligned with tool output budget). */
+  readonly maxOutputBytes?: number;
 }
 
 export type ExecutionUnavailableEntryReason =

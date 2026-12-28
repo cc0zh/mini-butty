@@ -1,7 +1,8 @@
-import type {
-  HostToolDefinition,
-  HostToolRegistration,
-  TransientContextItem,
+import {
+  defineTool,
+  type HostToolRegistration,
+  resolveUnifiedToolOutputBudgetBytes,
+  type TransientContextItem,
 } from '@mini-butty/runtime';
 import {
   asTrustedMetadata,
@@ -16,6 +17,7 @@ import {
   serializeUntrustedJson,
   truncateCodePoints,
 } from '@mini-butty/shared';
+import { Type } from 'typebox';
 import { SecretaryError } from './errors.js';
 import { deepFreezeClone } from './memory/shared.js';
 import type {
@@ -40,8 +42,6 @@ export const DEFAULT_SKILL_CATALOG_MAX_CHARS = 4_000;
 export const MAX_SKILL_CATALOG_MAX_CHARS = 6_000;
 
 export const MAX_SKILL_TOOL_OUTPUT_BYTES = 24 * 1024;
-const DEFAULT_HOST_TOOL_OUTPUT_BYTES = 32 * 1024;
-const MIN_ADAPTIVE_TOOL_OUTPUT_BYTES = 512;
 
 export const SKILL_NAME_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9])?$/u;
 
@@ -542,16 +542,7 @@ export function readSkillSegment(
 const serializeUntrustedSkillJson = serializeUntrustedJson;
 
 function resolveEffectiveSkillToolBudgetBytes(contextWindow?: number): number {
-  let hostCap = DEFAULT_HOST_TOOL_OUTPUT_BYTES;
-  if (
-    typeof contextWindow === 'number' &&
-    Number.isFinite(contextWindow) &&
-    contextWindow > 0 &&
-    contextWindow < DEFAULT_HOST_TOOL_OUTPUT_BYTES
-  ) {
-    hostCap = Math.max(MIN_ADAPTIVE_TOOL_OUTPUT_BYTES, Math.floor(contextWindow));
-  }
-  return Math.min(MAX_SKILL_TOOL_OUTPUT_BYTES, hostCap);
+  return resolveUnifiedToolOutputBudgetBytes(contextWindow, MAX_SKILL_TOOL_OUTPUT_BYTES);
 }
 
 export function fitSkillReadOutputToBudget(
@@ -744,6 +735,31 @@ async function runCoordinatorCall<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
+const SkillReadParamsSchema = Type.Object(
+  {
+    name: Type.String({
+      minLength: 1,
+      maxLength: MAX_SKILL_NAME_LENGTH,
+      description: 'Exact registered canonical skill name (not a file path).',
+    }),
+    offset: Type.Optional(
+      Type.Integer({
+        minimum: 0,
+        maximum: MAX_SKILL_CONTENT_CODE_POINTS,
+        description: 'Optional 0-based Unicode code-point offset when reading segmented output.',
+      })
+    ),
+    limit: Type.Optional(
+      Type.Integer({
+        minimum: 1,
+        maximum: MAX_SKILL_CONTENT_CODE_POINTS,
+        description: 'Optional maximum Unicode code points to return in this read.',
+      })
+    ),
+  },
+  { additionalProperties: false }
+);
+
 export function createSecretarySkillTools(params: {
   readonly getActiveRun: () => SecretaryActiveRunSnapshot | undefined;
   readonly coordinator: SkillToolCoordinator;
@@ -752,68 +768,36 @@ export function createSecretarySkillTools(params: {
   const { getActiveRun, coordinator, contextWindow } = params;
   const outputBudgetBytes = resolveEffectiveSkillToolBudgetBytes(contextWindow);
 
-  const skillReadTool: HostToolRegistration = {
+  const skillReadTool = defineTool({
+    name: 'skill_read',
+    label: 'Read Skill',
+    description:
+      'Read the full Markdown guide of a registered foreground skill by exact canonical name from [secretary-skills-catalog].',
     observableArgs: ['name', 'offset', 'limit'],
-    tool: {
-      name: 'skill_read',
-      label: 'Read Skill',
-      description:
-        'Read the full Markdown guide of a registered foreground skill by exact canonical name from [secretary-skills-catalog].',
-      parameters: {
-        type: 'object',
-        properties: {
-          name: {
-            type: 'string',
-            minLength: 1,
-            maxLength: MAX_SKILL_NAME_LENGTH,
-            description: 'Exact registered canonical skill name (not a file path).',
-          },
-          offset: {
-            type: 'integer',
-            minimum: 0,
-            maximum: MAX_SKILL_CONTENT_CODE_POINTS,
-            description:
-              'Optional 0-based Unicode code-point offset when reading segmented output.',
-          },
-          limit: {
-            type: 'integer',
-            minimum: 1,
-            maximum: MAX_SKILL_CONTENT_CODE_POINTS,
-            description: 'Optional maximum Unicode code points to return in this read.',
-          },
+    parameters: SkillReadParamsSchema,
+    mapValidationError: (ctx) => new SecretaryError('SKILL_INVALID_INPUT', ctx.message),
+    normalize: (parsed) => validateSkillReadArgs(parsed),
+    async execute(_toolCallId, validated) {
+      const activeRun = getActiveRun();
+      const result = await runCoordinatorCall(() =>
+        coordinator.readSkill({
+          ...validated,
+          ...(activeRun !== undefined ? { activeRun } : {}),
+        })
+      );
+      const fitted = fitSkillReadOutputToBudget(result, outputBudgetBytes);
+      return {
+        content: [{ type: 'text' as const, text: fitted.json }],
+        details: {
+          name: result.name,
+          contentCodePoints: result.contentCodePoints,
+          contentBytes: result.contentBytes,
+          segment: fitted.payload.segment,
+          truncatedByOutputBudget: fitted.payload.truncatedByOutputBudget,
         },
-        required: ['name'],
-        additionalProperties: false,
-      } as unknown as HostToolDefinition['parameters'],
-      prepareArguments(rawArgs: unknown) {
-        return validateSkillReadArgs(rawArgs);
-      },
-      async execute(_toolCallId, rawParams, signal) {
-        if (signal?.aborted) {
-          throw new Error('Tool "skill_read" aborted.');
-        }
-        const validated = validateSkillReadArgs(rawParams);
-        const activeRun = getActiveRun();
-        const result = await runCoordinatorCall(() =>
-          coordinator.readSkill({
-            ...validated,
-            ...(activeRun !== undefined ? { activeRun } : {}),
-          })
-        );
-        const fitted = fitSkillReadOutputToBudget(result, outputBudgetBytes);
-        return {
-          content: [{ type: 'text' as const, text: fitted.json }],
-          details: {
-            name: result.name,
-            contentCodePoints: result.contentCodePoints,
-            contentBytes: result.contentBytes,
-            segment: fitted.payload.segment,
-            truncatedByOutputBudget: fitted.payload.truncatedByOutputBudget,
-          },
-        };
-      },
+      };
     },
-  };
+  });
 
   return [skillReadTool];
 }

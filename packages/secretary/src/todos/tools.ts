@@ -1,10 +1,15 @@
-import type { HostToolDefinition, HostToolRegistration } from '@mini-butty/runtime';
+import {
+  defineTool,
+  fitStructuredJsonItemsToUtf8Budget,
+  type HostToolRegistration,
+  resolveUnifiedToolOutputBudgetBytes,
+} from '@mini-butty/runtime';
 import {
   countCodePoints,
   fitCodePointsToUtf8ByteBudget,
-  isPlainObject,
   serializeUntrustedJson,
 } from '@mini-butty/shared';
+import { Type } from 'typebox';
 import { SecretaryError } from '../errors.js';
 import type { SecretaryActiveRunSnapshot } from '../skills.js';
 import {
@@ -102,28 +107,6 @@ export interface TodoToolCoordinator {
   }>;
 }
 
-function assertAllowedKeys(
-  raw: unknown,
-  allowed: ReadonlySet<string>,
-  toolName: string
-): Record<string, unknown> {
-  if (!isPlainObject(raw)) {
-    throw new SecretaryError(
-      'TODO_INVALID_INPUT',
-      `Invalid ${toolName} arguments: expected a JSON object.`
-    );
-  }
-  for (const key of Object.keys(raw)) {
-    if (!allowed.has(key)) {
-      throw new SecretaryError(
-        'TODO_INVALID_INPUT',
-        `Invalid ${toolName} arguments: unexpected field "${key}".`
-      );
-    }
-  }
-  return raw;
-}
-
 function readRequiredString(
   obj: Record<string, unknown>,
   field: string,
@@ -196,14 +179,14 @@ function readRequiredInt(
   return val;
 }
 
-function formatBoundedJson(payload: Record<string, unknown>): string {
+function formatBoundedJson(payload: Record<string, unknown>, maxOutputBytes: number): string {
   const serialized = serializeUntrustedJson(payload);
-  if (Buffer.byteLength(serialized, 'utf8') <= MAX_TODO_TOOL_OUTPUT_BYTES) {
+  if (Buffer.byteLength(serialized, 'utf8') <= maxOutputBytes) {
     return serialized;
   }
   const fitted = fitCodePointsToUtf8ByteBudget({
     content: serialized,
-    maxBytes: MAX_TODO_TOOL_OUTPUT_BYTES,
+    maxBytes: maxOutputBytes,
     minCodePoints: 0,
     buildPayload: (slice, _count, truncated) => ({
       untrustedDataNotice: UNTRUSTED_TODO_DATA_NOTICE,
@@ -226,35 +209,176 @@ async function runCoordinatorCall<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
+const TodoCreateSchema = Type.Object(
+  {
+    title: Type.String({
+      minLength: 1,
+      maxLength: MAX_TODO_TITLE_CODE_POINTS,
+      description: 'Short clear title of the todo.',
+    }),
+    note: Type.Optional(
+      Type.String({
+        minLength: 1,
+        maxLength: MAX_TODO_NOTE_CODE_POINTS,
+        description: 'Optional description or details.',
+      })
+    ),
+    dueAt: Type.Optional(
+      Type.String({
+        minLength: 1,
+        maxLength: MAX_TODO_INPUT_TIME_CODE_POINTS,
+        description:
+          'Optional informational deadline ("YYYY-MM-DD" or ISO 8601 datetime). Does NOT trigger a reminder.',
+      })
+    ),
+    remindAt: Type.Optional(
+      Type.String({
+        minLength: 1,
+        maxLength: MAX_TODO_INPUT_TIME_CODE_POINTS,
+        description:
+          'Optional future one-shot reminder ISO 8601 datetime (e.g. "2026-12-29T09:00:00+08:00" or "2026-12-29T01:00:00Z"). Rejects past or invalid times.',
+      })
+    ),
+    timeZone: Type.Optional(
+      Type.String({
+        minLength: 1,
+        maxLength: MAX_TODO_TIMEZONE_CODE_POINTS,
+        description: 'Optional explicit IANA timezone (e.g. "Asia/Shanghai", "America/New_York").',
+      })
+    ),
+  },
+  { additionalProperties: false }
+);
+
+const TodoListSchema = Type.Object(
+  {
+    status: Type.Optional(
+      Type.Union(
+        [
+          Type.Literal('open'),
+          Type.Literal('completed'),
+          Type.Literal('cancelled'),
+          Type.Literal('all'),
+        ],
+        {
+          description: 'Filter by todo status (default "open").',
+        }
+      )
+    ),
+    query: Type.Optional(
+      Type.String({
+        minLength: 1,
+        maxLength: MAX_TODO_QUERY_CODE_POINTS,
+        description: 'Optional substring/token filter over title, note, and times.',
+      })
+    ),
+    hasScheduledReminder: Type.Optional(
+      Type.Boolean({
+        description: 'Optional filter for open todos that currently have a scheduled reminder.',
+      })
+    ),
+    includeReminders: Type.Optional(
+      Type.Boolean({
+        description:
+          'Include persisted reminder trigger records (default false: locate todos only; set true only when inspecting reminder payloads, which taints the turn for sensitive writes).',
+      })
+    ),
+    unreadRemindersOnly: Type.Optional(
+      Type.Boolean({
+        description: 'When includeReminders is true, return only unread reminder records.',
+      })
+    ),
+    limit: Type.Optional(
+      Type.Integer({
+        minimum: 1,
+        maximum: MAX_TODO_LIST_LIMIT,
+        description: `Maximum todos to return (default ${DEFAULT_TODO_LIST_LIMIT}).`,
+      })
+    ),
+    offset: Type.Optional(
+      Type.Integer({
+        minimum: 0,
+        maximum: 100_000,
+        description: 'Pagination offset (default 0).',
+      })
+    ),
+  },
+  { additionalProperties: false }
+);
+
+const TodoUpdateSchema = Type.Object(
+  {
+    action: Type.Union([
+      Type.Literal('edit'),
+      Type.Literal('set_reminder'),
+      Type.Literal('cancel_reminder'),
+      Type.Literal('complete'),
+      Type.Literal('cancel'),
+    ]),
+    todoId: Type.String({
+      minLength: 1,
+      maxLength: 128,
+      description: 'Exact todoId from todo_list/todo_create.',
+    }),
+    expectedRevision: Type.Integer({
+      minimum: 1,
+      maximum: 1_000_000_000,
+      description: 'Current revision observed for this todo.',
+    }),
+    title: Type.Optional(
+      Type.String({
+        minLength: 1,
+        maxLength: MAX_TODO_TITLE_CODE_POINTS,
+      })
+    ),
+    note: Type.Optional(
+      Type.Union(
+        [Type.String({ minLength: 1, maxLength: MAX_TODO_NOTE_CODE_POINTS }), Type.Null()],
+        {
+          description: 'Updated note text, or null to clear.',
+        }
+      )
+    ),
+    dueAt: Type.Optional(
+      Type.Union(
+        [Type.String({ minLength: 1, maxLength: MAX_TODO_INPUT_TIME_CODE_POINTS }), Type.Null()],
+        {
+          description:
+            'Updated informational deadline (never triggers reminders), or null to clear.',
+        }
+      )
+    ),
+    remindAt: Type.Optional(
+      Type.String({
+        minLength: 1,
+        maxLength: MAX_TODO_INPUT_TIME_CODE_POINTS,
+        description: 'Future one-shot reminder ISO 8601 datetime (for action="set_reminder").',
+      })
+    ),
+    timeZone: Type.Optional(
+      Type.String({
+        minLength: 1,
+        maxLength: MAX_TODO_TIMEZONE_CODE_POINTS,
+      })
+    ),
+  },
+  { additionalProperties: false }
+);
+
 export function createSecretaryTodoTools(params: {
   readonly getActiveRun: () => SecretaryActiveRunSnapshot | undefined;
   readonly coordinator: TodoToolCoordinator;
+  readonly contextWindow?: number;
 }): readonly HostToolRegistration[] {
-  const { getActiveRun, coordinator } = params;
+  const { getActiveRun, coordinator, contextWindow } = params;
+  const maxOutputBytes = resolveUnifiedToolOutputBudgetBytes(
+    contextWindow,
+    MAX_TODO_TOOL_OUTPUT_BYTES
+  );
 
-  const createAllowed = new Set(['title', 'note', 'dueAt', 'remindAt', 'timeZone']);
-  const listAllowed = new Set([
-    'status',
-    'query',
-    'hasScheduledReminder',
-    'includeReminders',
-    'unreadRemindersOnly',
-    'limit',
-    'offset',
-  ]);
-  const updateAllowed = new Set([
-    'action',
-    'todoId',
-    'expectedRevision',
-    'title',
-    'note',
-    'dueAt',
-    'remindAt',
-    'timeZone',
-  ]);
-
-  const validateCreateArgs = (raw: unknown): Omit<TodoCreateToolParams, 'activeRun'> => {
-    const obj = assertAllowedKeys(raw, createAllowed, 'todo_create');
+  const normalizeCreateArgs = (
+    obj: Record<string, unknown>
+  ): Omit<TodoCreateToolParams, 'activeRun'> => {
     const title = readRequiredString(obj, 'title', 'todo_create', MAX_TODO_TITLE_CODE_POINTS);
     const note = readOptionalString(obj, 'note', 'todo_create', MAX_TODO_NOTE_CODE_POINTS);
     const dueAt = readOptionalString(obj, 'dueAt', 'todo_create', MAX_TODO_INPUT_TIME_CODE_POINTS);
@@ -279,11 +403,9 @@ export function createSecretaryTodoTools(params: {
     };
   };
 
-  const validateListArgs = (raw: unknown): Omit<TodoListToolParams, 'activeRun'> => {
-    if (raw === undefined) {
-      return {};
-    }
-    const obj = assertAllowedKeys(raw, listAllowed, 'todo_list');
+  const normalizeListArgs = (
+    obj: Record<string, unknown>
+  ): Omit<TodoListToolParams, 'activeRun'> => {
     const statusRaw = obj.status;
     if (
       statusRaw !== undefined &&
@@ -356,8 +478,7 @@ export function createSecretaryTodoTools(params: {
         readonly expectedRevision: number;
       };
 
-  const validateUpdateArgs = (raw: unknown): TodoUpdateToolArgs => {
-    const obj = assertAllowedKeys(raw, updateAllowed, 'todo_update');
+  const normalizeUpdateArgs = (obj: Record<string, unknown>): TodoUpdateToolArgs => {
     const action = readRequiredString(obj, 'action', 'todo_update', 32);
     if (!VALID_UPDATE_ACTIONS.has(action)) {
       throw new SecretaryError(
@@ -464,90 +585,54 @@ export function createSecretaryTodoTools(params: {
     };
   };
 
-  const todoCreateTool: HostToolRegistration = {
+  const mapTodoValidationError = ({ message }: { readonly message: string }) =>
+    new SecretaryError('TODO_INVALID_INPUT', message);
+
+  const todoCreateTool = defineTool({
+    name: 'todo_create',
+    label: 'Create Todo / Reminder',
+    description:
+      'Create a personal todo item, optionally with an informational dueAt deadline (never triggers a notification) and/or a one-shot remindAt notification time (must be a future ISO 8601 datetime; resolve relative dates using the trusted host clock and timeZone). Foreground user turns only.',
     observableArgs: ['title', 'dueAt', 'remindAt', 'timeZone'],
-    tool: {
-      name: 'todo_create',
-      label: 'Create Todo / Reminder',
-      description:
-        'Create a personal todo item, optionally with an informational dueAt deadline (never triggers a notification) and/or a one-shot remindAt notification time (must be a future ISO 8601 datetime; resolve relative dates using the trusted host clock and timeZone). Foreground user turns only.',
-      parameters: {
-        type: 'object',
-        properties: {
-          title: {
-            type: 'string',
-            minLength: 1,
-            maxLength: MAX_TODO_TITLE_CODE_POINTS,
-            description: 'Short clear title of the todo.',
-          },
-          note: {
-            type: 'string',
-            minLength: 1,
-            maxLength: MAX_TODO_NOTE_CODE_POINTS,
-            description: 'Optional description or details.',
-          },
-          dueAt: {
-            type: 'string',
-            minLength: 1,
-            maxLength: MAX_TODO_INPUT_TIME_CODE_POINTS,
-            description:
-              'Optional informational deadline ("YYYY-MM-DD" or ISO 8601 datetime). Does NOT trigger a reminder.',
-          },
-          remindAt: {
-            type: 'string',
-            minLength: 1,
-            maxLength: MAX_TODO_INPUT_TIME_CODE_POINTS,
-            description:
-              'Optional future one-shot reminder ISO 8601 datetime (e.g. "2026-12-29T09:00:00+08:00" or "2026-12-29T01:00:00Z"). Rejects past or invalid times.',
-          },
-          timeZone: {
-            type: 'string',
-            minLength: 1,
-            maxLength: MAX_TODO_TIMEZONE_CODE_POINTS,
-            description:
-              'Optional explicit IANA timezone (e.g. "Asia/Shanghai", "America/New_York").',
-          },
-        },
-        required: ['title'],
-        additionalProperties: false,
-      } as unknown as HostToolDefinition['parameters'],
-      prepareArguments(rawArgs: unknown) {
-        return validateCreateArgs(rawArgs);
-      },
-      async execute(_toolCallId, rawParams, signal) {
-        if (signal?.aborted) {
-          throw new Error('Tool "todo_create" aborted.');
-        }
-        const validated = validateCreateArgs(rawParams);
-        const activeRun = getActiveRun();
-        const result = await runCoordinatorCall(() =>
-          coordinator.createTodo({
-            ...validated,
-            ...(activeRun !== undefined ? { activeRun } : {}),
-          })
-        );
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: formatBoundedJson({
+    parameters: TodoCreateSchema,
+    mapValidationError: mapTodoValidationError,
+    normalize: (parsed) => normalizeCreateArgs(parsed as Record<string, unknown>),
+    async execute(_toolCallId, validated) {
+      const activeRun = getActiveRun();
+      const result = await runCoordinatorCall(() =>
+        coordinator.createTodo({
+          ...validated,
+          ...(activeRun !== undefined ? { activeRun } : {}),
+        })
+      );
+      return {
+        content: [
+          {
+            type: 'text' as const,
+            text: formatBoundedJson(
+              {
                 untrustedDataNotice: UNTRUSTED_TODO_DATA_NOTICE,
                 item: result.item,
                 hostClock: result.hostClock,
-              }),
-            },
-          ],
-          details: {
-            todoId: result.item.todoId,
-            revision: result.item.revision,
-            reminderStatus: result.item.reminder.status,
+              },
+              maxOutputBytes
+            ),
           },
-        };
-      },
+        ],
+        details: {
+          todoId: result.item.todoId,
+          revision: result.item.revision,
+          reminderStatus: result.item.reminder.status,
+        },
+      };
     },
-  };
+  });
 
-  const todoListTool: HostToolRegistration = {
+  const todoListTool = defineTool({
+    name: 'todo_list',
+    label: 'List Todos & Reminders',
+    description:
+      'List and locate personal todos and persisted reminder records (including missed-on-reopen unread reminders). Returns current trusted hostClock for accurate date/timezone math. Foreground user turns only.',
     observableArgs: [
       'status',
       'query',
@@ -557,189 +642,94 @@ export function createSecretaryTodoTools(params: {
       'limit',
       'offset',
     ],
-    tool: {
-      name: 'todo_list',
-      label: 'List Todos & Reminders',
-      description:
-        'List and locate personal todos and persisted reminder records (including missed-on-reopen unread reminders). Returns current trusted hostClock for accurate date/timezone math. Foreground user turns only.',
-      parameters: {
-        type: 'object',
-        properties: {
-          status: {
-            type: 'string',
-            enum: ['open', 'completed', 'cancelled', 'all'],
-            description: 'Filter by todo status (default "open").',
-          },
-          query: {
-            type: 'string',
-            minLength: 1,
-            maxLength: MAX_TODO_QUERY_CODE_POINTS,
-            description: 'Optional substring/token filter over title, note, and times.',
-          },
-          hasScheduledReminder: {
-            type: 'boolean',
-            description: 'Optional filter for open todos that currently have a scheduled reminder.',
-          },
-          includeReminders: {
-            type: 'boolean',
-            description:
-              'Include persisted reminder trigger records (default false: locate todos only; set true only when inspecting reminder payloads, which taints the turn for sensitive writes).',
-          },
-          unreadRemindersOnly: {
-            type: 'boolean',
-            description: 'When includeReminders is true, return only unread reminder records.',
-          },
-          limit: {
-            type: 'integer',
-            minimum: 1,
-            maximum: MAX_TODO_LIST_LIMIT,
-            description: `Maximum todos to return (default ${DEFAULT_TODO_LIST_LIMIT}).`,
-          },
-          offset: {
-            type: 'integer',
-            minimum: 0,
-            maximum: 100_000,
-            description: 'Pagination offset (default 0).',
-          },
+    parameters: TodoListSchema,
+    allowUndefinedInput: true,
+    mapValidationError: mapTodoValidationError,
+    normalize: (parsed) => normalizeListArgs(parsed as Record<string, unknown>),
+    async execute(_toolCallId, validated) {
+      const activeRun = getActiveRun();
+      const result = await runCoordinatorCall(() =>
+        coordinator.listTodos({
+          ...validated,
+          ...(activeRun !== undefined ? { activeRun } : {}),
+        })
+      );
+      const fittedTodos = fitStructuredJsonItemsToUtf8Budget({
+        items: result.todos.items,
+        maxBytes: maxOutputBytes,
+        serialize: serializeUntrustedJson,
+        buildPayload: (items, truncated) => ({
+          untrustedDataNotice: UNTRUSTED_TODO_DATA_NOTICE,
+          todos: items,
+          totalTodos: result.todos.total,
+          hasMoreTodos: result.todos.hasMore || items.length < result.todos.items.length,
+          storeVersion: result.todos.storeVersion,
+          hostClock: result.todos.hostClock,
+          ...(truncated ? { truncatedByOutputBudget: true } : {}),
+          ...(result.reminders !== undefined
+            ? {
+                reminders: result.reminders.items,
+                unreadReminderCount: result.reminders.unreadCount,
+                totalReminders: result.reminders.total,
+              }
+            : {}),
+        }),
+      });
+      const text =
+        Buffer.byteLength(fittedTodos.serialized, 'utf8') <= maxOutputBytes
+          ? fittedTodos.serialized
+          : formatBoundedJson(fittedTodos.payload, maxOutputBytes);
+      return {
+        content: [{ type: 'text' as const, text }],
+        details: {
+          totalTodos: result.todos.total,
+          returnedTodos: fittedTodos.returnedCount,
+          ...(fittedTodos.truncated ? { truncatedByOutputBudget: true } : {}),
+          ...(result.reminders !== undefined
+            ? { unreadReminderCount: result.reminders.unreadCount }
+            : {}),
         },
-        additionalProperties: false,
-      } as unknown as HostToolDefinition['parameters'],
-      prepareArguments(rawArgs: unknown) {
-        return validateListArgs(rawArgs);
-      },
-      async execute(_toolCallId, rawParams, signal) {
-        if (signal?.aborted) {
-          throw new Error('Tool "todo_list" aborted.');
-        }
-        const validated = validateListArgs(rawParams);
-        const activeRun = getActiveRun();
-        const result = await runCoordinatorCall(() =>
-          coordinator.listTodos({
-            ...validated,
-            ...(activeRun !== undefined ? { activeRun } : {}),
-          })
-        );
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: formatBoundedJson({
-                untrustedDataNotice: UNTRUSTED_TODO_DATA_NOTICE,
-                todos: result.todos.items,
-                totalTodos: result.todos.total,
-                hasMoreTodos: result.todos.hasMore,
-                storeVersion: result.todos.storeVersion,
-                hostClock: result.todos.hostClock,
-                ...(result.reminders !== undefined
-                  ? {
-                      reminders: result.reminders.items,
-                      unreadReminderCount: result.reminders.unreadCount,
-                      totalReminders: result.reminders.total,
-                    }
-                  : {}),
-              }),
-            },
-          ],
-          details: {
-            totalTodos: result.todos.total,
-            returnedTodos: result.todos.items.length,
-            ...(result.reminders !== undefined
-              ? { unreadReminderCount: result.reminders.unreadCount }
-              : {}),
-          },
-        };
-      },
+      };
     },
-  };
+  });
 
-  const todoUpdateTool: HostToolRegistration = {
+  const todoUpdateTool = defineTool<typeof TodoUpdateSchema, TodoUpdateToolArgs>({
+    name: 'todo_update',
+    label: 'Update Todo / Reminder',
+    description:
+      'Update an existing todo item using exact todoId and expectedRevision from todo_list/todo_create: action="edit" (text/dueAt only; never re-arms reminders), "set_reminder" (future ISO 8601 remindAt), "cancel_reminder" (keeps todo open), "complete", or "cancel". Foreground user turns only.',
     observableArgs: ['action', 'todoId', 'expectedRevision', 'remindAt', 'dueAt', 'timeZone'],
-    tool: {
-      name: 'todo_update',
-      label: 'Update Todo / Reminder',
-      description:
-        'Update an existing todo item using exact todoId and expectedRevision from todo_list/todo_create: action="edit" (text/dueAt only; never re-arms reminders), "set_reminder" (future ISO 8601 remindAt), "cancel_reminder" (keeps todo open), "complete", or "cancel". Foreground user turns only.',
-      parameters: {
-        type: 'object',
-        properties: {
-          action: {
-            type: 'string',
-            enum: ['edit', 'set_reminder', 'cancel_reminder', 'complete', 'cancel'],
-          },
-          todoId: {
-            type: 'string',
-            minLength: 1,
-            maxLength: 128,
-            description: 'Exact todoId from todo_list/todo_create.',
-          },
-          expectedRevision: {
-            type: 'integer',
-            minimum: 1,
-            maximum: 1_000_000_000,
-            description: 'Current revision observed for this todo.',
-          },
-          title: {
-            type: 'string',
-            minLength: 1,
-            maxLength: MAX_TODO_TITLE_CODE_POINTS,
-          },
-          note: {
-            type: ['string', 'null'],
-            description: 'Updated note text, or null to clear.',
-          },
-          dueAt: {
-            type: ['string', 'null'],
-            description:
-              'Updated informational deadline (never triggers reminders), or null to clear.',
-          },
-          remindAt: {
-            type: 'string',
-            minLength: 1,
-            maxLength: MAX_TODO_INPUT_TIME_CODE_POINTS,
-            description: 'Future one-shot reminder ISO 8601 datetime (for action="set_reminder").',
-          },
-          timeZone: {
-            type: 'string',
-            minLength: 1,
-            maxLength: MAX_TODO_TIMEZONE_CODE_POINTS,
-          },
-        },
-        required: ['action', 'todoId', 'expectedRevision'],
-        additionalProperties: false,
-      } as unknown as HostToolDefinition['parameters'],
-      prepareArguments(rawArgs: unknown) {
-        return validateUpdateArgs(rawArgs);
-      },
-      async execute(_toolCallId, rawParams, signal) {
-        if (signal?.aborted) {
-          throw new Error('Tool "todo_update" aborted.');
-        }
-        const validated = validateUpdateArgs(rawParams);
-        const activeRun = getActiveRun();
-        const updatePayload: TodoUpdateToolParams =
-          activeRun !== undefined ? { ...validated, activeRun } : validated;
-        const result = await runCoordinatorCall(() => coordinator.updateTodo(updatePayload));
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: formatBoundedJson({
+    parameters: TodoUpdateSchema,
+    mapValidationError: mapTodoValidationError,
+    normalize: (parsed) => normalizeUpdateArgs(parsed as Record<string, unknown>),
+    async execute(_toolCallId, validated) {
+      const activeRun = getActiveRun();
+      const updatePayload: TodoUpdateToolParams =
+        activeRun !== undefined ? { ...validated, activeRun } : validated;
+      const result = await runCoordinatorCall(() => coordinator.updateTodo(updatePayload));
+      return {
+        content: [
+          {
+            type: 'text' as const,
+            text: formatBoundedJson(
+              {
                 untrustedDataNotice: UNTRUSTED_TODO_DATA_NOTICE,
                 item: result.item,
                 hostClock: result.hostClock,
-              }),
-            },
-          ],
-          details: {
-            todoId: result.item.todoId,
-            revision: result.item.revision,
-            status: result.item.status,
-            reminderStatus: result.item.reminder.status,
+              },
+              maxOutputBytes
+            ),
           },
-        };
-      },
+        ],
+        details: {
+          todoId: result.item.todoId,
+          revision: result.item.revision,
+          status: result.item.status,
+          reminderStatus: result.item.reminder.status,
+        },
+      };
     },
-  };
+  });
 
   return [todoCreateTool, todoListTool, todoUpdateTool];
 }

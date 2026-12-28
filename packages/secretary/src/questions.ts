@@ -1,5 +1,6 @@
-import type { HostToolDefinition, HostToolInput, HostToolRegistration } from '@mini-butty/runtime';
-import { isPlainObject as isPlainRecord } from '@mini-butty/shared';
+import { defineTool, type HostToolInput, type HostToolRegistration } from '@mini-butty/runtime';
+import { assertAllowedKeys, countCodePoints, serializeUntrustedJson } from '@mini-butty/shared';
+import { Type } from 'typebox';
 import { SecretaryError } from './errors.js';
 import type { PersistedManagedWorkerRecord, PersistedWorkerQuestion } from './types.js';
 
@@ -24,46 +25,67 @@ export interface WorkerQuestionCallbacks {
   raiseQuestion(params: AskUserToolParams): Promise<AskUserToolResult>;
 }
 
+const ASK_USER_ALLOWED_KEYS = new Set(['question', 'options', 'reason']);
+
+const AskUserParamsSchema = Type.Object(
+  {
+    question: Type.String({
+      minLength: 1,
+      maxLength: 2000,
+      description: 'The specific business question blocking progress.',
+    }),
+    options: Type.Optional(
+      Type.Array(Type.String({ minLength: 1, maxLength: 200 }), {
+        minItems: 1,
+        maxItems: 8,
+        description: 'Optional concise choices.',
+      })
+    ),
+    reason: Type.Optional(
+      Type.String({
+        minLength: 1,
+        maxLength: 500,
+        description: 'Optional brief context explaining why clarification is needed.',
+      })
+    ),
+  },
+  { additionalProperties: false }
+);
+
 export function validateAskUserArgs(raw: unknown): AskUserToolParams {
-  if (!isPlainRecord(raw)) {
-    throw new SecretaryError('INVALID_CONFIG', 'Invalid ask_user arguments: expected JSON object.');
-  }
-  const allowed = new Set(['question', 'options', 'reason']);
-  for (const key of Object.keys(raw)) {
-    if (!allowed.has(key)) {
-      throw new SecretaryError(
-        'INVALID_CONFIG',
-        `Invalid ask_user arguments: unexpected field "${key}".`
-      );
-    }
-  }
+  const obj = assertAllowedKeys(
+    raw,
+    ASK_USER_ALLOWED_KEYS,
+    'ask_user arguments',
+    (message) => new SecretaryError('INVALID_CONFIG', message)
+  );
   if (
-    typeof raw.question !== 'string' ||
-    raw.question.includes('\0') ||
-    raw.question.trim().length === 0
+    typeof obj.question !== 'string' ||
+    obj.question.includes('\0') ||
+    obj.question.trim().length === 0
   ) {
     throw new SecretaryError(
       'INVALID_CONFIG',
       'Invalid ask_user arguments: "question" must be a non-empty string.'
     );
   }
-  const question = raw.question.trim();
-  if (question.length > 2_000) {
+  const question = obj.question.trim();
+  if (countCodePoints(question) > 2_000) {
     throw new SecretaryError(
       'INVALID_CONFIG',
       'Invalid ask_user arguments: "question" exceeds 2000 characters.'
     );
   }
   let options: string[] | undefined;
-  if (raw.options !== undefined) {
-    if (!Array.isArray(raw.options) || raw.options.length === 0 || raw.options.length > 8) {
+  if (obj.options !== undefined) {
+    if (!Array.isArray(obj.options) || obj.options.length === 0 || obj.options.length > 8) {
       throw new SecretaryError(
         'INVALID_CONFIG',
         'Invalid ask_user arguments: "options" must be an array of 1 to 8 non-empty strings.'
       );
     }
     options = [];
-    for (const item of raw.options) {
+    for (const item of obj.options) {
       if (typeof item !== 'string' || item.includes('\0') || item.trim().length === 0) {
         throw new SecretaryError(
           'INVALID_CONFIG',
@@ -71,7 +93,7 @@ export function validateAskUserArgs(raw: unknown): AskUserToolParams {
         );
       }
       const trimmed = item.trim();
-      if (trimmed.length > 200) {
+      if (countCodePoints(trimmed) > 200) {
         throw new SecretaryError(
           'INVALID_CONFIG',
           'Invalid ask_user arguments: option exceeds 200 characters.'
@@ -81,19 +103,19 @@ export function validateAskUserArgs(raw: unknown): AskUserToolParams {
     }
   }
   let reason: string | undefined;
-  if (raw.reason !== undefined) {
+  if (obj.reason !== undefined) {
     if (
-      typeof raw.reason !== 'string' ||
-      raw.reason.includes('\0') ||
-      raw.reason.trim().length === 0
+      typeof obj.reason !== 'string' ||
+      obj.reason.includes('\0') ||
+      obj.reason.trim().length === 0
     ) {
       throw new SecretaryError(
         'INVALID_CONFIG',
         'Invalid ask_user arguments: "reason" must be a non-empty string when provided.'
       );
     }
-    reason = raw.reason.trim();
-    if (reason.length > 500) {
+    reason = obj.reason.trim();
+    if (countCodePoints(reason) > 500) {
       throw new SecretaryError(
         'INVALID_CONFIG',
         'Invalid ask_user arguments: "reason" exceeds 500 characters.'
@@ -108,58 +130,26 @@ export function validateAskUserArgs(raw: unknown): AskUserToolParams {
 }
 
 export function buildWorkerAskUserTool(callbacks: WorkerQuestionCallbacks): HostToolRegistration {
-  return {
+  return defineTool({
+    name: WORKER_ASK_USER_TOOL_NAME,
+    label: 'Ask Business Question',
+    description:
+      'Ask a concrete business clarification question routed to the Secretary (never request tool approvals or extra permissions). When the user explicitly reserved a decision or asked to be asked before proceeding, ask the decision itself concisely without inventing a self-authorized workaround option to bypass the user choice. Only one open question is held per work at a time. After calling this tool, stop guessing and finish your current turn awaiting the answer.',
     observableArgs: ['question', 'options', 'reason'],
-    tool: {
-      name: WORKER_ASK_USER_TOOL_NAME,
-      label: 'Ask Business Question',
-      description:
-        'Ask a concrete business clarification question routed to the Secretary (never request tool approvals or extra permissions). When the user explicitly reserved a decision or asked to be asked before proceeding, ask the decision itself concisely without inventing a self-authorized workaround option to bypass the user choice. Only one open question is held per work at a time. After calling this tool, stop guessing and finish your current turn awaiting the answer.',
-      parameters: {
-        type: 'object',
-        properties: {
-          question: {
-            type: 'string',
-            minLength: 1,
-            maxLength: 2000,
-            description: 'The specific business question blocking progress.',
-          },
-          options: {
-            type: 'array',
-            items: { type: 'string', minLength: 1, maxLength: 200 },
-            minItems: 1,
-            maxItems: 8,
-            description: 'Optional concise choices.',
-          },
-          reason: {
-            type: 'string',
-            minLength: 1,
-            maxLength: 500,
-            description: 'Optional brief context explaining why clarification is needed.',
-          },
+    parameters: AskUserParamsSchema,
+    mapValidationError: (ctx) => new SecretaryError('INVALID_CONFIG', ctx.message),
+    normalize: (parsed) => validateAskUserArgs(parsed),
+    async execute(_toolCallId, validated) {
+      const result = await callbacks.raiseQuestion(validated);
+      return {
+        content: [{ type: 'text' as const, text: serializeUntrustedJson(result) }],
+        details: {
+          questionId: result.questionId,
+          status: result.status,
         },
-        required: ['question'],
-        additionalProperties: false,
-      } as unknown as HostToolDefinition['parameters'],
-      prepareArguments(rawArgs: unknown) {
-        return validateAskUserArgs(rawArgs);
-      },
-      async execute(_toolCallId, rawParams, signal) {
-        if (signal?.aborted) {
-          throw new Error('Tool "ask_user" aborted.');
-        }
-        const validated = validateAskUserArgs(rawParams);
-        const result = await callbacks.raiseQuestion(validated);
-        return {
-          content: [{ type: 'text' as const, text: JSON.stringify(result, null, 2) }],
-          details: {
-            questionId: result.questionId,
-            status: result.status,
-          },
-        };
-      },
+      };
     },
-  };
+  });
 }
 
 export function getOpenQuestion(
