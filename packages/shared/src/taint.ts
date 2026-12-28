@@ -5,6 +5,7 @@ export const DATA_END_TAG = '<DATA_END>';
 
 declare const TRUSTED_METADATA_BRAND: unique symbol;
 declare const UNTRUSTED_TEXT_BRAND: unique symbol;
+declare const FENCED_PROMPT_BLOCK_BRAND: unique symbol;
 
 /**
  * Host-authored or host-verified metadata string (e.g. IDs, counts, timestamps, status tags,
@@ -20,6 +21,15 @@ export type TrustedMetadata = string & {
  */
 export type UntrustedText = string & {
   readonly [UNTRUSTED_TEXT_BRAND]: 'UntrustedText';
+};
+
+/**
+ * A prompt block whose untrusted body has been framed inside `<DATA_BEGIN>..<DATA_END>`
+ * with angle-bracket breakout sequences neutralized. Distinct from raw `UntrustedText`
+ * so prompt builders can require fenced blocks at compile time.
+ */
+export type FencedPromptBlock = string & {
+  readonly [FENCED_PROMPT_BLOCK_BRAND]: 'FencedPromptBlock';
 };
 
 /**
@@ -75,8 +85,9 @@ export function escapeUntrustedSingleLine(
  * Serializes an untrusted payload as pretty JSON with angle brackets and Unicode line
  * separators escaped so embedded content cannot break out of prompt delimiters.
  */
-export function serializeUntrustedJson(payload: unknown): string {
-  return JSON.stringify(payload, null, 2)
+export function serializeUntrustedJson(payload: unknown, space?: number): string {
+  const indent = space === undefined ? 2 : space === 0 ? undefined : space;
+  return JSON.stringify(payload, null, indent)
     .replace(/</gu, '\\u003c')
     .replace(/>/gu, '\\u003e')
     .replace(/\u2028/gu, '\\u2028')
@@ -96,16 +107,35 @@ export interface UntrustedDataFrameInput {
 }
 
 /**
- * Frames untrusted content inside a `<DATA_BEGIN>..<DATA_END>` envelope preceded by a
- * `TrustedMetadata` preamble. Enforces at compile time that `UntrustedText` cannot be placed
- * into the trusted `preamble`.
+ * Escapes angle brackets and Unicode line separators in multi-line untrusted text so literal
+ * `<DATA_BEGIN>`, `<DATA_END>`, or XML-style tags inside untrusted content cannot break out
+ * of a `<DATA_BEGIN>..<DATA_END>` fence.
  */
-export function frameUntrustedDataBlock(input: UntrustedDataFrameInput): string {
-  if (Array.isArray(input.body)) {
-    return [...input.preamble, DATA_BEGIN_TAG, ...input.body, DATA_END_TAG].join('\n');
+export function escapeUntrustedBlockText(raw: UntrustedText | string): string {
+  return raw
+    .replace(/</gu, '\\u003c')
+    .replace(/>/gu, '\\u003e')
+    .replace(/\u2028/gu, '\\u2028')
+    .replace(/\u2029/gu, '\\u2029');
+}
+
+/**
+ * Centralized fail-closed fencing helper that escapes angle brackets and Unicode line separators
+ * across `input.body` before wrapping it in `<DATA_BEGIN>..<DATA_END>` with a `TrustedMetadata`
+ * preamble, returning a branded `FencedPromptBlock`.
+ */
+export function renderUntrustedBlock(input: UntrustedDataFrameInput): FencedPromptBlock {
+  if (typeof input.body === 'string') {
+    const escapedBody = escapeUntrustedBlockText(input.body);
+    if (input.omitEmptyBody && escapedBody.length === 0) {
+      return [...input.preamble, DATA_BEGIN_TAG, DATA_END_TAG].join('\n') as FencedPromptBlock;
+    }
+    return [...input.preamble, DATA_BEGIN_TAG, escapedBody, DATA_END_TAG].join(
+      '\n'
+    ) as FencedPromptBlock;
   }
-  if (input.omitEmptyBody && input.body.length === 0) {
-    return [...input.preamble, DATA_BEGIN_TAG, DATA_END_TAG].join('\n');
-  }
-  return [...input.preamble, DATA_BEGIN_TAG, input.body, DATA_END_TAG].join('\n');
+  const escapedLines = input.body.map((line) => escapeUntrustedBlockText(line));
+  return [...input.preamble, DATA_BEGIN_TAG, ...escapedLines, DATA_END_TAG].join(
+    '\n'
+  ) as FencedPromptBlock;
 }

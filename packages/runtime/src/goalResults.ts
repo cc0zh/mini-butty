@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { assertAllowedKeys as assertAllowedKeysShared } from '@mini-butty/shared';
 import { RuntimeError } from './errors.js';
 import {
   isPlainObject,
@@ -207,14 +208,9 @@ function assertAllowedKeys(
   context: string,
   asStoreCorrupt: boolean
 ): void {
-  for (const key of Object.keys(obj)) {
-    if (!allowed.has(key)) {
-      failClaimValidation(
-        `Invalid ${context}: unknown field "${key}" is forbidden.`,
-        asStoreCorrupt
-      );
-    }
-  }
+  assertAllowedKeysShared(obj, allowed, context, (message) =>
+    asStoreCorrupt ? new RuntimeError('GOAL_STORE_CORRUPT', message) : new Error(message)
+  );
 }
 
 function assertNonEmptyTextField(

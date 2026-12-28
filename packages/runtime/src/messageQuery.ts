@@ -3,6 +3,7 @@ import type {
   PersistedAssistantEntryLookupResult,
   PersistedVisibleMessageRecord,
 } from '@mini-butty/engine';
+import { countCodePoints, sliceHeadUtf8 } from '@mini-butty/shared';
 import { RuntimeError } from './errors.js';
 import type {
   ExecutionUnavailableEntry,
@@ -30,12 +31,14 @@ export interface ParsedMessagesQuery {
   readonly beforeEntryId?: string;
   readonly previewMaxChars: number;
   readonly pageMaxChars: number;
+  readonly maxOutputBytes?: number;
 }
 
 export interface ParsedSingleMessageQuery {
   readonly entryId: string;
   readonly offset: number;
   readonly maxChars: number;
+  readonly maxOutputBytes?: number;
 }
 
 function validateBoundedPositiveInt(
@@ -117,11 +120,17 @@ export function parseReadSessionMessagesQuery(
       ? validateEntryId('beforeEntryId', options.beforeEntryId)
       : undefined;
 
+  const maxOutputBytes =
+    options.maxOutputBytes !== undefined
+      ? validateBoundedPositiveInt('maxOutputBytes', options.maxOutputBytes, 1, 10 * 1024 * 1024)
+      : undefined;
+
   return {
     limit,
     ...(beforeEntryId !== undefined ? { beforeEntryId } : {}),
     previewMaxChars,
     pageMaxChars,
+    ...(maxOutputBytes !== undefined ? { maxOutputBytes } : {}),
   };
 }
 
@@ -139,25 +148,19 @@ export function parseReadSessionMessageQuery(
     DEFAULT_SINGLE_MESSAGE_MAX_CHARS,
     MAX_SINGLE_MESSAGE_MAX_CHARS
   );
+  const maxOutputBytes =
+    options.maxOutputBytes !== undefined
+      ? validateBoundedPositiveInt('maxOutputBytes', options.maxOutputBytes, 1, 10 * 1024 * 1024)
+      : undefined;
   return {
     entryId,
     offset,
     maxChars,
+    ...(maxOutputBytes !== undefined ? { maxOutputBytes } : {}),
   };
 }
 
-/**
- * Counts Unicode code points in `text` without splitting UTF-16 surrogate pairs.
- */
-export function countCodePoints(text: string): number {
-  let count = 0;
-  for (let i = 0; i < text.length; ) {
-    const cp = text.codePointAt(i);
-    i += cp !== undefined && cp > 0xffff ? 2 : 1;
-    count += 1;
-  }
-  return count;
-}
+export { countCodePoints };
 
 /**
  * Slices up to `maxCodePoints` Unicode code points starting at `startCodePoint`,
@@ -166,7 +169,8 @@ export function countCodePoints(text: string): number {
 export function sliceCodePoints(
   text: string,
   startCodePoint: number,
-  maxCodePoints: number
+  maxCodePoints: number,
+  maxUtf8Bytes?: number
 ): { readonly text: string; readonly taken: number; readonly hasMore: boolean } {
   let i = 0;
   let cpIndex = 0;
@@ -182,10 +186,19 @@ export function sliceCodePoints(
     i += cp !== undefined && cp > 0xffff ? 2 : 1;
     taken += 1;
   }
+  let sliced = text.slice(utf16Start, i);
+  if (
+    maxUtf8Bytes !== undefined &&
+    maxUtf8Bytes > 0 &&
+    Buffer.byteLength(sliced, 'utf8') > maxUtf8Bytes
+  ) {
+    sliced = sliceHeadUtf8(sliced, maxUtf8Bytes);
+    taken = countCodePoints(sliced);
+  }
   return {
-    text: text.slice(utf16Start, i),
+    text: sliced,
     taken,
-    hasMore: i < text.length,
+    hasMore: utf16Start + sliced.length < text.length,
   };
 }
 
@@ -199,8 +212,11 @@ export function buildSessionMessagesPage(params: {
   readonly workspace: string;
   readonly records: readonly PersistedVisibleMessageRecord[];
   readonly query: ParsedMessagesQuery;
+  /** Optional UTF-8 byte cap for page text payload; defaults to Engine's 32 KiB tool output limit. */
+  readonly maxOutputBytes?: number;
 }): RuntimeSessionMessagesPage {
   const { sessionId, projectId, workspace, records, query } = params;
+  const maxPageBytes = params.maxOutputBytes ?? query.maxOutputBytes;
 
   let endExclusive = records.length;
   if (query.beforeEntryId !== undefined) {
@@ -216,6 +232,7 @@ export function buildSessionMessagesPage(params: {
 
   const selected: RuntimeSessionMessageItem[] = [];
   let usedChars = 0;
+  let usedBytes = 0;
 
   for (let idx = endExclusive - 1; idx >= 0 && selected.length < query.limit; idx -= 1) {
     const record = records[idx];
@@ -227,10 +244,11 @@ export function buildSessionMessagesPage(params: {
 
     if (selected.length === 0) {
       // Always include at least one candidate when endExclusive > 0, bounded by both
-      // previewMaxChars and pageMaxChars (>= 1), guaranteeing forward pagination progress.
+      // previewMaxChars, pageMaxChars (>= 1), and UTF-8 byte ceiling.
       const itemLimit = Math.max(1, Math.min(query.previewMaxChars, query.pageMaxChars));
-      const sliced = sliceCodePoints(record.text, 0, itemLimit);
+      const sliced = sliceCodePoints(record.text, 0, itemLimit, maxPageBytes);
       usedChars += sliced.taken;
+      usedBytes += Buffer.byteLength(sliced.text, 'utf8');
       selected.push(
         Object.freeze({
           entryId: record.entryId,
@@ -246,13 +264,19 @@ export function buildSessionMessagesPage(params: {
     }
 
     const remainingBudget = query.pageMaxChars - usedChars;
+    const remainingBytes = maxPageBytes !== undefined ? maxPageBytes - usedBytes : undefined;
     const neededChars = Math.min(totalChars, query.previewMaxChars);
-    if (neededChars > remainingBudget) {
+    if (neededChars > remainingBudget || (remainingBytes !== undefined && remainingBytes <= 0)) {
       break;
     }
 
     const sliced = sliceCodePoints(record.text, 0, query.previewMaxChars);
+    const itemBytes = Buffer.byteLength(sliced.text, 'utf8');
+    if (remainingBytes !== undefined && itemBytes > remainingBytes) {
+      break;
+    }
     usedChars += sliced.taken;
+    usedBytes += itemBytes;
     selected.push(
       Object.freeze({
         entryId: record.entryId,
@@ -288,8 +312,11 @@ export function buildSessionMessageChunk(params: {
   readonly workspace: string;
   readonly records: readonly PersistedVisibleMessageRecord[];
   readonly query: ParsedSingleMessageQuery;
+  /** Optional UTF-8 byte cap for the returned text chunk; defaults to Engine's 32 KiB tool output limit. */
+  readonly maxOutputBytes?: number;
 }): RuntimeSessionMessageChunk {
   const { sessionId, projectId, workspace, records, query } = params;
+  const maxChunkBytes = params.maxOutputBytes ?? query.maxOutputBytes;
 
   const record = records.find((item) => item.entryId === query.entryId);
   if (!record) {
@@ -301,7 +328,7 @@ export function buildSessionMessageChunk(params: {
 
   const totalChars = countCodePoints(record.text);
   const contentHash = computeContentHash(record.text);
-  const sliced = sliceCodePoints(record.text, query.offset, query.maxChars);
+  const sliced = sliceCodePoints(record.text, query.offset, query.maxChars, maxChunkBytes);
   const hasMore = query.offset + sliced.taken < totalChars;
   const nextOffset = hasMore ? query.offset + sliced.taken : undefined;
   const truncated = query.offset > 0 || hasMore;
@@ -328,6 +355,7 @@ export function buildSessionMessageChunk(params: {
 export interface ParsedExecutionMessagesQuery {
   readonly previewMaxChars: number;
   readonly pageMaxChars: number;
+  readonly maxOutputBytes?: number;
 }
 
 export function parseReadExecutionMessagesQuery(
@@ -336,6 +364,10 @@ export function parseReadExecutionMessagesQuery(
   if (!options || typeof options !== 'object') {
     throw new RuntimeError('INVALID_CONFIG', 'readExecutionMessages options object is required.');
   }
+  const maxOutputBytes =
+    options.maxOutputBytes !== undefined
+      ? validateBoundedPositiveInt('maxOutputBytes', options.maxOutputBytes, 1, 10 * 1024 * 1024)
+      : undefined;
   return {
     previewMaxChars: validateBoundedPositiveInt(
       'previewMaxChars',
@@ -349,6 +381,7 @@ export function parseReadExecutionMessagesQuery(
       DEFAULT_MESSAGE_PAGE_MAX_CHARS,
       MAX_MESSAGE_PAGE_MAX_CHARS
     ),
+    ...(maxOutputBytes !== undefined ? { maxOutputBytes } : {}),
   };
 }
 
@@ -359,11 +392,14 @@ export function buildResolvedExecutionMessagesResult(params: {
   readonly trace: RuntimeExecutionTrace;
   readonly lookups: readonly PersistedAssistantEntryLookupResult[];
   readonly query: ParsedExecutionMessagesQuery;
+  readonly maxOutputBytes?: number;
 }): ReadExecutionMessagesResult {
   const { sessionId, projectId, workspace, trace, lookups, query } = params;
+  const maxPageBytes = params.maxOutputBytes ?? query.maxOutputBytes;
   const items: RuntimeSessionMessageItem[] = [];
   const unavailableEntries: ExecutionUnavailableEntry[] = [];
   let usedChars = 0;
+  let usedBytes = 0;
 
   for (const entry of lookups) {
     if (entry.status !== 'visible' || entry.text === undefined) {
@@ -379,15 +415,25 @@ export function buildResolvedExecutionMessagesResult(params: {
     const totalChars = countCodePoints(entry.text);
     const contentHash = computeContentHash(entry.text);
     const remainingBudget = query.pageMaxChars - usedChars;
-    if (items.length > 0 && remainingBudget <= 0) {
+    const remainingBytes = maxPageBytes !== undefined ? maxPageBytes - usedBytes : undefined;
+    if (
+      items.length > 0 &&
+      (remainingBudget <= 0 || (remainingBytes !== undefined && remainingBytes <= 0))
+    ) {
       break;
     }
     const cap =
       items.length === 0
         ? Math.max(1, Math.min(query.previewMaxChars, query.pageMaxChars))
         : Math.min(query.previewMaxChars, remainingBudget);
-    const sliced = sliceCodePoints(entry.text, 0, cap);
+    const sliced = sliceCodePoints(
+      entry.text,
+      0,
+      cap,
+      items.length === 0 ? maxPageBytes : remainingBytes
+    );
     usedChars += sliced.taken;
+    usedBytes += Buffer.byteLength(sliced.text, 'utf8');
     items.push(
       Object.freeze({
         entryId: entry.entryId,

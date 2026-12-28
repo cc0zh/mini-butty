@@ -7,7 +7,10 @@ import type {
   HostToolApprovalResult,
   HostToolTargetInspection,
 } from '@mini-butty/engine';
-import { truncateCodePoints as truncateCodePointsShared } from '@mini-butty/shared';
+import {
+  assertAllowedKeys as assertAllowedKeysShared,
+  truncateCodePoints as truncateCodePointsShared,
+} from '@mini-butty/shared';
 import { RuntimeError } from './errors.js';
 import type { RuntimeEventPayload } from './events.js';
 import { parseStrictIsoTimestampMs } from './goalResults.js';
@@ -142,11 +145,7 @@ function assertAllowedKeys(
   context: string,
   code: 'INVALID_CONFIG' | 'APPROVAL_STORE_CORRUPT'
 ): void {
-  for (const key of Object.keys(obj)) {
-    if (!allowed.has(key)) {
-      throw new RuntimeError(code, `Unknown key "${key}" in ${context}.`);
-    }
-  }
+  assertAllowedKeysShared(obj, allowed, context, (message) => new RuntimeError(code, message));
 }
 
 function validateRequirement(value: unknown, context: string): ToolApprovalRequirement {

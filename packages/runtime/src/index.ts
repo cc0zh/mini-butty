@@ -1,8 +1,29 @@
+export { assertAllowedKeys } from '@mini-butty/shared';
+export {
+  allocateContextBudget,
+  type ContextBudgetAllocationResult,
+  type ContextBudgetConfig,
+  type ContextBudgetPriority,
+  type ContextBudgetSlotInput,
+  type ContextBudgetTruncationRecord,
+  DEFAULT_MODEL_CONTEXT_WINDOW,
+  fitCodePointsToUtf8ByteBudget,
+  fitStructuredJsonItemsToUtf8Budget,
+  resolveContextBudgetCeiling,
+  resolveDefaultSlotPriority,
+  resolveUnifiedToolOutputBudgetBytes,
+  type StructuredJsonItemsFitResult,
+} from './contextBudget.js';
 export {
   type CredentialBoundToolConfig,
   createCredentialBoundTool,
   createInMemoryCredentialStore,
 } from './credentials.js';
+export {
+  type DefineToolConfig,
+  defineTool,
+  type ToolValidationErrorContext,
+} from './defineTool.js';
 export { RuntimeError, type RuntimeErrorCode } from './errors.js';
 export { GOAL_DECLARATION_TOOL_NAMES } from './goalTools.js';
 export { createSessionRuntime } from './runtime.js';

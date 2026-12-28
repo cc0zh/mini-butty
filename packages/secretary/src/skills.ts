@@ -1,7 +1,8 @@
-import type {
-  HostToolDefinition,
-  HostToolRegistration,
-  TransientContextItem,
+import {
+  defineTool,
+  type HostToolRegistration,
+  resolveUnifiedToolOutputBudgetBytes,
+  type TransientContextItem,
 } from '@mini-butty/runtime';
 import {
   asTrustedMetadata,
@@ -11,11 +12,12 @@ import {
   escapeUntrustedSingleLine,
   fitCodePointsToUtf8ByteBudget,
   fitUtf16CharsCodePointSafe,
-  frameUntrustedDataBlock,
   isPlainObject,
+  renderUntrustedBlock,
   serializeUntrustedJson,
   truncateCodePoints,
 } from '@mini-butty/shared';
+import { Type } from 'typebox';
 import { SecretaryError } from './errors.js';
 import { deepFreezeClone } from './memory/shared.js';
 import type {
@@ -40,8 +42,6 @@ export const DEFAULT_SKILL_CATALOG_MAX_CHARS = 4_000;
 export const MAX_SKILL_CATALOG_MAX_CHARS = 6_000;
 
 export const MAX_SKILL_TOOL_OUTPUT_BYTES = 24 * 1024;
-const DEFAULT_HOST_TOOL_OUTPUT_BYTES = 32 * 1024;
-const MIN_ADAPTIVE_TOOL_OUTPUT_BYTES = 512;
 
 export const SKILL_NAME_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9])?$/u;
 
@@ -53,7 +53,6 @@ const COMPACT_SKILL_DATA_NOTICE = 'READ_ONLY_SKILL_GUIDE';
 const ALLOWED_SKILLS_CONFIG_KEYS = new Set(['enabled', 'items', 'catalogBudget']);
 const ALLOWED_CATALOG_BUDGET_KEYS = new Set(['maxItems', 'maxChars']);
 const ALLOWED_SKILL_DEF_KEYS = new Set(['name', 'description', 'content']);
-const ALLOWED_SKILL_READ_ARGS = new Set(['name', 'offset', 'limit']);
 
 export interface ResolvedSkillCatalogBudget {
   readonly maxItems: number;
@@ -425,9 +424,6 @@ export function resolveSkillsConfig(
   };
 }
 
-const escapeCatalogSingleLine = escapeUntrustedSingleLine;
-const fitCatalogText = fitUtf16CharsCodePointSafe;
-
 /**
  * Builds the ephemeral foreground-only skills catalog (`[secretary-skills-catalog]`) from the
  * exact active registry. Contains names, sanitized single-line descriptions, and usage rules—never
@@ -462,7 +458,7 @@ export function buildBoundedSkillsCatalogContext(
       break;
     }
     const skill = registry.items[i] as StoredSkillRecord;
-    const safeDesc = escapeCatalogSingleLine(
+    const safeDesc = escapeUntrustedSingleLine(
       skill.description,
       DESCRIPTION_PREVIEW_MAX_CODE_POINTS
     );
@@ -495,8 +491,8 @@ export function buildBoundedSkillsCatalogContext(
 
   const innerMaxChars = Math.max(0, maxChars - preamble.length - closingTag.length - 2);
   const boundedInnerBody =
-    innerMaxChars > 0 ? fitCatalogText(innerParts.join('\n'), innerMaxChars) : '';
-  const content = frameUntrustedDataBlock({
+    innerMaxChars > 0 ? fitUtf16CharsCodePointSafe(innerParts.join('\n'), innerMaxChars) : '';
+  const content = renderUntrustedBlock({
     preamble: preambleLines,
     body: boundedInnerBody,
     omitEmptyBody: true,
@@ -539,19 +535,8 @@ export function readSkillSegment(
   });
 }
 
-const serializeUntrustedSkillJson = serializeUntrustedJson;
-
 function resolveEffectiveSkillToolBudgetBytes(contextWindow?: number): number {
-  let hostCap = DEFAULT_HOST_TOOL_OUTPUT_BYTES;
-  if (
-    typeof contextWindow === 'number' &&
-    Number.isFinite(contextWindow) &&
-    contextWindow > 0 &&
-    contextWindow < DEFAULT_HOST_TOOL_OUTPUT_BYTES
-  ) {
-    hostCap = Math.max(MIN_ADAPTIVE_TOOL_OUTPUT_BYTES, Math.floor(contextWindow));
-  }
-  return Math.min(MAX_SKILL_TOOL_OUTPUT_BYTES, hostCap);
+  return resolveUnifiedToolOutputBudgetBytes(contextWindow, MAX_SKILL_TOOL_OUTPUT_BYTES);
 }
 
 export function fitSkillReadOutputToBudget(
@@ -599,7 +584,7 @@ export function fitSkillReadOutputToBudget(
     result.segment.returnedCodePoints,
     false
   );
-  const fullJson = serializeUntrustedSkillJson(fullPayload);
+  const fullJson = serializeUntrustedJson(fullPayload);
   if (Buffer.byteLength(fullJson, 'utf8') <= budgetBytes) {
     return { json: fullJson, payload: fullPayload };
   }
@@ -607,7 +592,7 @@ export function fitSkillReadOutputToBudget(
   const emptyTruncated = result.content.length > 0;
   const emptyPayloadBytes = (candNotice: string, candDesc: string): number =>
     Buffer.byteLength(
-      serializeUntrustedSkillJson(buildPayload(candNotice, candDesc, '', 0, emptyTruncated)),
+      serializeUntrustedJson(buildPayload(candNotice, candDesc, '', 0, emptyTruncated)),
       'utf8'
     );
 
@@ -647,89 +632,11 @@ export function fitSkillReadOutputToBudget(
     minCodePoints: 0,
     buildPayload: (slice, returnedCodePoints, truncated) =>
       buildPayload(notice, description, slice, returnedCodePoints, truncated),
-    serialize: serializeUntrustedSkillJson,
+    serialize: serializeUntrustedJson,
   });
   return {
     json: fitted.serialized,
     payload: fitted.payload,
-  };
-}
-
-function validateSkillReadArgs(raw: unknown): Omit<SkillReadToolParams, 'activeRun'> {
-  if (!isPlainObject(raw)) {
-    throw new SecretaryError(
-      'SKILL_INVALID_INPUT',
-      '[SKILL_INVALID_INPUT] Invalid skill_read arguments: expected a JSON object.'
-    );
-  }
-  for (const key of Object.keys(raw)) {
-    if (!ALLOWED_SKILL_READ_ARGS.has(key)) {
-      throw new SecretaryError(
-        'SKILL_INVALID_INPUT',
-        `[SKILL_INVALID_INPUT] Invalid skill_read arguments: unexpected field "${key}".`
-      );
-    }
-  }
-
-  const name = raw.name;
-  if (typeof name !== 'string' || name.includes('\0') || name.length === 0) {
-    throw new SecretaryError(
-      'SKILL_INVALID_INPUT',
-      '[SKILL_INVALID_INPUT] Invalid skill_read arguments: "name" must be a non-empty canonical skill name.'
-    );
-  }
-  for (const ch of name) {
-    const cp = ch.codePointAt(0) ?? 0;
-    if (cp <= 0x20 || cp === 0x7f) {
-      throw new SecretaryError(
-        'SKILL_INVALID_INPUT',
-        '[SKILL_INVALID_INPUT] Invalid skill_read arguments: "name" must not contain whitespace or control characters.'
-      );
-    }
-  }
-  if (name.length > MAX_SKILL_NAME_LENGTH || !SKILL_NAME_PATTERN.test(name)) {
-    throw new SecretaryError(
-      'SKILL_INVALID_INPUT',
-      `[SKILL_INVALID_INPUT] Invalid skill_read arguments: "name" must match ${SKILL_NAME_PATTERN.source} (no file paths, dots, or whitespace).`
-    );
-  }
-
-  let offset: number | undefined;
-  if (raw.offset !== undefined) {
-    if (
-      typeof raw.offset !== 'number' ||
-      !Number.isSafeInteger(raw.offset) ||
-      raw.offset < 0 ||
-      raw.offset > MAX_SKILL_CONTENT_CODE_POINTS
-    ) {
-      throw new SecretaryError(
-        'SKILL_INVALID_INPUT',
-        `[SKILL_INVALID_INPUT] Invalid skill_read arguments: "offset" must be an integer between 0 and ${MAX_SKILL_CONTENT_CODE_POINTS}.`
-      );
-    }
-    offset = raw.offset;
-  }
-
-  let limit: number | undefined;
-  if (raw.limit !== undefined) {
-    if (
-      typeof raw.limit !== 'number' ||
-      !Number.isSafeInteger(raw.limit) ||
-      raw.limit < 1 ||
-      raw.limit > MAX_SKILL_CONTENT_CODE_POINTS
-    ) {
-      throw new SecretaryError(
-        'SKILL_INVALID_INPUT',
-        `[SKILL_INVALID_INPUT] Invalid skill_read arguments: "limit" must be an integer between 1 and ${MAX_SKILL_CONTENT_CODE_POINTS}.`
-      );
-    }
-    limit = raw.limit;
-  }
-
-  return {
-    name,
-    ...(offset !== undefined ? { offset } : {}),
-    ...(limit !== undefined ? { limit } : {}),
   };
 }
 
@@ -744,6 +651,32 @@ async function runCoordinatorCall<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
+const SkillReadParamsSchema = Type.Object(
+  {
+    name: Type.String({
+      minLength: 1,
+      maxLength: MAX_SKILL_NAME_LENGTH,
+      pattern: SKILL_NAME_PATTERN.source,
+      description: 'Exact registered canonical skill name (not a file path).',
+    }),
+    offset: Type.Optional(
+      Type.Integer({
+        minimum: 0,
+        maximum: MAX_SKILL_CONTENT_CODE_POINTS,
+        description: 'Optional 0-based Unicode code-point offset when reading segmented output.',
+      })
+    ),
+    limit: Type.Optional(
+      Type.Integer({
+        minimum: 1,
+        maximum: MAX_SKILL_CONTENT_CODE_POINTS,
+        description: 'Optional maximum Unicode code points to return in this read.',
+      })
+    ),
+  },
+  { additionalProperties: false }
+);
+
 export function createSecretarySkillTools(params: {
   readonly getActiveRun: () => SecretaryActiveRunSnapshot | undefined;
   readonly coordinator: SkillToolCoordinator;
@@ -752,68 +685,36 @@ export function createSecretarySkillTools(params: {
   const { getActiveRun, coordinator, contextWindow } = params;
   const outputBudgetBytes = resolveEffectiveSkillToolBudgetBytes(contextWindow);
 
-  const skillReadTool: HostToolRegistration = {
+  const skillReadTool = defineTool({
+    name: 'skill_read',
+    label: 'Read Skill',
+    description:
+      'Read the full Markdown guide of a registered foreground skill by exact canonical name from [secretary-skills-catalog].',
     observableArgs: ['name', 'offset', 'limit'],
-    tool: {
-      name: 'skill_read',
-      label: 'Read Skill',
-      description:
-        'Read the full Markdown guide of a registered foreground skill by exact canonical name from [secretary-skills-catalog].',
-      parameters: {
-        type: 'object',
-        properties: {
-          name: {
-            type: 'string',
-            minLength: 1,
-            maxLength: MAX_SKILL_NAME_LENGTH,
-            description: 'Exact registered canonical skill name (not a file path).',
-          },
-          offset: {
-            type: 'integer',
-            minimum: 0,
-            maximum: MAX_SKILL_CONTENT_CODE_POINTS,
-            description:
-              'Optional 0-based Unicode code-point offset when reading segmented output.',
-          },
-          limit: {
-            type: 'integer',
-            minimum: 1,
-            maximum: MAX_SKILL_CONTENT_CODE_POINTS,
-            description: 'Optional maximum Unicode code points to return in this read.',
-          },
+    parameters: SkillReadParamsSchema,
+    mapValidationError: (ctx) =>
+      new SecretaryError('SKILL_INVALID_INPUT', `[SKILL_INVALID_INPUT] ${ctx.message}`),
+    async execute(_toolCallId, validated) {
+      const activeRun = getActiveRun();
+      const result = await runCoordinatorCall(() =>
+        coordinator.readSkill({
+          ...validated,
+          ...(activeRun !== undefined ? { activeRun } : {}),
+        })
+      );
+      const fitted = fitSkillReadOutputToBudget(result, outputBudgetBytes);
+      return {
+        content: [{ type: 'text' as const, text: fitted.json }],
+        details: {
+          name: result.name,
+          contentCodePoints: result.contentCodePoints,
+          contentBytes: result.contentBytes,
+          segment: fitted.payload.segment,
+          truncatedByOutputBudget: fitted.payload.truncatedByOutputBudget,
         },
-        required: ['name'],
-        additionalProperties: false,
-      } as unknown as HostToolDefinition['parameters'],
-      prepareArguments(rawArgs: unknown) {
-        return validateSkillReadArgs(rawArgs);
-      },
-      async execute(_toolCallId, rawParams, signal) {
-        if (signal?.aborted) {
-          throw new Error('Tool "skill_read" aborted.');
-        }
-        const validated = validateSkillReadArgs(rawParams);
-        const activeRun = getActiveRun();
-        const result = await runCoordinatorCall(() =>
-          coordinator.readSkill({
-            ...validated,
-            ...(activeRun !== undefined ? { activeRun } : {}),
-          })
-        );
-        const fitted = fitSkillReadOutputToBudget(result, outputBudgetBytes);
-        return {
-          content: [{ type: 'text' as const, text: fitted.json }],
-          details: {
-            name: result.name,
-            contentCodePoints: result.contentCodePoints,
-            contentBytes: result.contentBytes,
-            segment: fitted.payload.segment,
-            truncatedByOutputBudget: fitted.payload.truncatedByOutputBudget,
-          },
-        };
-      },
+      };
     },
-  };
+  });
 
   return [skillReadTool];
 }

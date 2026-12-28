@@ -1,15 +1,27 @@
-import type { HostToolDefinition, HostToolRegistration } from '@mini-butty/runtime';
-import { isPlainObject, serializeUntrustedJson } from '@mini-butty/shared';
+import {
+  defineTool,
+  fitStructuredJsonItemsToUtf8Budget,
+  type HostToolRegistration,
+  resolveUnifiedToolOutputBudgetBytes,
+} from '@mini-butty/runtime';
+import { serializeUntrustedJson } from '@mini-butty/shared';
+import { Type } from 'typebox';
 import { SecretaryError } from '../errors.js';
 import type { SecretaryActiveRunSnapshot } from '../skills.js';
-import type {
-  ScheduleAction,
-  ScheduleListResult,
-  ScheduleMissedPolicy,
-  ScheduleOccurrenceListResult,
-  SchedulePlan,
-  SchedulePlanStatus,
-  ScheduleRule,
+import {
+  MAX_SCHEDULE_DESCRIPTION_CODE_POINTS,
+  MAX_SCHEDULE_GOAL_TEXT_CODE_POINTS,
+  MAX_SCHEDULE_LIST_LIMIT,
+  MAX_SCHEDULE_MESSAGE_CODE_POINTS,
+  MAX_SCHEDULE_TASK_BRIEF_CODE_POINTS,
+  MAX_SCHEDULE_TITLE_CODE_POINTS,
+  type ScheduleAction,
+  type ScheduleListResult,
+  type ScheduleMissedPolicy,
+  type ScheduleOccurrenceListResult,
+  type SchedulePlan,
+  type SchedulePlanStatus,
+  type ScheduleRule,
 } from './types.js';
 
 const UNTRUSTED_SCHEDULE_NOTICE =
@@ -56,6 +68,158 @@ export interface ScheduleToolCoordinator {
   updateSchedule(params: ScheduleUpdateToolParams, signal?: AbortSignal): Promise<SchedulePlan>;
 }
 
+const ScheduleRuleSchema = Type.Union(
+  [
+    Type.Object(
+      {
+        kind: Type.Literal('once'),
+        at: Type.String({ minLength: 1, maxLength: 128 }),
+        timeZone: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+      },
+      { additionalProperties: false }
+    ),
+    Type.Object(
+      {
+        kind: Type.Literal('daily'),
+        hour: Type.Integer({ minimum: 0, maximum: 23 }),
+        minute: Type.Integer({ minimum: 0, maximum: 59 }),
+        timeZone: Type.String({ minLength: 1, maxLength: 128 }),
+      },
+      { additionalProperties: false }
+    ),
+    Type.Object(
+      {
+        kind: Type.Literal('weekdays'),
+        hour: Type.Integer({ minimum: 0, maximum: 23 }),
+        minute: Type.Integer({ minimum: 0, maximum: 59 }),
+        timeZone: Type.String({ minLength: 1, maxLength: 128 }),
+      },
+      { additionalProperties: false }
+    ),
+    Type.Object(
+      {
+        kind: Type.Literal('weekly'),
+        daysOfWeek: Type.Array(Type.Integer({ minimum: 1, maximum: 7 }), {
+          minItems: 1,
+          maxItems: 7,
+        }),
+        hour: Type.Integer({ minimum: 0, maximum: 23 }),
+        minute: Type.Integer({ minimum: 0, maximum: 59 }),
+        timeZone: Type.String({ minLength: 1, maxLength: 128 }),
+      },
+      { additionalProperties: false }
+    ),
+  ],
+  {
+    description:
+      '{ kind: "once", at, timeZone? } | { kind: "daily" | "weekdays", hour, minute, timeZone } | { kind: "weekly", daysOfWeek: [1..7], hour, minute, timeZone }',
+  }
+);
+
+const ScheduleActionSchema = Type.Union(
+  [
+    Type.Object(
+      {
+        kind: Type.Literal('reminder'),
+        message: Type.Optional(
+          Type.String({ minLength: 1, maxLength: MAX_SCHEDULE_MESSAGE_CODE_POINTS })
+        ),
+      },
+      { additionalProperties: false }
+    ),
+    Type.Object(
+      {
+        kind: Type.Literal('run_work'),
+        capabilityProfileRef: Type.String({ minLength: 1, maxLength: 128 }),
+        workTitle: Type.String({ minLength: 1, maxLength: MAX_SCHEDULE_TITLE_CODE_POINTS }),
+        taskBrief: Type.String({ minLength: 1, maxLength: MAX_SCHEDULE_TASK_BRIEF_CODE_POINTS }),
+        useGoal: Type.Optional(Type.Boolean()),
+        goalText: Type.Optional(
+          Type.String({ minLength: 1, maxLength: MAX_SCHEDULE_GOAL_TEXT_CODE_POINTS })
+        ),
+        targetSessionId: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+      },
+      { additionalProperties: false }
+    ),
+  ],
+  {
+    description:
+      '{ kind: "reminder", message? } | { kind: "run_work", capabilityProfileRef, workTitle, taskBrief, useGoal?, goalText?, targetSessionId? }',
+  }
+);
+
+const ScheduleMissedPolicySchema = Type.Union([
+  Type.Literal('skip'),
+  Type.Literal('notify_missed_once'),
+]);
+
+const ScheduleCreateParamsSchema = Type.Object(
+  {
+    title: Type.String({ minLength: 1, maxLength: MAX_SCHEDULE_TITLE_CODE_POINTS }),
+    description: Type.Optional(
+      Type.String({ minLength: 1, maxLength: MAX_SCHEDULE_DESCRIPTION_CODE_POINTS })
+    ),
+    rule: ScheduleRuleSchema,
+    action: ScheduleActionSchema,
+    missedPolicy: Type.Optional(ScheduleMissedPolicySchema),
+  },
+  { additionalProperties: false }
+);
+
+const ScheduleListParamsSchema = Type.Object(
+  {
+    status: Type.Optional(
+      Type.Union([
+        Type.Literal('active'),
+        Type.Literal('paused'),
+        Type.Literal('completed'),
+        Type.Literal('cancelled'),
+        Type.Literal('all'),
+      ])
+    ),
+    actionKind: Type.Optional(Type.Union([Type.Literal('reminder'), Type.Literal('run_work')])),
+    query: Type.Optional(Type.String({ maxLength: 200 })),
+    includeOccurrences: Type.Optional(
+      Type.Boolean({
+        description:
+          'Include execution/reminder occurrence records (default false: locate plans only; set true only when inspecting occurrence details, which taints the turn for sensitive writes).',
+      })
+    ),
+    unreadOccurrencesOnly: Type.Optional(Type.Boolean()),
+    limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_SCHEDULE_LIST_LIMIT })),
+  },
+  { additionalProperties: false }
+);
+
+const ScheduleUpdateParamsSchema = Type.Object(
+  {
+    action: Type.Union([
+      Type.Literal('edit'),
+      Type.Literal('pause'),
+      Type.Literal('resume'),
+      Type.Literal('cancel'),
+    ]),
+    scheduleId: Type.String({ minLength: 1, maxLength: 128 }),
+    expectedRevision: Type.Integer({ minimum: 1 }),
+    title: Type.Optional(Type.String({ minLength: 1, maxLength: MAX_SCHEDULE_TITLE_CODE_POINTS })),
+    description: Type.Optional(
+      Type.Union([
+        Type.String({ minLength: 1, maxLength: MAX_SCHEDULE_DESCRIPTION_CODE_POINTS }),
+        Type.Null(),
+      ])
+    ),
+    rule: Type.Optional(ScheduleRuleSchema),
+    scheduleAction: Type.Optional(ScheduleActionSchema),
+    missedPolicy: Type.Optional(ScheduleMissedPolicySchema),
+    stopActiveWork: Type.Optional(Type.Boolean()),
+  },
+  { additionalProperties: false }
+);
+
+function mapScheduleValidationError(ctx: { readonly message: string }): SecretaryError {
+  return new SecretaryError('SCHEDULE_INVALID_INPUT', ctx.message);
+}
+
 async function runCoordinatorCall<T>(fn: () => Promise<T>): Promise<T> {
   try {
     return await fn();
@@ -67,83 +231,80 @@ async function runCoordinatorCall<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
+function fitSchedulePlanResultToBudget(plan: SchedulePlan, maxBytes: number): string {
+  const full = serializeUntrustedJson({
+    untrustedDataNotice: UNTRUSTED_SCHEDULE_NOTICE,
+    plan,
+  });
+  if (Buffer.byteLength(full, 'utf8') <= maxBytes) {
+    return full;
+  }
+  const compact = serializeUntrustedJson({
+    untrustedDataNotice: UNTRUSTED_SCHEDULE_NOTICE,
+    plan: {
+      scheduleId: plan.scheduleId,
+      revision: plan.revision,
+      status: plan.status,
+      nextRunAt: plan.nextRunAt,
+      actionKind: plan.action.kind,
+    },
+    truncatedByOutputBudget: true,
+  });
+  return compact;
+}
+
 export function createSecretaryScheduleTools(params: {
   readonly getActiveRun: () => SecretaryActiveRunSnapshot | undefined;
   readonly coordinator: ScheduleToolCoordinator;
+  readonly contextWindow?: number;
 }): readonly HostToolRegistration[] {
-  const { getActiveRun, coordinator } = params;
+  const { getActiveRun, coordinator, contextWindow } = params;
+  const outputBudgetBytes = resolveUnifiedToolOutputBudgetBytes(contextWindow);
 
-  const scheduleCreateTool: HostToolRegistration = {
+  const scheduleCreateTool = defineTool({
+    name: 'schedule_create',
+    label: 'Create Schedule Plan',
+    description:
+      'Create a one-shot or recurring (daily, weekdays Mon-Fri, weekly) pure reminder or bounded worker-execution plan. Must be explicitly requested by the user in an untainted foreground turn. Pure reminders call zero models; run_work plans require missedPolicy="skip" and re-verify profile authorization on every trigger.',
     observableArgs: ['title', 'missedPolicy'],
-    tool: {
-      name: 'schedule_create',
-      label: 'Create Schedule Plan',
-      description:
-        'Create a one-shot or recurring (daily, weekdays Mon-Fri, weekly) pure reminder or bounded worker-execution plan. Must be explicitly requested by the user in an untainted foreground turn. Pure reminders call zero models; run_work plans require missedPolicy="skip" and re-verify profile authorization on every trigger.',
-      parameters: {
-        type: 'object',
-        properties: {
-          title: { type: 'string', minLength: 1, maxLength: 200 },
-          description: { type: 'string', minLength: 1, maxLength: 1000 },
-          rule: {
-            type: 'object',
-            description:
-              '{ kind: "once", at, timeZone? } | { kind: "daily" | "weekdays", hour, minute, timeZone } | { kind: "weekly", daysOfWeek: [1..7], hour, minute, timeZone }',
+    parameters: ScheduleCreateParamsSchema,
+    mapValidationError: mapScheduleValidationError,
+    async execute(_toolCallId, parsed, signal) {
+      const activeRun = getActiveRun();
+      const result = await runCoordinatorCall(() =>
+        coordinator.createSchedule(
+          {
+            title: parsed.title,
+            ...(parsed.description !== undefined ? { description: parsed.description } : {}),
+            rule: parsed.rule,
+            action: parsed.action,
+            ...(parsed.missedPolicy !== undefined ? { missedPolicy: parsed.missedPolicy } : {}),
+            ...(activeRun !== undefined ? { activeRun } : {}),
           },
-          action: {
-            type: 'object',
-            description:
-              '{ kind: "reminder", message? } | { kind: "run_work", capabilityProfileRef, workTitle, taskBrief, useGoal?, goalText?, targetSessionId? }',
+          signal
+        )
+      );
+      return {
+        content: [
+          {
+            type: 'text' as const,
+            text: fitSchedulePlanResultToBudget(result, outputBudgetBytes),
           },
-          missedPolicy: { type: 'string', enum: ['skip', 'notify_missed_once'] },
+        ],
+        details: {
+          scheduleId: result.scheduleId,
+          revision: result.revision,
+          nextRunAt: result.nextRunAt,
         },
-        required: ['title', 'rule', 'action'],
-        additionalProperties: false,
-      } as unknown as HostToolDefinition['parameters'],
-      async execute(_toolCallId, rawParams, signal) {
-        if (signal?.aborted) throw new Error('Tool "schedule_create" aborted.');
-        if (!isPlainObject(rawParams)) {
-          throw new SecretaryError('SCHEDULE_INVALID_INPUT', 'Expected a JSON object.');
-        }
-        const activeRun = getActiveRun();
-        const result = await runCoordinatorCall(() =>
-          coordinator.createSchedule(
-            {
-              title: rawParams.title as string,
-              ...(rawParams.description !== undefined
-                ? { description: rawParams.description as string }
-                : {}),
-              rule: rawParams.rule as ScheduleRule,
-              action: rawParams.action as ScheduleAction,
-              ...(rawParams.missedPolicy !== undefined
-                ? { missedPolicy: rawParams.missedPolicy as ScheduleMissedPolicy }
-                : {}),
-              ...(activeRun !== undefined ? { activeRun } : {}),
-            },
-            signal
-          )
-        );
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: serializeUntrustedJson({
-                untrustedDataNotice: UNTRUSTED_SCHEDULE_NOTICE,
-                plan: result,
-              }),
-            },
-          ],
-          details: {
-            scheduleId: result.scheduleId,
-            revision: result.revision,
-            nextRunAt: result.nextRunAt,
-          },
-        };
-      },
+      };
     },
-  };
+  });
 
-  const scheduleListTool: HostToolRegistration = {
+  const scheduleListTool = defineTool({
+    name: 'schedule_list',
+    label: 'List Schedule Plans & Occurrences',
+    description:
+      'List scheduled plans (next run times, status, action kind) and recorded occurrences (reminded, missed, dispatched, completed, failed, skipped_*). Foreground user turns only.',
     observableArgs: [
       'status',
       'actionKind',
@@ -152,149 +313,131 @@ export function createSecretaryScheduleTools(params: {
       'unreadOccurrencesOnly',
       'limit',
     ],
-    tool: {
-      name: 'schedule_list',
-      label: 'List Schedule Plans & Occurrences',
-      description:
-        'List scheduled plans (next run times, status, action kind) and recorded occurrences (reminded, missed, dispatched, completed, failed, skipped_*). Foreground user turns only.',
-      parameters: {
-        type: 'object',
-        properties: {
-          status: { type: 'string', enum: ['active', 'paused', 'completed', 'cancelled', 'all'] },
-          actionKind: { type: 'string', enum: ['reminder', 'run_work'] },
-          query: { type: 'string', maxLength: 200 },
-          includeOccurrences: {
-            type: 'boolean',
-            description:
-              'Include execution/reminder occurrence records (default false: locate plans only; set true only when inspecting occurrence details, which taints the turn for sensitive writes).',
-          },
-          unreadOccurrencesOnly: { type: 'boolean' },
-          limit: { type: 'integer', minimum: 1, maximum: 100 },
-        },
-        additionalProperties: false,
-      } as unknown as HostToolDefinition['parameters'],
-      async execute(_toolCallId, rawParams, signal) {
-        if (signal?.aborted) throw new Error('Tool "schedule_list" aborted.');
-        const raw = isPlainObject(rawParams) ? rawParams : {};
-        const activeRun = getActiveRun();
-        const result = await runCoordinatorCall(() =>
-          coordinator.listSchedules({
-            ...(raw.status !== undefined
-              ? { status: raw.status as SchedulePlanStatus | 'all' }
-              : {}),
-            ...(raw.actionKind !== undefined
-              ? { actionKind: raw.actionKind as 'reminder' | 'run_work' }
-              : {}),
-            ...(raw.query !== undefined ? { query: raw.query as string } : {}),
-            ...(raw.includeOccurrences !== undefined
-              ? { includeOccurrences: raw.includeOccurrences as boolean }
-              : {}),
-            ...(raw.unreadOccurrencesOnly !== undefined
-              ? { unreadOccurrencesOnly: raw.unreadOccurrencesOnly as boolean }
-              : {}),
-            ...(raw.limit !== undefined ? { limit: raw.limit as number } : {}),
-            ...(activeRun !== undefined ? { activeRun } : {}),
-          })
-        );
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: serializeUntrustedJson({
-                untrustedDataNotice: UNTRUSTED_SCHEDULE_NOTICE,
-                plans: result.plans.items,
-                totalPlans: result.plans.total,
-                ...(result.occurrences !== undefined
-                  ? {
-                      occurrences: result.occurrences.items,
-                      unreadOccurrenceCount: result.occurrences.unreadCount,
-                    }
-                  : {}),
-              }),
-            },
-          ],
-          details: {
-            totalPlans: result.plans.total,
-            returnedPlans: result.plans.items.length,
-          },
-        };
-      },
-    },
-  };
+    allowUndefinedInput: true,
+    parameters: ScheduleListParamsSchema,
+    mapValidationError: mapScheduleValidationError,
+    async execute(_toolCallId, parsed) {
+      const activeRun = getActiveRun();
+      const result = await runCoordinatorCall(() =>
+        coordinator.listSchedules({
+          ...(parsed.status !== undefined ? { status: parsed.status } : {}),
+          ...(parsed.actionKind !== undefined ? { actionKind: parsed.actionKind } : {}),
+          ...(parsed.query !== undefined ? { query: parsed.query } : {}),
+          ...(parsed.includeOccurrences !== undefined
+            ? { includeOccurrences: parsed.includeOccurrences }
+            : {}),
+          ...(parsed.unreadOccurrencesOnly !== undefined
+            ? { unreadOccurrencesOnly: parsed.unreadOccurrencesOnly }
+            : {}),
+          ...(parsed.limit !== undefined ? { limit: parsed.limit } : {}),
+          ...(activeRun !== undefined ? { activeRun } : {}),
+        })
+      );
 
-  const scheduleUpdateTool: HostToolRegistration = {
-    observableArgs: ['action', 'scheduleId', 'expectedRevision', 'stopActiveWork'],
-    tool: {
-      name: 'schedule_update',
-      label: 'Update Schedule Plan',
-      description:
-        'Modify, pause, resume, or cancel a schedule plan using exact scheduleId and expectedRevision. Cancelling stops future occurrences immediately; set stopActiveWork=true only when explicitly asked to stop an in-flight worker run. Foreground user turns only.',
-      parameters: {
-        type: 'object',
-        properties: {
-          action: { type: 'string', enum: ['edit', 'pause', 'resume', 'cancel'] },
-          scheduleId: { type: 'string', minLength: 1, maxLength: 128 },
-          expectedRevision: { type: 'integer', minimum: 1 },
-          title: { type: 'string' },
-          description: { type: ['string', 'null'] },
-          rule: { type: 'object' },
-          scheduleAction: { type: 'object' },
-          missedPolicy: { type: 'string', enum: ['skip', 'notify_missed_once'] },
-          stopActiveWork: { type: 'boolean' },
+      // Fit plans (and occurrences when included) into UTF-8 outputBudgetBytes
+      const allOccurrences = result.occurrences?.items ?? [];
+      const fittedPlans = fitStructuredJsonItemsToUtf8Budget({
+        items: result.plans.items,
+        maxBytes: outputBudgetBytes,
+        buildPayload: (plansSlice, truncatedPlans, omittedPlans) => ({
+          untrustedDataNotice: UNTRUSTED_SCHEDULE_NOTICE,
+          plans: plansSlice,
+          totalPlans: result.plans.total,
+          ...(result.occurrences !== undefined
+            ? {
+                occurrences: truncatedPlans ? [] : allOccurrences,
+                unreadOccurrenceCount: result.occurrences.unreadCount,
+              }
+            : {}),
+          ...(truncatedPlans ? { truncatedByOutputBudget: true, omittedPlans } : {}),
+        }),
+        serialize: serializeUntrustedJson,
+      });
+
+      let text = fittedPlans.serialized;
+      const returnedPlans = fittedPlans.returnedCount;
+      if (
+        result.occurrences !== undefined &&
+        allOccurrences.length > 0 &&
+        Buffer.byteLength(text, 'utf8') > outputBudgetBytes
+      ) {
+        const fittedWithOccurrences = fitStructuredJsonItemsToUtf8Budget({
+          items: allOccurrences,
+          maxBytes: outputBudgetBytes,
+          buildPayload: (occSlice, truncatedOcc, omittedOcc) => ({
+            untrustedDataNotice: UNTRUSTED_SCHEDULE_NOTICE,
+            plans: result.plans.items.slice(0, returnedPlans),
+            totalPlans: result.plans.total,
+            occurrences: occSlice,
+            unreadOccurrenceCount: result.occurrences?.unreadCount ?? 0,
+            ...(truncatedOcc || returnedPlans < result.plans.items.length
+              ? {
+                  truncatedByOutputBudget: true,
+                  ...(omittedOcc > 0 ? { omittedOccurrences: omittedOcc } : {}),
+                }
+              : {}),
+          }),
+          serialize: serializeUntrustedJson,
+        });
+        text = fittedWithOccurrences.serialized;
+      }
+
+      return {
+        content: [{ type: 'text' as const, text }],
+        details: {
+          totalPlans: result.plans.total,
+          returnedPlans,
         },
-        required: ['action', 'scheduleId', 'expectedRevision'],
-        additionalProperties: false,
-      } as unknown as HostToolDefinition['parameters'],
-      async execute(_toolCallId, rawParams, signal) {
-        if (signal?.aborted) throw new Error('Tool "schedule_update" aborted.');
-        if (!isPlainObject(rawParams)) {
-          throw new SecretaryError('SCHEDULE_INVALID_INPUT', 'Expected a JSON object.');
-        }
-        const activeRun = getActiveRun();
-        const result = await runCoordinatorCall(() =>
-          coordinator.updateSchedule(
-            {
-              action: rawParams.action as 'edit' | 'pause' | 'resume' | 'cancel',
-              scheduleId: rawParams.scheduleId as string,
-              expectedRevision: rawParams.expectedRevision as number,
-              ...(rawParams.title !== undefined ? { title: rawParams.title as string } : {}),
-              ...(rawParams.description !== undefined
-                ? { description: rawParams.description as string | null }
-                : {}),
-              ...(rawParams.rule !== undefined ? { rule: rawParams.rule as ScheduleRule } : {}),
-              ...(rawParams.scheduleAction !== undefined
-                ? { scheduleAction: rawParams.scheduleAction as ScheduleAction }
-                : {}),
-              ...(rawParams.missedPolicy !== undefined
-                ? { missedPolicy: rawParams.missedPolicy as ScheduleMissedPolicy }
-                : {}),
-              ...(rawParams.stopActiveWork !== undefined
-                ? { stopActiveWork: rawParams.stopActiveWork as boolean }
-                : {}),
-              ...(activeRun !== undefined ? { activeRun } : {}),
-            },
-            signal
-          )
-        );
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: serializeUntrustedJson({
-                untrustedDataNotice: UNTRUSTED_SCHEDULE_NOTICE,
-                plan: result,
-              }),
-            },
-          ],
-          details: {
-            scheduleId: result.scheduleId,
-            revision: result.revision,
-            status: result.status,
-          },
-        };
-      },
+      };
     },
-  };
+  });
+
+  const scheduleUpdateTool = defineTool({
+    name: 'schedule_update',
+    label: 'Update Schedule Plan',
+    description:
+      'Modify, pause, resume, or cancel a schedule plan using exact scheduleId and expectedRevision. Cancelling stops future occurrences immediately; set stopActiveWork=true only when explicitly asked to stop an in-flight worker run. Foreground user turns only.',
+    observableArgs: ['action', 'scheduleId', 'expectedRevision', 'stopActiveWork'],
+    parameters: ScheduleUpdateParamsSchema,
+    mapValidationError: mapScheduleValidationError,
+    async execute(_toolCallId, parsed, signal) {
+      const activeRun = getActiveRun();
+      const result = await runCoordinatorCall(() =>
+        coordinator.updateSchedule(
+          {
+            action: parsed.action,
+            scheduleId: parsed.scheduleId,
+            expectedRevision: parsed.expectedRevision,
+            ...(parsed.title !== undefined ? { title: parsed.title } : {}),
+            ...(parsed.description !== undefined ? { description: parsed.description } : {}),
+            ...(parsed.rule !== undefined ? { rule: parsed.rule } : {}),
+            ...(parsed.scheduleAction !== undefined
+              ? { scheduleAction: parsed.scheduleAction }
+              : {}),
+            ...(parsed.missedPolicy !== undefined ? { missedPolicy: parsed.missedPolicy } : {}),
+            ...(parsed.stopActiveWork !== undefined
+              ? { stopActiveWork: parsed.stopActiveWork }
+              : {}),
+            ...(activeRun !== undefined ? { activeRun } : {}),
+          },
+          signal
+        )
+      );
+      return {
+        content: [
+          {
+            type: 'text' as const,
+            text: fitSchedulePlanResultToBudget(result, outputBudgetBytes),
+          },
+        ],
+        details: {
+          scheduleId: result.scheduleId,
+          revision: result.revision,
+          status: result.status,
+        },
+      };
+    },
+  });
 
   return [scheduleCreateTool, scheduleListTool, scheduleUpdateTool];
 }

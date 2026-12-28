@@ -42,6 +42,7 @@ const EXECUTION_DETAIL_EVENT_TYPES = new Set<RuntimeExecutionDetailEventType>([
   'tool_finished',
   'compaction_started',
   'compaction_finished',
+  'context_budget_truncated',
 ]);
 
 function isPromiseLike(value: unknown): value is PromiseLike<unknown> {

@@ -1,4 +1,5 @@
 import type {
+  ContextBudgetTruncationRecord,
   EngineCompactionConfig,
   EngineRunOutcome,
   GoalAutoContinuationConfig,
@@ -290,6 +291,18 @@ export type SecretaryEvent =
       readonly type: 'trigger_event';
       readonly timestamp: string;
       readonly record: TriggerEventRecord;
+    }
+  | {
+      readonly type: 'context_budget_truncated';
+      readonly timestamp: string;
+      readonly sessionId: string;
+      readonly runId: string;
+      readonly executionId?: string;
+      readonly deliveryId?: string;
+      readonly totalBudgetBytes: number;
+      readonly estimatedTokenCeiling: number;
+      readonly usedBytes: number;
+      readonly truncations: readonly ContextBudgetTruncationRecord[];
     };
 
 export type SecretaryEventListener = (event: SecretaryEvent) => void;

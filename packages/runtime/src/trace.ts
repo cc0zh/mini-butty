@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ObservedToolCall, ToolExecutionStage } from '@mini-butty/engine';
+import { assertAllowedKeys } from '@mini-butty/shared';
 import { RuntimeError, type RuntimeErrorCode } from './errors.js';
 import {
   isPlainObject,
@@ -114,18 +115,6 @@ function validateNonEmptyQueryParam(name: string, value: string): string {
     );
   }
   return value.trim();
-}
-
-function assertAllowedKeys(
-  obj: Record<string, unknown>,
-  allowed: ReadonlySet<string>,
-  context: string
-): void {
-  for (const key of Object.keys(obj)) {
-    if (!allowed.has(key)) {
-      throw new Error(`Invalid ${context}: unexpected key "${key}".`);
-    }
-  }
 }
 
 function validateToolTrace(raw: unknown, index: number): RuntimeExecutionToolTrace {

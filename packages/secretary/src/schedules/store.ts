@@ -3,14 +3,15 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { TransientContextItem } from '@mini-butty/runtime';
 import {
+  assertAllowedKeys as assertAllowedKeysShared,
   asTrustedMetadata,
   countCodePoints,
   DATA_BEGIN_TAG,
   DATA_END_TAG,
   escapeUntrustedSingleLine,
   fitUtf16CharsCodePointSafe,
-  frameUntrustedDataBlock,
   isPlainObject,
+  renderUntrustedBlock,
 } from '@mini-butty/shared';
 import { SecretaryError } from '../errors.js';
 import { deepFreezeClone } from '../memory/shared.js';
@@ -146,11 +147,7 @@ function assertAllowedKeys(
   label: string,
   code: 'INVALID_CONFIG' | 'SCHEDULE_INVALID_INPUT' | 'STORE_CORRUPT'
 ): void {
-  for (const key of Object.keys(obj)) {
-    if (!allowed.has(key)) {
-      throw new SecretaryError(code, `Unexpected field "${key}" in ${label}.`);
-    }
-  }
+  assertAllowedKeysShared(obj, allowed, label, (message) => new SecretaryError(code, message));
 }
 
 function validateSafeId(
@@ -1963,7 +1960,7 @@ export class ScheduleStore {
     return {
       item: {
         label: SCHEDULE_CONTEXT_LABEL,
-        content: frameUntrustedDataBlock({
+        content: renderUntrustedBlock({
           preamble: preambleLines,
           body: bounded,
           omitEmptyBody: true,
